@@ -96,10 +96,41 @@ typedef struct {
 	// This is used to compute the size of appended data at the end
 	// of SobolSamplerSharedData
 	unsigned int filmRegionPixelCount;
+	unsigned int sobolDirectionCount;
+	unsigned int zsobolFilmWidth, zsobolFilmHeight;
+	unsigned int zsobolSamplesPerPixel, zsobolLog2SamplesPerPixel;
+	unsigned int zsobolBase4Digits, zsobolIndexBits;
 
 	// Plus the a pass field for each pixel
 	// Plus Sobol directions array
 } SobolSamplerSharedData;
+
+// Passive CUDA/OpenCL ZSobol parity probe used while the production sampler
+// is SOBOL. Active ZSOBOL uses the same verified integer/index functions but
+// leaves this record block disabled.
+#define GPU_ZSOBOL_DIAGNOSTIC_CASES 64
+#define GPU_ZSOBOL_DIAGNOSTIC_SEEN_WORDS 8
+
+typedef struct {
+	unsigned int pixelX, pixelY, pass, dimension;
+	unsigned int flags;
+	unsigned int sampleIndexLo, sampleIndexHi;
+	unsigned int value0Bits, value1Bits;
+} GPUZSobolDiagnosticCase;
+
+typedef struct {
+	unsigned int enabled;
+	unsigned int writeIndex;
+	unsigned int captured1D, captured2D;
+	unsigned int domainOverflows, invalidValues;
+	unsigned int pairIndexFailures, pairSeedCollisions;
+	unsigned int maxDimension, maxPass;
+	unsigned int filmWidth, filmHeight;
+	unsigned int samplesPerPixel, log2SamplesPerPixel;
+	unsigned int base4Digits, indexBits;
+	unsigned int seenDimensions[GPU_ZSOBOL_DIAGNOSTIC_SEEN_WORDS];
+	GPUZSobolDiagnosticCase cases[GPU_ZSOBOL_DIAGNOSTIC_CASES];
+} GPUZSobolDiagnostic;
 
 typedef struct {
 	// cameraFilmWidth/cameraFilmHeight and filmWidth/filmHeight are usually
@@ -121,7 +152,8 @@ typedef enum {
 	RANDOM = 0,
 	METROPOLIS = 1,
 	SOBOL = 2,
-	TILEPATHSAMPLER = 3
+	TILEPATHSAMPLER = 3,
+	ZSOBOL = 4
 } SamplerType;
 
 typedef struct {
@@ -135,6 +167,11 @@ typedef struct {
 			float adaptiveStrength, adaptiveUserImportanceWeight;
 			unsigned int bucketSize, tileSize, superSampling, overlapping;
 		} sobol;
+		struct {
+			float adaptiveStrength, adaptiveUserImportanceWeight;
+			unsigned int bucketSize, tileSize, superSampling, overlapping;
+			unsigned int samplesPerPixel;
+		} zsobol;
 		struct {
 			float largeMutationProbability, imageMutationRange;
 			unsigned int maxRejects;

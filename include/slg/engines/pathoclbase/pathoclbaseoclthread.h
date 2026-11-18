@@ -168,6 +168,7 @@ protected:
 	void InitKernels();
 	void InitGPUTaskBuffer();
 	void InitSamplerSharedDataBuffer();
+	void LogGPUZSobolDiagnostics();
 	void InitSamplesBuffer();
 	void InitSampleDataBuffer();
 	void InitSampleResultsBuffer();

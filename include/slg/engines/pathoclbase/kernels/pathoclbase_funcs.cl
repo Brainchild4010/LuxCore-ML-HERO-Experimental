@@ -606,6 +606,21 @@ __kernel void Init(
 		const uint tileStartY =  samplerSharedData->tileStartY;
 #endif
 
+#if defined(LUXRAYS_CUDA_DEVICE)
+		// ML CUDA HERO state: initialize every eye path, including TILEPATHOCL
+		// and RTPATHOCL paths that do not use MK_GENERATE_CAMERA_RAY.
+		taskState->mlDispersionWaveLength = -1.f;
+		taskState->mlDispersionSampleWeight = 1.f;
+		taskState->mlCudaHeroRGBApplied = 0;
+#else
+		// ML OpenCL HERO state: initialize every eye path, including TILEPATHOCL
+		// and RTPATHOCL paths that do not use MK_GENERATE_CAMERA_RAY.
+		taskState->mlDispersionWaveLength = -1.f;
+		taskState->mlDispersionSampleWeight = 1.f;
+		taskState->mlDispersionUsed = 0;
+		taskState->mlDispersionSnapshotTaken = 0;
+#endif
+
 		// Generate the eye path
 		GenerateEyePath(taskConfig,
 				taskDirectLight, taskState,

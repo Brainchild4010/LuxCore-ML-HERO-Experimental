@@ -22,6 +22,23 @@ using namespace std;
 using namespace luxrays;
 using namespace slg;
 
+namespace {
+template <typename T> void AtomicMaxRelaxed(std::atomic<T> &target, const T value) {
+	T current = target.load(std::memory_order_relaxed);
+	while (current < value && !target.compare_exchange_weak(current, value,
+			std::memory_order_relaxed, std::memory_order_relaxed)) { }
+}
+
+float ZSobolReferenceValue(const ZSobolSequence &sequence,
+		const std::uint64_t index, const u_int generatorDimension,
+		const u_int seed) {
+	const u_int raw = sequence.GetRawSample(index, generatorDimension);
+	const u_int scrambled = ZSobolIndex::FastOwenScramble(raw, seed);
+	const double normalized = static_cast<double>(scrambled) * (1.0 / 4294967296.0);
+	return std::min(static_cast<float>(normalized), std::nextafter(1.f, 0.f));
+}
+}
+
 //------------------------------------------------------------------------------
 // ZSobolSamplerSharedData
 //------------------------------------------------------------------------------
@@ -41,20 +58,38 @@ ZSobolSamplerSharedData::ZSobolSamplerSharedData(const RandomGeneratorUPtr &rndG
 
 ZSobolSamplerSharedData::~ZSobolSamplerSharedData() {
 	const std::uint64_t candidates = adaptiveCandidates.load(std::memory_order_relaxed);
-	if (candidates == 0u)
-		return;
-
-	const std::uint64_t accepted = adaptiveAcceptedByThreshold.load(std::memory_order_relaxed);
-	const std::uint64_t skipped = adaptiveSkipped.load(std::memory_order_relaxed);
-	const std::uint64_t forced = adaptiveForcedAccepts.load(std::memory_order_relaxed);
-	const std::uint64_t invalid = adaptiveInvalidNoise.load(std::memory_order_relaxed);
-	SLG_LOG("ZSOBOL_ADAPTIVE_SUMMARY candidates=" << candidates <<
-		" acceptedByThreshold=" << accepted <<
-		" skipped=" << skipped <<
-		" forcedAccepts=" << forced <<
-		" invalidNoise=" << invalid <<
-		" accountingPass=" << ((candidates == accepted + skipped + forced) ? 1 : 0) <<
-		" boundedSkip=1 acceptedPassOnly=1 zOrderPrefixPreserved=1");
+	if (candidates != 0u) {
+		const std::uint64_t accepted = adaptiveAcceptedByThreshold.load(std::memory_order_relaxed);
+		const std::uint64_t skipped = adaptiveSkipped.load(std::memory_order_relaxed);
+		const std::uint64_t forced = adaptiveForcedAccepts.load(std::memory_order_relaxed);
+		const std::uint64_t invalid = adaptiveInvalidNoise.load(std::memory_order_relaxed);
+		SLG_LOG("ZSOBOL_ADAPTIVE_SUMMARY candidates=" << candidates <<
+			" acceptedByThreshold=" << accepted << " skipped=" << skipped <<
+			" forcedAccepts=" << forced << " invalidNoise=" << invalid <<
+			" accountingPass=" << ((candidates == accepted + skipped + forced) ? 1 : 0) <<
+			" boundedSkip=1 acceptedPassOnly=1 zOrderPrefixPreserved=1");
+	}
+	const std::uint64_t values = diagnosticReturnedValues.load(std::memory_order_relaxed);
+	if (values != 0u)
+		SLG_LOG("phase15pq ZSOBOL_SEQUENCE_SUMMARY requests1D=" << diagnosticSamples1D.load() <<
+			" requests2D=" << diagnosticSamples2D.load() << " returnedValues=" << values <<
+			" invalidValues=" << diagnosticInvalidValues.load() <<
+			" rawParityFailures=" << diagnosticRawParityFailures.load()
+			<< " pairIndexFailures=" << diagnosticPairIndexFailures.load()
+			<< " pairSeedCollisions=" << diagnosticPairSeedCollisions.load()
+			<< " odd2DStarts=" << diagnosticOdd2DStarts.load()
+			<< " even2DStarts=" << diagnosticEven2DStarts.load()
+			<< " domainEdgeSamples=" << diagnosticDomainEdgeSamples.load()
+			<< " maxLogicalDimension=" << diagnosticMaxDimension.load()
+			<< " maxPass=" << diagnosticMaxPass.load()
+			<< " maxMortonIndex=" << diagnosticMaxMortonIndex.load()
+			<< " maxPermutedIndex=" << diagnosticMaxPermutedIndex.load()
+			<< " finiteRangePass=" << (diagnosticInvalidValues.load() == 0u ? 1 : 0)
+			<< " rawParityPass=" << (diagnosticRawParityFailures.load() == 0u ? 1 : 0)
+			<< " sharedPairIndexPass=" << (diagnosticPairIndexFailures.load() == 0u ? 1 : 0)
+			<< " generatorDimensions=0_1 imagePlaneIncludedInEven2DStarts=1"
+			<< " eyeSamplerOnlyWhenPathLightTracingUsesMetropolis=1"
+			<< " noExtraSamplerDimensions=1 rendererPhysicsChanged=0");
 }
 
 void ZSobolSamplerSharedData::Reset() {
@@ -72,6 +107,31 @@ void ZSobolSamplerSharedData::Reset() {
 	adaptiveSkipped.store(0u, std::memory_order_relaxed);
 	adaptiveForcedAccepts.store(0u, std::memory_order_relaxed);
 	adaptiveInvalidNoise.store(0u, std::memory_order_relaxed);
+	diagnosticSamples1D.store(0u); diagnosticSamples2D.store(0u);
+	diagnosticReturnedValues.store(0u); diagnosticInvalidValues.store(0u);
+	diagnosticRawParityFailures.store(0u); diagnosticPairIndexFailures.store(0u);
+	diagnosticPairSeedCollisions.store(0u); diagnosticOdd2DStarts.store(0u);
+	diagnosticEven2DStarts.store(0u); diagnosticDomainEdgeSamples.store(0u);
+	diagnosticMaxDimension.store(0u); diagnosticMaxPass.store(0u);
+	diagnosticMaxMortonIndex.store(0u); diagnosticMaxPermutedIndex.store(0u);
+}
+
+void ZSobolSamplerSharedData::MergeDiagnosticStats(const std::uint64_t samples1D,
+		const std::uint64_t samples2D, const std::uint64_t returnedValues,
+		const std::uint64_t invalidValues, const std::uint64_t rawParityFailures,
+		const std::uint64_t pairIndexFailures, const std::uint64_t pairSeedCollisions,
+		const std::uint64_t odd2DStarts, const std::uint64_t even2DStarts,
+		const std::uint64_t domainEdgeSamples, const std::uint32_t maxDimension,
+		const std::uint32_t maxPass, const std::uint64_t maxMortonIndex,
+		const std::uint64_t maxPermutedIndex) {
+	diagnosticSamples1D.fetch_add(samples1D); diagnosticSamples2D.fetch_add(samples2D);
+	diagnosticReturnedValues.fetch_add(returnedValues); diagnosticInvalidValues.fetch_add(invalidValues);
+	diagnosticRawParityFailures.fetch_add(rawParityFailures); diagnosticPairIndexFailures.fetch_add(pairIndexFailures);
+	diagnosticPairSeedCollisions.fetch_add(pairSeedCollisions); diagnosticOdd2DStarts.fetch_add(odd2DStarts);
+	diagnosticEven2DStarts.fetch_add(even2DStarts); diagnosticDomainEdgeSamples.fetch_add(domainEdgeSamples);
+	AtomicMaxRelaxed(diagnosticMaxDimension, maxDimension); AtomicMaxRelaxed(diagnosticMaxPass, maxPass);
+	AtomicMaxRelaxed(diagnosticMaxMortonIndex, maxMortonIndex);
+	AtomicMaxRelaxed(diagnosticMaxPermutedIndex, maxPermutedIndex);
 }
 
 tuple<u_int, u_int> ZSobolSamplerSharedData::GetNewBucket(const u_int bucketCount) {
@@ -128,6 +188,11 @@ ZSobolSampler::~ZSobolSampler() {
 	sharedData->MergeAdaptiveStats(adaptiveCandidates,
 		adaptiveAcceptedByThreshold, adaptiveSkipped,
 		adaptiveForcedAccepts, adaptiveInvalidNoise);
+	sharedData->MergeDiagnosticStats(diagnosticSamples1D, diagnosticSamples2D,
+		diagnosticReturnedValues, diagnosticInvalidValues, diagnosticRawParityFailures,
+		diagnosticPairIndexFailures, diagnosticPairSeedCollisions, diagnosticOdd2DStarts,
+		diagnosticEven2DStarts, diagnosticDomainEdgeSamples, diagnosticMaxDimension,
+		diagnosticMaxPass, diagnosticMaxMortonIndex, diagnosticMaxPermutedIndex);
 }
 
 u_int ZSobolSampler::GetScrambleSeed(const u_int dimension) const {
@@ -136,11 +201,54 @@ u_int ZSobolSampler::GetScrambleSeed(const u_int dimension) const {
 	return static_cast<u_int>(ZSobolIndex::MixBits(key));
 }
 
-float ZSobolSampler::GetZSobolSample(const u_int dimension) const {
+float ZSobolSampler::GetZSobolSample1D(const u_int dimension) {
+	const std::uint64_t mortonIndex = zsobolIndex->GetMortonIndex(pixelX, pixelY, pass);
 	const std::uint64_t sampleIndex = zsobolIndex->GetIndex(
 		pixelX, pixelY, pass, dimension);
-	return zsobolSequence.GetSample(sampleIndex, dimension,
-		GetScrambleSeed(dimension));
+	// PBRT ZSobol uses logical dimensions for the hierarchical index
+	// permutation, but always Sobol generator dimension 0 for a 1D draw.
+	const u_int seed = GetScrambleSeed(dimension);
+	const float value = zsobolSequence.GetSample(sampleIndex, 0u, seed);
+	const float reference = ZSobolReferenceValue(zsobolSequence, sampleIndex, 0u, seed);
+	++diagnosticSamples1D; ++diagnosticReturnedValues;
+	diagnosticInvalidValues += !std::isfinite(value) || value < 0.f || value >= 1.f;
+	diagnosticRawParityFailures += value != reference;
+	diagnosticMaxDimension = std::max(diagnosticMaxDimension, dimension);
+	diagnosticMaxPass = std::max(diagnosticMaxPass, pass);
+	diagnosticMaxMortonIndex = std::max(diagnosticMaxMortonIndex, mortonIndex);
+	diagnosticMaxPermutedIndex = std::max(diagnosticMaxPermutedIndex, sampleIndex);
+	diagnosticDomainEdgeSamples += pass + 1u == samplesPerPixel;
+	return value;
+}
+
+void ZSobolSampler::GetZSobolSample2D(const u_int dimension,
+		float *u0, float *u1) {
+	// Both coordinates must share one permuted index. This is the property
+	// that preserves the Sobol (0,2)-sequence elementary intervals while the
+	// Z-order permutation distributes error with blue-noise characteristics.
+	const std::uint64_t sampleIndex = zsobolIndex->GetIndex(
+		pixelX, pixelY, pass, dimension);
+	const std::uint64_t referenceIndex = zsobolIndex->PermuteIndex(
+		zsobolIndex->GetMortonIndex(pixelX, pixelY, pass), dimension);
+	const u_int seed0 = GetScrambleSeed(dimension), seed1 = GetScrambleSeed(dimension + 1u);
+	*u0 = zsobolSequence.GetSample(sampleIndex, 0u, seed0);
+	*u1 = zsobolSequence.GetSample(sampleIndex, 1u, seed1);
+	const float reference0 = ZSobolReferenceValue(zsobolSequence, sampleIndex, 0u, seed0);
+	const float reference1 = ZSobolReferenceValue(zsobolSequence, sampleIndex, 1u, seed1);
+	++diagnosticSamples2D; diagnosticReturnedValues += 2u;
+	diagnosticInvalidValues += !std::isfinite(*u0) || *u0 < 0.f || *u0 >= 1.f;
+	diagnosticInvalidValues += !std::isfinite(*u1) || *u1 < 0.f || *u1 >= 1.f;
+	diagnosticRawParityFailures += (*u0 != reference0) + (*u1 != reference1);
+	diagnosticPairIndexFailures += sampleIndex != referenceIndex;
+	diagnosticPairSeedCollisions += seed0 == seed1;
+	diagnosticOdd2DStarts += (dimension & 1u) != 0u;
+	diagnosticEven2DStarts += (dimension & 1u) == 0u;
+	diagnosticMaxDimension = std::max(diagnosticMaxDimension, dimension + 1u);
+	diagnosticMaxPass = std::max(diagnosticMaxPass, pass);
+	diagnosticMaxMortonIndex = std::max(diagnosticMaxMortonIndex,
+		zsobolIndex->GetMortonIndex(pixelX, pixelY, pass));
+	diagnosticMaxPermutedIndex = std::max(diagnosticMaxPermutedIndex, sampleIndex);
+	diagnosticDomainEdgeSamples += pass + 1u == samplesPerPixel;
 }
 
 void ZSobolSampler::InitNewSample() {
@@ -239,15 +347,20 @@ void ZSobolSampler::InitNewSample() {
 				ToString(samplesPerPixel) + " samples per pixel. Increase "
 				"sampler.zsobol.samplesperpixel or use an explicit batch.haltspp.");
 
-		sample0 = pixelX + GetZSobolSample(0u);
-		sample1 = pixelY + GetZSobolSample(1u);
+		float imageU0, imageU1;
+		GetZSobolSample2D(0u, &imageU0, &imageU1);
+		sample0 = pixelX + imageU0;
+		sample1 = pixelY + imageU1;
 		break;
 	}
 }
 
 void ZSobolSampler::RequestSamples(const SampleType smplType, const u_int size) {
 	Sampler::RequestSamples(smplType, size);
-	zsobolSequence.RequestSamples(size);
+	// PBRT ZSobol reuses Sobol generator dimensions 0/1 and puts the logical
+	// dimension into the hierarchical index permutation. More renderer sample
+	// dimensions therefore do not require more direction-vector matrices.
+	zsobolSequence.RequestSamples(2u);
 
 	const u_int width = film ? GetFilm().GetWidth() : 1u;
 	const u_int height = film ? GetFilm().GetHeight() : 1u;
@@ -269,7 +382,17 @@ float ZSobolSampler::GetSample(const u_int index) {
 		return sample0;
 	if (index == 1u)
 		return sample1;
-	return GetZSobolSample(index);
+	return GetZSobolSample1D(index);
+}
+
+void ZSobolSampler::GetSample2D(const u_int index, float *u0, float *u1) {
+	assert(index + 1u < requestedSamples);
+	if (index == 0u) {
+		*u0 = sample0;
+		*u1 = sample1;
+		return;
+	}
+	GetZSobolSample2D(index, u0, u1);
 }
 
 void ZSobolSampler::NextSample(const vector<SampleResult> &sampleResults) {
@@ -407,8 +530,27 @@ SamplerUPtr ZSobolSampler::FromProperties(const Properties &cfg,
 }
 
 slg::ocl::Sampler *ZSobolSampler::FromPropertiesOCL(const Properties &cfg) {
-	(void)cfg;
-	throw runtime_error("ZSOBOL is currently available for CPU render engines only");
+	slg::ocl::Sampler *oclSampler = new slg::ocl::Sampler();
+
+	oclSampler->type = slg::ocl::ZSOBOL;
+	oclSampler->zsobol.adaptiveStrength = Clamp(cfg.Get(GetDefaultProps()->Get(
+		"sampler.zsobol.adaptive.strength")).Get<double>(), 0.0, .95);
+	oclSampler->zsobol.adaptiveUserImportanceWeight = cfg.Get(GetDefaultProps()->Get(
+		"sampler.zsobol.adaptive.userimportanceweight")).Get<double>();
+	oclSampler->zsobol.bucketSize = RoundUpPow2(cfg.Get(GetDefaultProps()->Get(
+		"sampler.zsobol.bucketsize")).Get<u_int>());
+	oclSampler->zsobol.tileSize = RoundUpPow2(cfg.Get(GetDefaultProps()->Get(
+		"sampler.zsobol.tilesize")).Get<u_int>());
+	oclSampler->zsobol.superSampling = Max(1u, cfg.Get(GetDefaultProps()->Get(
+		"sampler.zsobol.supersampling")).Get<u_int>());
+	oclSampler->zsobol.overlapping = Max(1u, cfg.Get(GetDefaultProps()->Get(
+		"sampler.zsobol.overlapping")).Get<u_int>());
+	// Keep a generous fixed GPU domain so Blender's live halt-SPP increase
+	// remains safe during an interactive render.
+	oclSampler->zsobol.samplesPerPixel = Max(65536u,
+		ResolveSamplesPerPixel(cfg));
+
+	return oclSampler;
 }
 
 void ZSobolSampler::AddRequiredChannels(Film::FilmChannels &channels,

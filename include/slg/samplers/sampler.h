@@ -101,6 +101,12 @@ public:
 
 	// index 0 and 1 are always image X and image Y
 	virtual float GetSample(const u_int index) = 0;
+	// Return a semantically paired 2D sample. Samplers that do not provide a
+	// native 2D construction retain their historical two-scalar behavior.
+	virtual void GetSample2D(const u_int index, float *u0, float *u1) {
+		*u0 = GetSample(index);
+		*u1 = GetSample(index + 1u);
+	}
 	virtual void NextSample(const std::vector<SampleResult> &sampleResults) = 0;
 
 	// Transform the current object in Properties

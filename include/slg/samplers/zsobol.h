@@ -40,6 +40,14 @@ public:
 		const std::uint64_t skipped,
 		const std::uint64_t forcedAccepts,
 		const std::uint64_t invalidNoise);
+	void MergeDiagnosticStats(const std::uint64_t samples1D,
+		const std::uint64_t samples2D, const std::uint64_t returnedValues,
+		const std::uint64_t invalidValues, const std::uint64_t rawParityFailures,
+		const std::uint64_t pairIndexFailures, const std::uint64_t pairSeedCollisions,
+		const std::uint64_t odd2DStarts, const std::uint64_t even2DStarts,
+		const std::uint64_t domainEdgeSamples, const std::uint32_t maxDimension,
+		const std::uint32_t maxPass, const std::uint64_t maxMortonIndex,
+		const std::uint64_t maxPermutedIndex);
 
 	static std::unique_ptr<SamplerSharedData> FromProperties(
 		const luxrays::Properties &cfg,
@@ -60,6 +68,20 @@ private:
 	std::atomic<std::uint64_t> adaptiveSkipped{0u};
 	std::atomic<std::uint64_t> adaptiveForcedAccepts{0u};
 	std::atomic<std::uint64_t> adaptiveInvalidNoise{0u};
+	std::atomic<std::uint64_t> diagnosticSamples1D{0u};
+	std::atomic<std::uint64_t> diagnosticSamples2D{0u};
+	std::atomic<std::uint64_t> diagnosticReturnedValues{0u};
+	std::atomic<std::uint64_t> diagnosticInvalidValues{0u};
+	std::atomic<std::uint64_t> diagnosticRawParityFailures{0u};
+	std::atomic<std::uint64_t> diagnosticPairIndexFailures{0u};
+	std::atomic<std::uint64_t> diagnosticPairSeedCollisions{0u};
+	std::atomic<std::uint64_t> diagnosticOdd2DStarts{0u};
+	std::atomic<std::uint64_t> diagnosticEven2DStarts{0u};
+	std::atomic<std::uint64_t> diagnosticDomainEdgeSamples{0u};
+	std::atomic<std::uint32_t> diagnosticMaxDimension{0u};
+	std::atomic<std::uint32_t> diagnosticMaxPass{0u};
+	std::atomic<std::uint64_t> diagnosticMaxMortonIndex{0u};
+	std::atomic<std::uint64_t> diagnosticMaxPermutedIndex{0u};
 };
 
 class ZSobolSampler : public Sampler {
@@ -76,6 +98,7 @@ public:
 	virtual std::string GetTag() const { return GetObjectTag(); }
 	virtual void RequestSamples(const SampleType sampleType, const u_int size);
 	virtual float GetSample(const u_int index);
+	virtual void GetSample2D(const u_int index, float *u0, float *u1);
 	virtual void NextSample(const std::vector<SampleResult> &sampleResults);
 	virtual luxrays::PropertiesUPtr ToProperties() const;
 
@@ -94,7 +117,8 @@ public:
 
 private:
 	void InitNewSample();
-	float GetZSobolSample(const u_int dimension) const;
+	float GetZSobolSample1D(const u_int dimension);
+	void GetZSobolSample2D(const u_int dimension, float *u0, float *u1);
 	u_int GetScrambleSeed(const u_int dimension) const;
 
 	static luxrays::PropertiesUPtr GetDefaultProps();
@@ -116,6 +140,14 @@ private:
 	std::uint64_t adaptiveSkipped = 0u;
 	std::uint64_t adaptiveForcedAccepts = 0u;
 	std::uint64_t adaptiveInvalidNoise = 0u;
+	std::uint64_t diagnosticSamples1D = 0u, diagnosticSamples2D = 0u;
+	std::uint64_t diagnosticReturnedValues = 0u, diagnosticInvalidValues = 0u;
+	std::uint64_t diagnosticRawParityFailures = 0u, diagnosticPairIndexFailures = 0u;
+	std::uint64_t diagnosticPairSeedCollisions = 0u;
+	std::uint64_t diagnosticOdd2DStarts = 0u, diagnosticEven2DStarts = 0u;
+	std::uint64_t diagnosticDomainEdgeSamples = 0u;
+	std::uint32_t diagnosticMaxDimension = 0u, diagnosticMaxPass = 0u;
+	std::uint64_t diagnosticMaxMortonIndex = 0u, diagnosticMaxPermutedIndex = 0u;
 };
 
 }

@@ -91,16 +91,20 @@ public:
 			const int digitShift = 2 * i - (oddLog2Samples ? 1 : 0);
 			std::uint32_t digit = static_cast<std::uint32_t>((mortonIndex >> digitShift) & 3u);
 			const std::uint64_t higherDigits = mortonIndex >> (digitShift + 2);
+			// PBRT intentionally performs this multiplication in uint32_t and
+			// widens the wrapped result only for the following 64-bit XOR.
+			const std::uint32_t dimensionKey = 0x55555555u * dimension;
 			const std::uint32_t permutation = static_cast<std::uint32_t>(
-				(MixBits(higherDigits ^ (std::uint64_t(0x55555555u) * dimension)) >> 24) % 24u);
+				(MixBits(higherDigits ^ std::uint64_t(dimensionKey)) >> 24) % 24u);
 			digit = permutations[permutation][digit];
 			sampleIndex |= std::uint64_t(digit) << digitShift;
 		}
 
 		if (oddLog2Samples) {
 			const std::uint32_t digit = static_cast<std::uint32_t>(mortonIndex & 1u);
+			const std::uint32_t dimensionKey = 0x55555555u * dimension;
 			sampleIndex |= digit ^ static_cast<std::uint32_t>(
-				MixBits((mortonIndex >> 1) ^ (std::uint64_t(0x55555555u) * dimension)) & 1u);
+				MixBits((mortonIndex >> 1) ^ std::uint64_t(dimensionKey)) & 1u);
 		}
 
 		return sampleIndex;

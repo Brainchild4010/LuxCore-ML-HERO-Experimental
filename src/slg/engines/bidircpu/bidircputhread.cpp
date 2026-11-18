@@ -1846,6 +1846,15 @@ static float MLHeroBounceSample15lz(const SamplerUPtr &sampler,
         MLHeroShadowDraw15lz(false) : sampler->GetSample(sampleIndex);
 }
 
+static void MLHeroBounceSample2D15lz(const SamplerUPtr &sampler,
+		const u_int sampleIndex, float *u0, float *u1) {
+	if (mlHeroShadowSampler15lz) {
+		*u0 = MLHeroShadowDraw15lz(false);
+		*u1 = MLHeroShadowDraw15lz(false);
+	} else
+		sampler->GetSample2D(sampleIndex, u0, u1);
+}
+
 class MLHeroShadowSamplerScope15lz {
 public:
     explicit MLHeroShadowSamplerScope15lz(MLHeroShadowSampler15lz *state) :
@@ -10484,17 +10493,18 @@ void BiDirCPURenderThread::AOVWarmUp(
 		if (stop_token.stop_requested())
 			return;
 
-		sampleResult.filmX = sampler.GetSample(0);
-		sampleResult.filmY = sampler.GetSample(1);
+		sampler.GetSample2D(0u, &sampleResult.filmX, &sampleResult.filmY);
 
 		const float timeSample = sampler.GetSample(4);
 		const float time = scene.GetCamera().GenerateRayTime(timeSample);
 
 		Ray eyeRay;
 		PathVolumeInfo volInfo;
+		float lensU0, lensU1;
+		sampler.GetSample2D(2u, &lensU0, &lensU1);
 		camera.GenerateRay(time,
 				sampleResult.filmX, sampleResult.filmY, &eyeRay,
-				&volInfo, sampler.GetSample(2), sampler.GetSample(3));
+				&volInfo, lensU0, lensU1);
 
 		sampleResult.albedo = Spectrum(); // Just in case albedoToDo is never true
 		sampleResult.shadingNormal = Normal();
@@ -10551,9 +10561,10 @@ void BiDirCPURenderThread::AOVWarmUp(
                 (mlHeroNativeGlassChildReservations15je[bsdf.hitPoint.fromLight ? 1u : 0u]
                     .fetch_add(1ull, std::memory_order_relaxed) < 64ull);
             MLHeroSetNativeGlassChildArmed15je(arm15je);
+			float bsdfU0, bsdfU1;
+			sampler.GetSample2D(sampleOffset + 1u, &bsdfU0, &bsdfU1);
 			const Spectrum bsdfSample = bsdf.Sample(&sampledDir,
-						sampler.GetSample(sampleOffset + 1),
-						sampler.GetSample(sampleOffset + 2),
+						bsdfU0, bsdfU1,
 						&lastPdfW, &cosSampledDir, &lastBSDFEvent);
             MLHeroSetNativeGlassChildArmed15je(false);
 
@@ -13479,9 +13490,12 @@ bool BiDirCPURenderThread::TraceLightPath(const float time,
 	
 	float lightEmitPdfW, lightDirectPdfW, cosThetaAtLight;
 	Ray lightRay;
+	float lightPosU0, lightPosU1, lightDirU0, lightDirU1;
+	sampler->GetSample2D(5u, &lightPosU0, &lightPosU1);
+	sampler->GetSample2D(7u, &lightDirU0, &lightDirU1);
 	lightVertex.throughput = light->Emit(scene,
-			time, sampler->GetSample(5), sampler->GetSample(6),
-			sampler->GetSample(7), sampler->GetSample(8), sampler->GetSample(9),
+			time, lightPosU0, lightPosU1,
+			lightDirU0, lightDirU1, sampler->GetSample(9),
 			lightRay, lightEmitPdfW,
 			&lightDirectPdfW, &cosThetaAtLight);
 	if (!lightVertex.throughput.Black()) {
@@ -13654,7 +13668,9 @@ bool BiDirCPURenderThread::TraceLightPath(const float time,
 
 					// Sample a point on the camera lens
 					Point lensPoint;
-					camera.SampleLens(time, sampler->GetSample(3), sampler->GetSample(4), &lensPoint);
+					float lensU0, lensU1;
+					sampler->GetSample2D(3u, &lensU0, &lensU1);
+					camera.SampleLens(time, lensU0, lensU1, &lensPoint);
 
 					ConnectToEye(time, lightVertex, sampler->GetSample(sampleOffset + 1),
 							lensPoint, sampleResults);
@@ -13984,9 +14000,10 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
         pathVertex->bsdf.GetMaterialType()==DISNEY);
     const bool directionAudit15ko=engine->GetType()==slg::BIDIRCPU && engine->mlHeroEnabled && MLHeroCurrentDiagnosticsEnabled15cq();
     slg::mlhero15ko::Begin(directionAudit15ko);
+	float bsdfU0, bsdfU1;
+	MLHeroBounceSample2D15lz(sampler, sampleOffset, &bsdfU0, &bsdfU1);
 	const Spectrum bsdfSample = pathVertex->bsdf.Sample(&sampledDir,
-			MLHeroBounceSample15lz(sampler, sampleOffset),
-			MLHeroBounceSample15lz(sampler, sampleOffset + 1),
+			bsdfU0, bsdfU1,
 			&bsdfPdfW, &cosSampledDir, &event);
 	// 15pd-r2: mlDispersionUsed is thread-local scratch owned by the most recent
 	// material operation. Preserve the native parent Sample() decision before
@@ -34069,8 +34086,8 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
             MLHeroParentPathEnd15ke endEye15ke(eyeVertex, 0u);
 			SampleResult &eyeSampleResult = AddResult(sampleResults, false);
 
-			eyeSampleResult.filmX = sampler->GetSample(0);
-			eyeSampleResult.filmY = sampler->GetSample(1);
+			sampler->GetSample2D(0u, &eyeSampleResult.filmX,
+				&eyeSampleResult.filmY);
             MLHeroBeginParentCompanion15mk(&eyeSampleResult,
                 engine->mlHeroSplittingRequested15gl);
             MLHeroBeginProductionDLS15ng(&eyeSampleResult,
@@ -34078,9 +34095,11 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
                 engine->mlHeroSplittingRequested15gl);
 			MLHeroBeginProductionConnections15pm(&eyeSampleResult);
 			Ray eyeRay;
+			float eyeLensU0, eyeLensU1;
+			sampler->GetSample2D(10u, &eyeLensU0, &eyeLensU1);
 			camera.GenerateRay(time,
 					eyeSampleResult.filmX, eyeSampleResult.filmY, &eyeRay,
-					&eyeVertex.volInfo, sampler->GetSample(10), sampler->GetSample(11));
+					&eyeVertex.volInfo, eyeLensU0, eyeLensU1);
 
 // 15fh BEGIN diagnostic-only
             MLHeroBegin15fh(eyeSampleResult.filmX,eyeSampleResult.filmY,
@@ -34260,10 +34279,13 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
 				// Direct light sampling
 				//--------------------------------------------------------------
 
+				float directLightU0, directLightU1;
+				sampler->GetSample2D(sampleOffset + 2u,
+					&directLightU0, &directLightU1);
 				DirectLightSampling(time,
 						sampler->GetSample(sampleOffset + 1),
-						sampler->GetSample(sampleOffset + 2),
-						sampler->GetSample(sampleOffset + 3),
+						directLightU0,
+						directLightU1,
 						sampler->GetSample(sampleOffset + 4),
 						sampler->GetSample(sampleOffset + 5),
 						eyeVertex, eyeSampleResult);

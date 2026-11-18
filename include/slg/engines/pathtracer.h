@@ -191,6 +191,10 @@ public:
 	bool mlHeroGenericReflectanceCompensation;
 	bool mlHeroDiagnostics15fg;
     bool mlHeroRRGlassEtaExperiment, mlHeroRRMaterialExperiment, mlHeroRRCPUPath15fz;
+    bool mlHeroRRGlassLightTracingEnable;
+    u_int mlHeroRRGlassLightTracingDepth;
+    float mlHeroRRGlassLightTracingCap;
+    bool mlHeroHybridMISRawExperiment15px = false;
 // 15fg END
 
 

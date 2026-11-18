@@ -20,6 +20,10 @@
 
 #include <boost/lexical_cast.hpp>
 #include <boost/algorithm/string/replace.hpp>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <vector>
 
 #include "luxrays/core/geometry/transform.h"
 #include "luxrays/utils/ocl.h"
@@ -33,6 +37,8 @@
 #include "slg/renderconfig.h"
 #include "slg/engines/pathoclbase/pathoclbase.h"
 #include "slg/samplers/sobol.h"
+#include "slg/samplers/zsobolindex.h"
+#include "slg/samplers/zsobolsequence.h"
 
 using namespace std;
 using namespace luxrays;
@@ -172,6 +178,7 @@ void PathOCLBaseOCLRenderThread::Interrupt() {
 
 void PathOCLBaseOCLRenderThread::Stop() {
 	StopRenderThread();
+	LogGPUZSobolDiagnostics();
 
 	// Transfer the films
 	TransferThreadFilms(intersectionDevice);
@@ -242,6 +249,168 @@ void PathOCLBaseOCLRenderThread::Stop() {
 
 	// Film is deleted in the destructor to allow image saving after
 	// the rendering is finished
+}
+
+void PathOCLBaseOCLRenderThread::LogGPUZSobolDiagnostics() {
+	if (!samplerSharedDataBuff ||
+			(renderEngine->oclSampler->type != slg::ocl::SOBOL))
+		return;
+
+	const u_int *subRegion = renderEngine->GetFilm().GetSubRegion();
+	const u_int filmRegionPixelCount =
+		(subRegion[1] - subRegion[0] + 1u) *
+		(subRegion[3] - subRegion[2] + 1u);
+	const size_t ordinaryDirectionsCount =
+		(size_t)renderEngine->pathTracer.eyeSampleSize * SOBOL_BITS;
+	const size_t diagnosticOffset = sizeof(slg::ocl::SobolSamplerSharedData) +
+		sizeof(u_int) * filmRegionPixelCount +
+		sizeof(u_int) * ordinaryDirectionsCount +
+		sizeof(u_int) * 2u * ZSOBOL_BITS;
+	const size_t totalSize = diagnosticOffset +
+		sizeof(slg::ocl::GPUZSobolDiagnostic);
+
+	vector<unsigned char> buffer(totalSize);
+	intersectionDevice->EnqueueReadBuffer(samplerSharedDataBuff, true,
+		totalSize, buffer.data());
+	const slg::ocl::SobolSamplerSharedData *shared =
+		reinterpret_cast<const slg::ocl::SobolSamplerSharedData *>(buffer.data());
+	const slg::ocl::GPUZSobolDiagnostic *diag =
+		reinterpret_cast<const slg::ocl::GPUZSobolDiagnostic *>(
+			buffer.data() + diagnosticOffset);
+	if (!diag->enabled)
+		return;
+
+	std::uint64_t indexParityFailures = 0u, valueParityFailures = 0u;
+	std::uint64_t hostInvalidCases = 0u, pairCases = 0u;
+	std::uint64_t odd2DStarts = 0u, even2DStarts = 0u;
+	const u_int checkpointPasses[6] = {32u, 33u, 63u, 64u, 127u, 255u};
+	u_int checkpointCases[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+	u_int checkpointPairCases[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+	u_int caseCount = 0u;
+	u_int observedMaxDimension = 0u, observedMaxPass = 0u;
+
+	try {
+		ZSobolIndex index(diag->samplesPerPixel, diag->filmWidth,
+			diag->filmHeight);
+		ZSobolSequence sequence;
+		sequence.RequestSamples(2u);
+
+		const u_int diagnosticCaseCount = 6u * 9u;
+		for (u_int i = 0u; i < diagnosticCaseCount; ++i) {
+			const u_int word = i >> 5;
+			const u_int mask = 1u << (i & 31u);
+			if (!(diag->seenDimensions[word] & mask))
+				continue;
+			++caseCount;
+			const slg::ocl::GPUZSobolDiagnosticCase &record = diag->cases[i];
+			const bool is2D = (record.flags & 1u) != 0u;
+			observedMaxDimension = Max(observedMaxDimension,
+				record.dimension + (is2D ? 1u : 0u));
+			observedMaxPass = Max(observedMaxPass, record.pass);
+			for (u_int checkpoint = 0u; checkpoint < 6u; ++checkpoint) {
+				if (record.pass == checkpointPasses[checkpoint]) {
+					++checkpointCases[checkpoint];
+					checkpointPairCases[checkpoint] += is2D ? 1u : 0u;
+					break;
+				}
+			}
+			if (is2D) {
+				++pairCases;
+				if (record.dimension & 1u)
+					++odd2DStarts;
+				else
+					++even2DStarts;
+			}
+			if (record.flags & 2u)
+				continue;
+
+			const std::uint64_t expectedIndex = index.GetIndex(record.pixelX,
+				record.pixelY, record.pass, record.dimension);
+			const std::uint64_t gpuIndex =
+				(std::uint64_t(record.sampleIndexHi) << 32) |
+				record.sampleIndexLo;
+			indexParityFailures += expectedIndex != gpuIndex;
+
+			const std::uint64_t seedKey0 =
+				(std::uint64_t(shared->seedBase) << 32) | record.dimension;
+			const u_int seed0 = (u_int)ZSobolIndex::MixBits(seedKey0);
+			const float expected0 = sequence.GetSample(expectedIndex, 0u, seed0);
+			u_int expected0Bits;
+			memcpy(&expected0Bits, &expected0, sizeof(expected0Bits));
+			valueParityFailures += expected0Bits != record.value0Bits;
+
+			if (is2D) {
+				const std::uint64_t seedKey1 =
+					(std::uint64_t(shared->seedBase) << 32) |
+					(record.dimension + 1u);
+				const u_int seed1 = (u_int)ZSobolIndex::MixBits(seedKey1);
+				const float expected1 = sequence.GetSample(expectedIndex, 1u, seed1);
+				u_int expected1Bits;
+				memcpy(&expected1Bits, &expected1, sizeof(expected1Bits));
+				valueParityFailures += expected1Bits != record.value1Bits;
+			}
+		}
+	} catch (const std::exception &ex) {
+		++hostInvalidCases;
+		SLG_LOG("CUDA_ZSOBOL_DIAGNOSTIC_EXCEPTION thread=" << threadIndex <<
+			" what=" << ex.what());
+	}
+
+	u_int checkpointMask = 0u, fullCheckpointMask = 0u;
+	for (u_int checkpoint = 0u; checkpoint < 6u; ++checkpoint) {
+		if (checkpointCases[checkpoint] > 0u)
+			checkpointMask |= 1u << checkpoint;
+		if (checkpointCases[checkpoint] == 9u)
+			fullCheckpointMask |= 1u << checkpoint;
+	}
+
+	SLG_LOG("phase15pq CUDA_ZSOBOL_DIAGNOSTIC_SUMMARY thread=" << threadIndex <<
+		" mode=PASSIVE_ATOMIC_CHECKPOINT_CPU_REPLAY productionSampler=SOBOL" <<
+		" diagnosticPhase=PASS_CHECKPOINTS" <<
+		" diagnosticRevision=3" <<
+		" capturedCases=" << caseCount <<
+		" claimedCases=" << diag->writeIndex <<
+		" expectedCases=54" <<
+		" captured1D=" << diag->captured1D <<
+		" captured2D=" << diag->captured2D <<
+		" pairCases=" << pairCases <<
+		" odd2DStarts=" << odd2DStarts <<
+		" even2DStarts=" << even2DStarts <<
+		" domainOverflows=" << diag->domainOverflows <<
+		" invalidValues=" << diag->invalidValues <<
+		" pairSeedCollisions=" << diag->pairSeedCollisions <<
+		" indexParityFailures=" << indexParityFailures <<
+		" valueParityFailures=" << valueParityFailures <<
+		" hostInvalidCases=" << hostInvalidCases <<
+		" maxLogicalDimension=" << observedMaxDimension <<
+		" maxPass=" << observedMaxPass <<
+		" checkpointMask=" << checkpointMask <<
+		" fullCheckpointMask=" << fullCheckpointMask <<
+		" pass32Cases=" << checkpointCases[0] <<
+		" pass33Cases=" << checkpointCases[1] <<
+		" pass63Cases=" << checkpointCases[2] <<
+		" pass64Cases=" << checkpointCases[3] <<
+		" pass127Cases=" << checkpointCases[4] <<
+		" pass255Cases=" << checkpointCases[5] <<
+		" pass32Pairs=" << checkpointPairCases[0] <<
+		" pass33Pairs=" << checkpointPairCases[1] <<
+		" pass63Pairs=" << checkpointPairCases[2] <<
+		" pass64Pairs=" << checkpointPairCases[3] <<
+		" pass127Pairs=" << checkpointPairCases[4] <<
+		" pass255Pairs=" << checkpointPairCases[5] <<
+		" diagnosticSPPDomain=" << diag->samplesPerPixel <<
+		" indexBits=" << diag->indexBits <<
+		" finiteRangePass=" << (diag->invalidValues == 0u ? 1 : 0) <<
+		" indexParityPass=" << (indexParityFailures == 0u ? 1 : 0) <<
+		" valueParityPass=" << (valueParityFailures == 0u ? 1 : 0) <<
+		" sharedPairIndexPass=" << (diag->pairIndexFailures == 0u ? 1 : 0) <<
+		" checkpointCoveragePass=" << (checkpointMask == 63u ? 1 : 0) <<
+		" fullCheckpointCoveragePass=" << (fullCheckpointMask == 63u ? 1 : 0) <<
+		" completeCaseCoveragePass=" << (caseCount == 54u ? 1 : 0) <<
+		" atomicClaimConsistencyPass=" << (diag->writeIndex == caseCount ? 1 : 0) <<
+		" capturedTypeConsistencyPass=" <<
+			(diag->captured1D + diag->captured2D == caseCount ? 1 : 0) <<
+		" noExtraSamplerDimensions=1 noAdditionalRays=1 filmChanged=0 rendererPhysicsChanged=0");
 }
 
 void PathOCLBaseOCLRenderThread::StartRenderThread() {

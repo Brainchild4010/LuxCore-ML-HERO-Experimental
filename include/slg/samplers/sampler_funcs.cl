@@ -30,6 +30,7 @@ OPENCL_FORCE_INLINE float Sampler_GetSample(
 		case RANDOM:
 			return RandomSampler_GetSample(taskConfig, index SAMPLER_PARAM);
 		case SOBOL:
+		case ZSOBOL:
 			return SobolSampler_GetSample(taskConfig, index SAMPLER_PARAM);
 		case METROPOLIS:
 			return MetropolisSampler_GetSample(taskConfig, index SAMPLER_PARAM);
@@ -53,6 +54,7 @@ OPENCL_FORCE_INLINE void Sampler_SplatSample(
 					SAMPLER_PARAM
 					FILM_PARAM);
 		case SOBOL:
+		case ZSOBOL:
 			return SobolSampler_SplatSample(taskConfig
 					SAMPLER_PARAM
 					FILM_PARAM);
@@ -88,6 +90,7 @@ OPENCL_FORCE_NOT_INLINE void Sampler_NextSample(
 					filmSubRegion2, filmSubRegion3
 					SAMPLER_PARAM);
 		case SOBOL:
+		case ZSOBOL:
 			return SobolSampler_NextSample(taskConfig,
 					filmNoise,
 					filmUserImportance,
@@ -135,6 +138,7 @@ OPENCL_FORCE_NOT_INLINE bool Sampler_Init(
 					filmSubRegion2, filmSubRegion3
 					SAMPLER_PARAM);
 		case SOBOL:
+		case ZSOBOL:
 			return SobolSampler_Init(taskConfig,
 					filmNoise,
 					filmUserImportance,

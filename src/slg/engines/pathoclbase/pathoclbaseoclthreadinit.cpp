@@ -20,6 +20,7 @@
 
 #include <boost/lexical_cast.hpp>
 #include <boost/algorithm/string/replace.hpp>
+#include <cstring>
 
 #include "luxcore/cfg.h"
 #include "luxrays/core/geometry/transform.h"
@@ -32,6 +33,8 @@
 #include "slg/renderconfig.h"
 #include "slg/engines/pathoclbase/pathoclbase.h"
 #include "slg/samplers/sobol.h"
+#include "slg/samplers/zsobolindex.h"
+#include "slg/samplers/zsobolsequence.h"
 #include "slg/utils/pathinfo.h"
 
 using namespace std;
@@ -365,7 +368,8 @@ void PathOCLBaseOCLRenderThread::InitSamplerSharedDataBuffer() {
 		size += sizeof(slg::ocl::RandomSamplerSharedData);
 	} else if (renderEngine->oclSampler->type == slg::ocl::METROPOLIS) {
 		// Nothing
-	} else if (renderEngine->oclSampler->type == slg::ocl::SOBOL) {
+	} else if ((renderEngine->oclSampler->type == slg::ocl::SOBOL) ||
+			(renderEngine->oclSampler->type == slg::ocl::ZSOBOL)) {
 		size += sizeof(slg::ocl::SobolSamplerSharedData);
 
 		// Plus the a pass field for each pixel
@@ -373,6 +377,11 @@ void PathOCLBaseOCLRenderThread::InitSamplerSharedDataBuffer() {
 
 		// Plus the Sobol directions array
 		size += sizeof(u_int) * renderEngine->pathTracer.eyeSampleSize * SOBOL_BITS;
+
+		// Passive ZSobol diagnostic directions (generator dimensions 0/1,
+		// 52 columns) and the small CPU-replay record block.
+		size += sizeof(u_int) * 2u * ZSOBOL_BITS;
+		size += sizeof(slg::ocl::GPUZSobolDiagnostic);
 	} else if (renderEngine->oclSampler->type == slg::ocl::TILEPATHSAMPLER) {
 		size += sizeof(slg::ocl::TilePathSamplerSharedData);
 
@@ -401,8 +410,10 @@ void PathOCLBaseOCLRenderThread::InitSamplerSharedDataBuffer() {
 		rssd.bucketIndex = 0;
 
 		intersectionDevice->EnqueueWriteBuffer(samplerSharedDataBuff, CL_TRUE, size, &rssd);
-	} else if (renderEngine->oclSampler->type == slg::ocl::SOBOL) {
+	} else if ((renderEngine->oclSampler->type == slg::ocl::SOBOL) ||
+			(renderEngine->oclSampler->type == slg::ocl::ZSOBOL)) {
 		char *buffer = new char[size];
+		const bool useZSobol = renderEngine->oclSampler->type == slg::ocl::ZSOBOL;
 
 		// Initialize SobolSamplerSharedData fields
 		slg::ocl::SobolSamplerSharedData *sssd = (slg::ocl::SobolSamplerSharedData *)buffer;
@@ -410,17 +421,56 @@ void PathOCLBaseOCLRenderThread::InitSamplerSharedDataBuffer() {
 		sssd->seedBase = renderEngine->seedBase;
 		sssd->bucketIndex = 0;
 		sssd->filmRegionPixelCount = filmRegionPixelCount;
+		sssd->sobolDirectionCount = renderEngine->pathTracer.eyeSampleSize;
+		sssd->zsobolFilmWidth = renderEngine->GetFilm().GetWidth();
+		sssd->zsobolFilmHeight = renderEngine->GetFilm().GetHeight();
+		sssd->zsobolSamplesPerPixel = useZSobol ?
+			renderEngine->oclSampler->zsobol.samplesPerPixel : 65536u;
+		const ZSobolIndex zsobolIndex(sssd->zsobolSamplesPerPixel,
+			sssd->zsobolFilmWidth, sssd->zsobolFilmHeight);
+		sssd->zsobolLog2SamplesPerPixel = zsobolIndex.GetLog2SamplesPerPixel();
+		sssd->zsobolBase4Digits = zsobolIndex.GetBase4DigitCount();
+		sssd->zsobolIndexBits = zsobolIndex.GetIndexBitCount();
+		if (sssd->zsobolIndexBits > ZSOBOL_BITS)
+			throw runtime_error("CUDA ZSOBOL requires " +
+				ToString(sssd->zsobolIndexBits) +
+				" extended index bits, but only " + ToString(ZSOBOL_BITS) +
+				" are available");
 
 		// Initialize all pass values. The pass buffer is attached at the
 		// end of slg::ocl::SobolSamplerSharedData
 		u_int *passBuffer = (u_int *)(buffer + sizeof(slg::ocl::SobolSamplerSharedData));
-		fill(passBuffer, passBuffer + filmRegionPixelCount, SOBOL_STARTOFFSET);
+		fill(passBuffer, passBuffer + filmRegionPixelCount,
+			useZSobol ? 0u : SOBOL_STARTOFFSET);
 
 		// Initialize the Sobol directions array values. The pass buffer is attached at the
 		// end of slg::ocl::SobolSamplerSharedData + all pass values
 
 		u_int *sobolDirections = (u_int *)(buffer + sizeof(slg::ocl::SobolSamplerSharedData) + sizeof(u_int) * filmRegionPixelCount);
 		SobolSequence::GenerateDirectionVectors(sobolDirections, renderEngine->pathTracer.eyeSampleSize);
+
+		u_int *zsobolDirections = sobolDirections +
+			renderEngine->pathTracer.eyeSampleSize * SOBOL_BITS;
+		SobolSequence::GenerateDirectionVectors(zsobolDirections, 2u, ZSOBOL_BITS);
+
+		slg::ocl::GPUZSobolDiagnostic *zdiag =
+			(slg::ocl::GPUZSobolDiagnostic *)(zsobolDirections + 2u * ZSOBOL_BITS);
+		memset(zdiag, 0, sizeof(*zdiag));
+		zdiag->enabled = useZSobol ? 0u : 1u;
+		zdiag->filmWidth = sssd->zsobolFilmWidth;
+		zdiag->filmHeight = sssd->zsobolFilmHeight;
+		zdiag->samplesPerPixel = sssd->zsobolSamplesPerPixel;
+		zdiag->log2SamplesPerPixel = sssd->zsobolLog2SamplesPerPixel;
+		zdiag->base4Digits = sssd->zsobolBase4Digits;
+		zdiag->indexBits = sssd->zsobolIndexBits;
+
+		if (useZSobol)
+			SLG_LOG("phase15pr CUDA_ZSOBOL_PRODUCTION_CONFIG thread=" << threadIndex <<
+				" active=1 sampler=ZSOBOL samplesPerPixelDomain=" <<
+				sssd->zsobolSamplesPerPixel << " indexBits=" <<
+				sssd->zsobolIndexBits <<
+				" generatorDimensions=2 startPass=0 sobolFallbackAvailable=1" <<
+				" noExtraSamplerDimensions=1 noAdditionalRays=1");
 
 		// Write the data
 		intersectionDevice->EnqueueWriteBuffer(samplerSharedDataBuff, CL_TRUE, size, buffer);
@@ -471,7 +521,8 @@ void PathOCLBaseOCLRenderThread::InitSamplesBuffer() {
 			sampleSize += 2 * sizeof(float) + 5 * sizeof(u_int) + sampleResultSize;	
 			break;
 		}
-		case slg::ocl::SOBOL: {
+		case slg::ocl::SOBOL:
+		case slg::ocl::ZSOBOL: {
 			sampleSize += sizeof(slg::ocl::SobolSample);
 			break;
 		}
@@ -504,7 +555,8 @@ void PathOCLBaseOCLRenderThread::InitSampleDataBuffer() {
 	if (renderEngine->oclSampler->type == slg::ocl::RANDOM) {
 		// To store IDX_SCREEN_X and IDX_SCREEN_Y
 		uDataSize = 2 * sizeof(float);
-	} else if (renderEngine->oclSampler->type == slg::ocl::SOBOL) {
+	} else if ((renderEngine->oclSampler->type == slg::ocl::SOBOL) ||
+			(renderEngine->oclSampler->type == slg::ocl::ZSOBOL)) {
 		// To store IDX_SCREEN_X and IDX_SCREEN_Y
 		uDataSize = 2 * sizeof(float);
 	} else if (renderEngine->oclSampler->type == slg::ocl::METROPOLIS) {

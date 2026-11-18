@@ -22,6 +22,8 @@
 #include "slg/engines/mlhero_version.h"
 #include "slg/engines/mlhero_unit_reflectance15fx.h"
 #include "slg/engines/mlhero_path_rr15fz.h"
+#include "slg/engines/mlhero_path_eye_hybrid15pv.h"
+#include "slg/engines/mlhero_path_hybrid_mis15pw.h"
 #include "mlherolog.h"
 #include <cstdio>
 #include <mutex>
@@ -1412,6 +1414,9 @@ PathTracer::~PathTracer() {
 void PathTracer::ResetMLHeroEstimator15fh() const {
     MLHeroReset15fh(mlHeroEnabled && mlHeroWavelengthCount>1 && mlHeroDiagnostics15fg);
     mlHeroPathRRStats15fz=MLHeroPathRRStats15fz();
+    mlHeroEyeHybrid15pv=MLHeroEyeHybridStats15pv();
+    mlHeroHybridMIS15pw=MLHeroHybridMIS15pw();
+    mlHeroHybridPrevious15pw=MLHeroHybridPrevious15pw();
 }
 // 15fh END
 void PathTracer::LogMLHeroMatteTranslucent15fg(const u_int threadIndex) const {
@@ -1423,9 +1428,17 @@ void PathTracer::LogMLHeroMatteTranslucent15fg(const u_int threadIndex) const {
     fprintf(f,"phase15fg TRANSPORT_AUDIT thread=%u eyeResults=%llu eyeNonfinite=%llu appliedNonfinite=%llu nonNeutralOrInvalidAppliedLanes=%llu globalCumulativeSnapshot=1 doNotSumSnapshots=1 onlyNewMaterialStages=1\n",threadIndex,mlHero15fgEyeResults.load(),mlHero15fgEyeNonfinite.load(),mlHero15fgAppliedNonfinite.load(),mlHero15fgRgbLanes.load());
     // 15fh BEGIN diagnostic-only
 fprintf(f,"phase15fi DEPTH_CONFIG engine=PATHCPU thread=%u total=%u diffuse=%u glossy=%u specular=%u rrStart=%u rrLimit=%.9g rrCounter=diffusePlusGlossy rrAfterSampledBounce=1 rrSkipSpecularBaseline=1 glassOverrideSee15fzConfig=1 lastVertexTest=nextPossibleEvent lastVertexDLS=firstVertexOnly rendererPhysicsChanged=1\n",threadIndex,maxPathDepth.depth,maxPathDepth.diffuseDepth,maxPathDepth.glossyDepth,maxPathDepth.specularDepth,rrDepth,rrImportanceCap);
-fprintf(f,"phase15fm PATH_MIS_CONFIG engine=PATHCPU thread=%u rendererPhysicsChanged=1 nativeBSDFEvalDlsPDF=RAW_DIRECTIONAL rrCompensation=THROUGHPUT_ONLY hybridEnabled=%u hybridAndBakeBaselineRetained=1 independentOfHeroAndDiagnostics=1 unchangedTransparencyFactor=1 BIDIR_UNCHANGED=1\n",threadIndex,hybridBackForwardEnable?1u:0u);
+fprintf(f,"phase15fm PATH_MIS_CONFIG engine=PATHCPU thread=%u rendererPhysicsChanged=1 nativeBSDFEvalDlsPDF=RAW_DIRECTIONAL rrCompensation=THROUGHPUT_ONLY hybridEnabled=%u hybridRawExperiment=%u bakeBaselineRetained=1 unchangedTransparencyFactor=1 BIDIR_UNCHANGED=1\n",threadIndex,hybridBackForwardEnable?1u:0u,mlHeroHybridMISRawExperiment15px?1u:0u);
+fprintf(f,"phase15px PATH_HYBRID_MIS_EXPERIMENT_CONFIG engine=PATHCPU thread=%u configured=%u effective=%u hybrid=%u mode=%s scoped=PATHCPU_HYBRID_EYE_DLS extraSamplerDimensions=0 lightTracingTransportUnchanged=1 eyeSpectralGlassRRStillDisabledInHybrid=1 diagnosticIndependent=1\n",threadIndex,mlHeroHybridMISRawExperiment15px?1u:0u,(mlHeroHybridMISRawExperiment15px&&hybridBackForwardEnable&&mlHeroRRCPUPath15fz)?1u:0u,hybridBackForwardEnable?1u:0u,(mlHeroHybridMISRawExperiment15px&&hybridBackForwardEnable&&mlHeroRRCPUPath15fz)?"RAW_DIRECTIONAL":"BASELINE");
 MLHeroWrite15fh(f,"PATHCPU",threadIndex);
     MLHeroPathRRWrite15fz(f,threadIndex,mlHeroRRCPUPath15fz,mlHeroRRGlassEtaExperiment,mlHeroRRMaterialExperiment);
+    MLHeroEyeHybridWrite15pv(f,threadIndex,hybridBackForwardEnable,rrDepth,rrImportanceCap);
+    MLHeroMISWrite15pw(f,threadIndex,hybridBackForwardEnable);
+    MLHeroPathLightRRWrite15pt(f,"PATHCPU",threadIndex,hybridBackForwardEnable,
+        mlHeroRRGlassEtaExperiment,mlHeroRRMaterialExperiment);
+    MLHeroPathLightRRWrite15pu(f,"PATHCPU",threadIndex,hybridBackForwardEnable,
+        mlHeroRRGlassLightTracingEnable,mlHeroRRGlassLightTracingDepth,
+        mlHeroRRGlassLightTracingCap);
 // 15fh END
     fclose(f);
 }
@@ -1566,7 +1579,13 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
                             // NEE and DirectHit. RR is compensated in throughput.
                             // BAKE proposals and hybrid light tracing keep their baseline.
                             // 15fm BEGIN live PDF policy
-                            const bool rawPathMIS15fm = useBSDFEVal && !hybridBackForwardEnable;
+                            const bool rawPathMIS15fm = useBSDFEVal && (!hybridBackForwardEnable ||
+                                (mlHeroRRCPUPath15fz && mlHeroHybridMISRawExperiment15px));
+                            if(mlHeroState15fh.enabled && mlHeroRRCPUPath15fz && hybridBackForwardEnable) {
+                                ++mlHeroEyeHybrid15pv.dls;
+                                mlHeroEyeHybrid15pv.dlsAdjusted+=!rawPathMIS15fm && directLightDepthInfo.GetRRDepth()>=rrDepth;
+                                mlHeroEyeHybrid15pv.dlsInvalid+=!std::isfinite(bsdfPdfW)||bsdfPdfW<0.f;
+                            }
     if (mlHeroState15fh.enabled) MLHeroRRAudit15fk(7,directLightDepthInfo.GetRRDepth(),bsdf.GetMaterialType(),event,bsdfEval,bsdfPdfW,0.f,rrImportanceCap,RenderEngine::RussianRouletteProb(bsdfEval,rrImportanceCap),(!rawPathMIS15fm && directLightDepthInfo.GetRRDepth() >= rrDepth),(!rawPathMIS15fm && directLightDepthInfo.GetRRDepth() >= rrDepth),false);
                             const float rawForwardPdf15fl=bsdfPdfW;
 							if (!rawPathMIS15fm && directLightDepthInfo.GetRRDepth() >= rrDepth) {
@@ -1587,6 +1606,17 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 								!shadowBsdf.hitPoint.throughShadowTransparency;
 
 							const float weight = misEnabled ? PowerHeuristic(directLightSamplingPdfW, bsdfPdfW) : 1.f;
+                            if(mlHeroState15fh.enabled && mlHeroRRCPUPath15fz && hybridBackForwardEnable) {
+                                const bool adjusted=!rawPathMIS15fm && directLightDepthInfo.GetRRDepth()>=rrDepth;
+                                const double q=adjusted?RenderEngine::RussianRouletteProb(bsdfEval,rrImportanceCap):1.;
+                                const double raw=static_cast<double>(rawForwardPdf15fl)*light->GetAvgPassThroughTransparency();
+                                const double dl=directLightSamplingPdfW;
+                                const bool valid=misEnabled && std::isfinite(raw) && raw>=0. &&
+                                    std::isfinite(dl) && dl>0. && std::isfinite(q) && q>=0. && q<=1.;
+                                const double ref=valid?MLHeroMISWeight15pw(dl,raw):0.;
+                                MLHeroMISRecord15pw(0u,directLightDepthInfo.depth,valid,
+                                    adjusted,adjusted,q,weight,ref);
+                            }
                             if(mlHeroState15fh.enabled) {
                                 unsigned skip15fl=MLHeroTerminalLightGuard15fl(*light,time);
                                 if(bsdf.GetMaterialType()!=MATTE && bsdf.GetMaterialType()!=MATTETRANSLUCENT)skip15fl=3u;
@@ -1763,6 +1793,10 @@ void PathTracer::DirectHitFiniteLight(SceneConstRef scene,
 	const Spectrum emittedRadiance = bsdf.GetEmittedRadiance(&directPdfA);
 
 	if (!emittedRadiance.Black()) {
+		if(mlHeroState15fh.enabled && mlHeroRRCPUPath15fz && hybridBackForwardEnable) {
+			if(pathInfo.lastBSDFEvent & SPECULAR)++mlHeroEyeHybrid15pv.finiteSpecular;
+			else ++mlHeroEyeHybrid15pv.finiteOther;
+		}
 		float weight;
 		if (!(pathInfo.lastBSDFEvent & SPECULAR)) {
 			auto& lightStrategy = scene.GetLightSources().GetIlluminateLightStrategy();
@@ -1780,6 +1814,17 @@ void PathTracer::DirectHitFiniteLight(SceneConstRef scene,
 
 			// MIS between BSDF sampling and direct light sampling
 			weight = PowerHeuristic(pathInfo.lastBSDFPdfW * lightSource->GetAvgPassThroughTransparency(), directPdfW * lightPickProb);
+			if(mlHeroState15fh.enabled && mlHeroRRCPUPath15fz && hybridBackForwardEnable) {
+				const auto &prev=mlHeroHybridPrevious15pw;
+				const bool matches=prev.available && prev.rawPdf==pathInfo.lastBSDFPdfW && prev.depth==pathInfo.depth.depth;
+				if(!prev.available)++mlHeroHybridMIS15pw.previousUnavailable[1];
+				else if(!matches)++mlHeroHybridMIS15pw.previousMismatch[1];
+				const double pdf=pathInfo.lastBSDFPdfW*lightSource->GetAvgPassThroughTransparency();
+				const double lightPdf=directPdfW*lightPickProb;
+				const bool valid=matches && std::isfinite(pdf) && pdf>=0. && std::isfinite(lightPdf) && lightPdf>=0. && (pdf>0.||lightPdf>0.);
+				const double ref=valid?MLHeroMISWeight15pw(pdf*prev.q,lightPdf):0.;
+				MLHeroMISRecord15pw(1u,pathInfo.depth.depth,valid,prev.nativeRR,prev.nativeRR,prev.q,weight,ref);
+			}
 		} else
 			weight = 1.f;
 
@@ -1839,6 +1884,10 @@ void PathTracer::DirectHitInfiniteLight(SceneConstRef scene,
 		float directPdfW;
 		const Spectrum envRadiance = envLight.GetRadiance(scene, bsdf, -ray.d, &directPdfW);
 		if (!envRadiance.Black()) {
+			if(mlHeroState15fh.enabled && mlHeroRRCPUPath15fz && hybridBackForwardEnable) {
+				if(pathInfo.lastBSDFEvent & SPECULAR)++mlHeroEyeHybrid15pv.infiniteSpecular;
+				else ++mlHeroEyeHybrid15pv.infiniteOther;
+			}
 			float weight;
 			if (!(pathInfo.lastBSDFEvent & SPECULAR)) {
 				const float lightPickProb = scene.GetLightSources().GetIlluminateLightStrategy().
@@ -1846,6 +1895,16 @@ void PathTracer::DirectHitInfiniteLight(SceneConstRef scene,
 
 				// MIS between BSDF sampling and direct light sampling
 				weight = PowerHeuristic(pathInfo.lastBSDFPdfW, directPdfW * lightPickProb);
+				if(mlHeroState15fh.enabled && mlHeroRRCPUPath15fz && hybridBackForwardEnable) {
+					const auto &prev=mlHeroHybridPrevious15pw;
+					const bool matches=prev.available && prev.rawPdf==pathInfo.lastBSDFPdfW && prev.depth==pathInfo.depth.depth;
+					if(!prev.available)++mlHeroHybridMIS15pw.previousUnavailable[2];
+					else if(!matches)++mlHeroHybridMIS15pw.previousMismatch[2];
+					const double pdf=pathInfo.lastBSDFPdfW, lightPdf=directPdfW*lightPickProb;
+					const bool valid=matches && std::isfinite(pdf) && pdf>=0. && std::isfinite(lightPdf) && lightPdf>=0. && (pdf>0.||lightPdf>0.);
+					const double ref=valid?MLHeroMISWeight15pw(pdf*prev.q,lightPdf):0.;
+					MLHeroMISRecord15pw(2u,pathInfo.depth.depth,valid,prev.nativeRR,prev.nativeRR,prev.q,weight,ref);
+				}
 			} else
 				weight = 1.f;
 
@@ -1890,8 +1949,8 @@ void PathTracer::DirectHitInfiniteLight(SceneConstRef scene,
 
 void PathTracer::GenerateEyeRay(CameraConstRef camera, FilmConstRef film, Ray &eyeRay,
 		PathVolumeInfo &volInfo, Sampler& sampler, SampleResult &sampleResult) const {
-	const float filmX = sampler.GetSample(0);
-	const float filmY = sampler.GetSample(1);
+	float filmX, filmY;
+	sampler.GetSample2D(0u, &filmX, &filmY);
 
 	// Use fast pixel filtering, like the one used in TILEPATH.
 
@@ -1916,8 +1975,10 @@ void PathTracer::GenerateEyeRay(CameraConstRef camera, FilmConstRef film, Ray &e
 	const float timeSample = sampler.GetSample(4);
 	const float time = camera.GenerateRayTime(timeSample);
 
+	float lensU0, lensU1;
+	sampler.GetSample2D(2u, &lensU0, &lensU1);
 	camera.GenerateRay(time, sampleResult.filmX, sampleResult.filmY, &eyeRay, &volInfo,
-		sampler.GetSample(2), sampler.GetSample(3));
+		lensU0, lensU1);
 }
 
 //------------------------------------------------------------------------------
@@ -1929,9 +1990,12 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		Ray &eyeRay,  const luxrays::Spectrum &eyeTroughput,
 		vector<SampleResult> &sampleResults) const {
 	mlHeroContinuation15ev = MLHeroPathContinuation15ev();
+    mlHeroHybridPrevious15pw=MLHeroHybridPrevious15pw();
     const bool spectralRR15fz=mlHeroRRCPUPath15fz && !hybridBackForwardEnable &&
         mlHeroEnabled && mlHeroWavelengthCount>1 &&
         (mlHeroRRGlassEtaExperiment || mlHeroRRMaterialExperiment);
+    const bool eyeHybridAudit15pv=mlHeroState15fh.enabled && mlHeroRRCPUPath15fz &&
+        hybridBackForwardEnable && mlHeroEnabled && mlHeroWavelengthCount>1;
     bool etaValid15fz=true;
     double eta15fz[8]={1.,1.,1.,1.,1.,1.,1.,1.};
 // 15fg BEGIN
@@ -2158,12 +2222,14 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
             MLHeroPathContinuationStart15ev(bsdf, GLOSSY, Spectrum(1.f),
                 mlHeroPacketTransportValid15ev, mlHeroLaneCount15ev,
                 mlHeroLaneThroughput15ev, pathInfo.depth.depth);
+		float lightU0, lightU1;
+		sampler.GetSample2D(sampleOffset + 2u, &lightU0, &lightU1);
 		const DirectLightResult directLightResult = DirectLightSampling(
 				device, scene,
 				eyeRay.time,
 				sampler.GetSample(sampleOffset + 1),
-				sampler.GetSample(sampleOffset + 2),
-				sampler.GetSample(sampleOffset + 3),
+				lightU0,
+				lightU1,
 				sampler.GetSample(sampleOffset + 4),
 				sampler.GetSample(sampleOffset + 5),
 				pathInfo, 
@@ -2201,9 +2267,10 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				cosSampledDir = -1.f;
 				bsdfEvent = pathInfo.lastBSDFEvent;
 			} else {
+				float bsdfU0, bsdfU1;
+				sampler.GetSample2D(sampleOffset + 6u, &bsdfU0, &bsdfU1);
 				bsdfSample = bsdf.Sample(&sampledDir,
-						sampler.GetSample(sampleOffset + 6),
-						sampler.GetSample(sampleOffset + 7),
+						bsdfU0, bsdfU1,
 						&bsdfPdfW, &cosSampledDir, &bsdfEvent);
 				pathInfo.isPassThroughPath = false;
 // 15fg BEGIN
@@ -2266,10 +2333,15 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 			sampleResult.firstPathVertexEvent = bsdfEvent;
 
 		pathInfo.AddVertex(bsdf, bsdfEvent, bsdfPdfW, hybridBackForwardGlossinessThreshold);
+		if(eyeHybridAudit15pv) {
+			++mlHeroEyeHybrid15pv.storedPdfChecks;
+			mlHeroEyeHybrid15pv.storedPdfMismatch+=
+				!std::isfinite(bsdfPdfW)||bsdfPdfW!=pathInfo.lastBSDFPdfW;
+		}
 
         // 15fz: retain camera eta history independently of diagnostic logging.
         const bool idealGlass15fz=bsdf.GetMaterialType()==GLASS && (bsdfEvent & SPECULAR);
-        if(spectralRR15fz && (bsdfEvent & TRANSMIT)) {
+        if((spectralRR15fz || eyeHybridAudit15pv) && (bsdfEvent & TRANSMIT)) {
             if(!idealGlass15fz || !mlHeroPathNativeSample15fg || !etaValid15fz)
                 etaValid15fz=false;
             else {
@@ -2456,6 +2528,15 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
         // Select from ACTUAL post-material spectral lanes, then divide each live
         // representation and the classic multiplier exactly once. PATH collapse
         // uses count=1 without BIDIR's xN, so there is no /configuredN here.
+        if(eyeHybridAudit15pv && idealGlass15fz) {
+            const bool continuation=mlHeroContinuation15ev.active;
+            const bool valid=continuation?mlHeroContinuation15ev.valid:mlHeroPacketTransportValid15ev;
+            const Spectrum *post=continuation?mlHeroContinuation15ev.tp:mlHeroLaneThroughput15ev;
+            const u_int count=continuation?mlHeroContinuation15ev.count:mlHeroLaneCount15ev;
+            MLHeroEyeHybridCandidate15pv(pathInfo.depth.depth,rrDepth,
+                (bsdfEvent & TRANSMIT)!=0,nativeRR15fz,mlHeroPathNativeSample15fg,etaValid15fz,valid,
+                continuation&&mlHeroContinuation15ev.collapsed,post,count,eta15fz,rrImportanceCap);
+        }
         if(deferRR15fz) {
             const bool useContinuation15fz=mlHeroContinuation15ev.active;
             const bool valid15fz=etaValid15fz && (useContinuation15fz ?
@@ -2524,6 +2605,16 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 			mlHeroPacketTransportValid15ev, mlDispersionSnapshotTaken, rrProb,
 			mlHeroLaneCount15ev, glassTpBefore15ev, mlHeroLaneThroughput15ev);
 
+		if(eyeHybridAudit15pv) {
+			// Shadow/pass-through sampling carries a different PDF history; mark it unavailable.
+			mlHeroHybridPrevious15pw.available=mlHeroPathNativeSample15fg &&
+				std::isfinite(bsdfPdfW) && bsdfPdfW>=0.f && std::isfinite(rrProb) && rrProb>0.f && rrProb<=1.f;
+			mlHeroHybridPrevious15pw.nativeRR=nativeRR15fz;
+			mlHeroHybridPrevious15pw.rawPdf=bsdfPdfW;
+			mlHeroHybridPrevious15pw.q=rrProb;
+			mlHeroHybridPrevious15pw.depth=pathInfo.depth.depth;
+			mlHeroHybridPrevious15pw.material=static_cast<unsigned>(bsdf.GetMaterialType());
+		}
 		pathThroughput *= bsdfSample;
 		verify (!pathThroughput.IsNaN() && !pathThroughput.IsInf());
 
@@ -2821,6 +2912,8 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 	sampleResults.clear();
 	SetMLHeroEnabled(mlHeroEnabled);
 	mlHeroRoughGlassFresnelImportance = mlHeroRoughGlassFresnelImportanceConfig;
+	MLHeroLightBegin15pq();
+	MLHeroPathLightRRBegin15pt();
 
 	// ML CPU PATH HERO for the optional CPU light-tracing path. Keep this
 	// state independent from the eye path and reuse the first light BSDF-X
@@ -2840,26 +2933,37 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 	}
 
 	Spectrum lightPathFlux;
+	// 15pt diagnostic-only relative transport: unit start, deliberately
+	// independent from light emission and light selection/emission PDFs.
+	Spectrum relativeRRThroughput15pt(1.f);
+	bool relativeRRValid15pt=true;
 
 	const float timeSample = sampler.GetSample(8);
 	const float time = scene.GetCamera().GenerateRayTime(timeSample);
 
 	// Select one light source
-	float lightPickPdf;
+	float lightPickPdf = 0.f;
 	auto light = scene.GetLightSources().GetEmitLightStrategy().
 			SampleLights(scene, sampler.GetSample(0), &lightPickPdf);
+	MLHeroLightSelection15pq(bool(light), lightPickPdf);
 
 	if (light) {
 		// Initialize the light path
 		Ray nextEventRay;
-		float lightEmitPdfW;
+		float lightEmitPdfW = 0.f;
+		float lightPosU0, lightPosU1, lightDirU0, lightDirU1;
+		sampler.GetSample2D(1u, &lightPosU0, &lightPosU1);
+		sampler.GetSample2D(3u, &lightDirU0, &lightDirU1);
 		lightPathFlux = light->Emit(scene,
-				time, sampler.GetSample(1), sampler.GetSample(2),
-				sampler.GetSample(3), sampler.GetSample(4), sampler.GetSample(5),
+				time, lightPosU0, lightPosU1,
+				lightDirU0, lightDirU1, sampler.GetSample(5),
 				nextEventRay, lightEmitPdfW);
+		MLHeroLightEmission15pq(lightPathFlux, lightEmitPdfW);
 
-		if (lightPathFlux.Black())
+		if (lightPathFlux.Black()) {
+			MLHeroLightFinish15pq(sampleResults);
 			return;
+		}
 
 		lightPathFlux /= lightEmitPdfW * lightPickPdf;
 		assert (!lightPathFlux.IsNaN() && !lightPathFlux.IsInf());
@@ -2886,6 +2990,7 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 			const bool hit = scene.Intersect(device, LIGHT_RAY | INDIRECT_RAY, &pathInfo.volume, sampler.GetSample(sampleOffset),
 					&nextEventRay, &nextEventRayHit, &bsdf,
 					&connectionThroughput);
+			MLHeroLightVertex15pq(pathInfo.depth.depth, hit);
 			if (!hit) {
 				// Ray lost in space...
 				break;
@@ -2894,33 +2999,43 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 			// Check if it is something with a not black shadow transparency
 			// and stop if it has. Direct light sampling will take care of
 			// this kind of paths.
-			if (!bsdf.GetPassThroughShadowTransparency().Black() & !bsdf.GetPassThroughShadowTransparencyOverride())
+			if (!bsdf.GetPassThroughShadowTransparency().Black() & !bsdf.GetPassThroughShadowTransparencyOverride()) {
+				MLHeroLightTransparencyStop15pq();
 				break;
+			}
 
 			// Something was hit
 
 			lightPathFlux *= connectionThroughput;
+			MLHeroPathLightRRAdvance15pt(relativeRRThroughput15pt,
+				relativeRRValid15pt,connectionThroughput,true);
 
 			//--------------------------------------------------------------
 			// Try to connect the light path vertex with the eye
 			//--------------------------------------------------------------
 
-			scene.GetCamera().SampleLens(time, sampler.GetSample(6), sampler.GetSample(7),
-				&pathInfo.lensPoint);
+			float lensU0, lensU1;
+			sampler.GetSample2D(6u, &lensU0, &lensU1);
+			scene.GetCamera().SampleLens(time, lensU0, lensU1, &pathInfo.lensPoint);
 
+			const u_int sampleResultCountBefore = sampleResults.size();
 			if (ConnectToEyeCallBack){
 				ConnectToEyeCallBack(pathInfo, bsdf, light->GetID(), lightPathFlux, sampleResults);
 			} else {
+				float connectU0, connectU1;
+				sampler.GetSample2D(sampleOffset + 1u, &connectU0, &connectU1);
 				ConnectToEye(device, scene, film,
 						nextEventRay.time,
-						sampler.GetSample(sampleOffset + 1),
-						sampler.GetSample(sampleOffset + 2),
+						connectU0, connectU1,
 						sampler.GetSample(sampleOffset + 3),
 						*light, bsdf, lightPathFlux, pathInfo, sampleResults);
 			}
+			MLHeroLightConnect15pq(pathInfo.depth.depth, sampleResultCountBefore, sampleResults.size());
 
-			if (pathInfo.depth.depth == maxPathDepth.depth - 1)
+			if (pathInfo.depth.depth == maxPathDepth.depth - 1) {
+				MLHeroLightDepthStop15pq();
 				break;
+			}
 
 			//--------------------------------------------------------------
 			// Build the next vertex path ray
@@ -2930,12 +3045,44 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 			Vector sampledDir;
 			BSDFEvent bsdfEvent;
 			float cosSampleDir;
+			float bsdfU0, bsdfU1;
+			sampler.GetSample2D(sampleOffset + 4u, &bsdfU0, &bsdfU1);
 			Spectrum bsdfSample = bsdf.Sample(&sampledDir,
-						sampler.GetSample(sampleOffset + 4),
-						sampler.GetSample(sampleOffset + 5),
+						bsdfU0, bsdfU1,
 					&bsdfPdf, &cosSampleDir, &bsdfEvent);
+			MLHeroLightBSDF15pq(bsdfPdf, bsdfSample.Black());
 			if (bsdfSample.Black())
 				break;
+
+			// 15ps: observe the exact light-side Glass transport convention.
+			// BSDF::Sample() has already applied the IMPORTANCE/adjoint wrapper.
+			// The radiance eta history below is counterfactual only and is never
+			// used for a survival decision or throughput update.
+			const bool transmit15ps=(bsdfEvent & TRANSMIT)!=0;
+			const bool idealGlass15ps=bsdf.GetMaterialType()==GLASS &&
+				(bsdfEvent & SPECULAR)!=0;
+			bool etaHelperValid15ps=false;
+			double eta2_15ps=1.;
+			if(transmit15ps&&idealGlass15ps) {
+				float nc=0.f,nt=0.f,ntLambda=0.f,fresnel=0.f,eta=0.f,eta2=0.f;
+				float transport=0.f,directionDelta=0.f;
+				Spectrum debug;
+				etaHelperValid15ps=bsdf.EvaluateMLHeroGlassDebugAtWaveLength(
+					sampledDir,bsdfEvent,bsdfPdf,GetMLHeroWaveLengthAt(0),
+					&nc,&nt,&ntLambda,&fresnel,&eta,&eta2,&transport,
+					&directionDelta,&debug);
+				eta2_15ps=eta2;
+			}
+			bool adjointValid15ps=true;
+			if(transmit15ps) {
+				const double fixedNG=AbsDot(bsdf.hitPoint.fixedDir,bsdf.hitPoint.geometryN);
+				const double sampledNG=AbsDot(sampledDir,bsdf.hitPoint.geometryN);
+				adjointValid15ps=bsdf.hitPoint.fromLight&&std::isfinite(fixedNG)&&
+					std::isfinite(sampledNG)&&fixedNG>1e-20&&sampledNG>=0.;
+			}
+			MLHeroPathLightRREta15pt(transmit15ps,idealGlass15ps,
+				bsdf.hitPoint.fromLight,etaHelperValid15ps,eta2_15ps,
+				adjointValid15ps);
 
 
 			pathInfo.AddVertex(bsdf, bsdfEvent, hybridBackForwardGlossinessThreshold);
@@ -2946,20 +3093,72 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 					// used in light tracing part of hybrid rendering. In this case
 					// I render also some not-caustic sample to make an "easy"
 					// computation of the avg. image luminance.
-					(pathInfo.depth.diffuseDepth + pathInfo.depth.glossyDepth > 1))
+					(pathInfo.depth.diffuseDepth + pathInfo.depth.glossyDepth > 1)) {
+				MLHeroLightNonSpecularStop15pq();
 				break;
-
-			// Russian Roulette
-			if (pathInfo.UseRR(rrDepth)) {
-				// Russian Roulette
-				const float rrProb = RenderEngine::RussianRouletteProb(bsdfSample, rrImportanceCap);
-				if (rrProb < sampler.GetSample(sampleOffset + 6))
-					break;
-
-				// Increase path contribution
-				bsdfSample /= rrProb;
 			}
 
+			// Russian Roulette. Native behavior remains the exact fallback and is
+			// completely untouched while the explicit light-tracing switch is off.
+			const bool rrActive15ps=pathInfo.UseRR(rrDepth);
+			const float rrProb15ps=RenderEngine::RussianRouletteProb(bsdfSample,rrImportanceCap);
+			float rrRandom15ps=-1.f;
+			bool survivedRR15ps=true;
+			if(rrActive15ps) {
+				rrRandom15ps=sampler.GetSample(sampleOffset+6);
+				survivedRR15ps=rrProb15ps>=rrRandom15ps;
+			}
+			unsigned materialKind15ps=5u;
+			switch(bsdf.GetMaterialType()) {
+				case GLASS: materialKind15ps=0u;break;
+				case ROUGHGLASS: materialKind15ps=1u;break;
+				case MATTE: materialKind15ps=2u;break;
+				case METAL2: materialKind15ps=3u;break;
+				case GLOSSY2: materialKind15ps=4u;break;
+				default:break;
+			}
+			const bool requested15ps=materialKind15ps<=1u?
+				mlHeroRRGlassEtaExperiment:
+				(materialKind15ps<=4u?mlHeroRRMaterialExperiment:false);
+			MLHeroPathLightRRRecord15pt(materialKind15ps,pathInfo.depth.depth,
+				requested15ps,rrActive15ps,rrProb15ps,rrRandom15ps,
+				rrActive15ps&&!survivedRR15ps,lightPathFlux,
+				relativeRRThroughput15pt,relativeRRValid15pt,bsdfSample,
+				rrImportanceCap);
+
+			const bool glassLightEligible15pu=mlHeroRRGlassLightTracingEnable&&
+				hybridBackForwardEnable&&mlHeroEnabled&&mlHeroWavelengthCount>1&&
+				materialKind15ps<=1u&&
+				pathInfo.depth.depth>=mlHeroRRGlassLightTracingDepth;
+			float glassLightQ15pu=1.f;
+			double glassLightBeta15pu=0.;
+			const bool glassLightValid15pu=glassLightEligible15pu&&
+				MLHeroPathLightRRCandidate15pu(relativeRRThroughput15pt,
+					relativeRRValid15pt,bsdfSample,mlHeroRRGlassLightTracingCap,
+					&glassLightQ15pu,&glassLightBeta15pu);
+
+			const bool selectedRRActive15pu=glassLightValid15pu||rrActive15ps;
+			const float selectedRRQ15pu=glassLightValid15pu?
+				glassLightQ15pu:rrProb15ps;
+			float selectedRRRandom15pu=rrRandom15ps;
+			if(glassLightValid15pu&&selectedRRRandom15pu<0.f)
+				selectedRRRandom15pu=sampler.GetSample(sampleOffset+6);
+			const bool selectedRRSurvived15pu=!selectedRRActive15pu||
+				selectedRRQ15pu>=selectedRRRandom15pu;
+
+			MLHeroPathLightRRRecord15pu(materialKind15ps,pathInfo.depth.depth,
+				glassLightEligible15pu,glassLightValid15pu,glassLightQ15pu,
+				glassLightBeta15pu,!selectedRRSurvived15pu,rrActive15ps,
+				rrProb15ps,rrRandom15ps,rrActive15ps&&!survivedRR15ps,
+				mlHeroRRGlassLightTracingCap);
+			if(selectedRRActive15pu) {
+				MLHeroLightRR15pq(selectedRRQ15pu,selectedRRSurvived15pu);
+				if(!selectedRRSurvived15pu)break;
+				bsdfSample/=selectedRRQ15pu;
+			}
+
+			MLHeroPathLightRRAdvance15pt(relativeRRThroughput15pt,
+				relativeRRValid15pt,bsdfSample,false);
 			lightPathFlux *= bsdfSample;
 			verify (!lightPathFlux.IsNaN() && !lightPathFlux.IsInf());
 
@@ -2977,6 +3176,7 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 				mlLightSampleResult.radiance[j] *= mlDispersionColor;
 		}
 	}
+	MLHeroLightFinish15pq(sampleResults);
 }
 
 //------------------------------------------------------------------------------
@@ -3095,7 +3295,14 @@ void PathTracer::ParseOptions(
 	mlHeroQuarterCycling = cfg.Get(defaultProps.Get("path.mlhero.quartercycling")).Get<bool>();
     mlHeroRRGlassEtaExperiment=cfg.Get(defaultProps.Get("path.mlhero.rr.glassetaexperiment")).Get<bool>();
     mlHeroRRMaterialExperiment=cfg.Get(defaultProps.Get("path.mlhero.rr.materialexperiment")).Get<bool>();
+    mlHeroHybridMISRawExperiment15px=cfg.Get(defaultProps.Get("path.mlhero.hybridmis.rawexperiment")).Get<bool>();
     mlHeroRRCPUPath15fz=cfg.Get(Property("renderengine.type")("PATHCPU")).Get<string>()=="PATHCPU";
+    mlHeroRRGlassLightTracingEnable=cfg.Get(defaultProps.Get("path.mlhero.rr.glass.lighttracing.enable")).Get<bool>();
+    mlHeroRRGlassLightTracingDepth=(u_int)Max(1,
+        cfg.Get(defaultProps.Get("path.mlhero.rr.glass.lighttracing.depth")).Get<int>());
+    mlHeroRRGlassLightTracingCap=Clamp(
+        cfg.Get(defaultProps.Get("path.mlhero.rr.glass.lighttracing.cap")).Get<double>(),
+        .000001,1.0);
 
 
 // 15fg BEGIN
@@ -3184,6 +3391,10 @@ PropertiesUPtr PathTracer::ToProperties(const Properties &cfg) {
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.quartercycling")) <<
             cfg.Get(GetDefaultProps()->Get("path.mlhero.rr.glassetaexperiment")) <<
             cfg.Get(GetDefaultProps()->Get("path.mlhero.rr.materialexperiment")) <<
+            cfg.Get(GetDefaultProps()->Get("path.mlhero.hybridmis.rawexperiment")) <<
+            cfg.Get(GetDefaultProps()->Get("path.mlhero.rr.glass.lighttracing.enable")) <<
+            cfg.Get(GetDefaultProps()->Get("path.mlhero.rr.glass.lighttracing.depth")) <<
+            cfg.Get(GetDefaultProps()->Get("path.mlhero.rr.glass.lighttracing.cap")) <<
 // 15fg BEGIN
             cfg.Get(GetDefaultProps()->Get("path.mlhero.genericreflectancecompensation")) <<
             cfg.Get(GetDefaultProps()->Get("path.mlhero.diagnostics")) <<
@@ -3215,6 +3426,10 @@ PropertiesUPtr PathTracer::GetDefaultProps() {
 			Property("path.mlhero.quartercycling")(true) <<
             Property("path.mlhero.rr.glassetaexperiment")(false) <<
             Property("path.mlhero.rr.materialexperiment")(false) <<
+            Property("path.mlhero.hybridmis.rawexperiment")(false) <<
+            Property("path.mlhero.rr.glass.lighttracing.enable")(false) <<
+            Property("path.mlhero.rr.glass.lighttracing.depth")(8) <<
+            Property("path.mlhero.rr.glass.lighttracing.cap")(.5f) <<
 // 15fg BEGIN
             Property("path.mlhero.genericreflectancecompensation")(true) <<
             Property("path.mlhero.diagnostics")(false) <<

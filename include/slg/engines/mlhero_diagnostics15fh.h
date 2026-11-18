@@ -8,6 +8,7 @@
 #include "slg/engines/mlhero_material_rr15fu.h"
 #include "slg/engines/mlhero_material_rr_experiment15fv.h"
 #include "slg/engines/mlhero_rr_experiment15ft.h"
+#include "slg/engines/mlhero_path_light_rr15pu.h"
 #include <cmath>
 #include <cstdio>
 namespace slg { namespace {
@@ -77,6 +78,20 @@ struct MLHeroState15fh {
     MLHeroRegion15fh regions[MLHeroRegions15fh];
 };
 static thread_local MLHeroState15fh mlHeroState15fh;
+struct MLHeroLightTrace15pq {
+    bool enabled=false, active=false;
+    unsigned long long paths=0, selectedLights=0, nullLights=0, blackEmissions=0;
+    unsigned long long hitVertices=0, misses=0, transparencyStops=0;
+    unsigned long long connectAttempts=0, visibleConnections=0;
+    unsigned long long bsdfBlackStops=0, nonSpecularStops=0, rrStops=0, depthStops=0;
+    unsigned long long invalidLightPickPdf=0, invalidEmitPdf=0, invalidBSDFPdf=0, invalidRR=0;
+    unsigned long long blackEmissionZeroPdfSafe=0, blackEmissionValidPdf=0;
+    unsigned long long nonBlackInvalidEmitPdf=0, invalidEmitFlux=0;
+    unsigned long long results=0, invalidResults=0, depth[67]={}, connectionDepth[67]={};
+    unsigned maxDepth=0;
+    double rgb[3]={};
+};
+static thread_local MLHeroLightTrace15pq mlHeroLightTrace15pq;
 static void MLHeroReset15fh(bool enabled) {
     MLHeroRRLiveReset15ft(enabled);
     MLHeroRRReset15fs(enabled);
@@ -85,7 +100,54 @@ static void MLHeroReset15fh(bool enabled) {
     MLHeroVolumeReset15fp(enabled);
     MLHeroVolumeCandidateReset15fq();
     MLHeroVolumeReferenceReset15fr();
+    MLHeroPathLightRRReset15pu(enabled);
     mlHeroState15fh=MLHeroState15fh(); mlHeroState15fh.enabled=enabled;
+    mlHeroLightTrace15pq=MLHeroLightTrace15pq(); mlHeroLightTrace15pq.enabled=enabled;
+}
+static void MLHeroLightBegin15pq() {
+    auto&s=mlHeroLightTrace15pq;if(!s.enabled)return;s.active=true;++s.paths;
+}
+static void MLHeroLightSelection15pq(bool selected,double pdf) {
+    auto&s=mlHeroLightTrace15pq;if(!s.enabled||!s.active)return;
+    if(selected)++s.selectedLights;else ++s.nullLights;
+    if(selected&&(!std::isfinite(pdf)||pdf<=0.))++s.invalidLightPickPdf;
+}
+template<class Color> static void MLHeroLightEmission15pq(const Color&flux,double pdf) {
+    auto&s=mlHeroLightTrace15pq;if(!s.enabled||!s.active)return;
+    const bool black=flux.Black();
+    const bool invalidPdf=!std::isfinite(pdf)||pdf<=0.;
+    const bool invalidFlux=flux.IsNaN()||flux.IsInf();
+    if(black){++s.blackEmissions;if(invalidPdf)++s.blackEmissionZeroPdfSafe;else ++s.blackEmissionValidPdf;}
+    else if(invalidPdf)++s.nonBlackInvalidEmitPdf;
+    if(invalidFlux)++s.invalidEmitFlux;
+    if(invalidPdf||invalidFlux)++s.invalidEmitPdf;
+}
+static void MLHeroLightVertex15pq(unsigned depth,bool hit) {
+    auto&s=mlHeroLightTrace15pq;if(!s.enabled||!s.active)return;
+    const unsigned bin=depth<=64?depth:65;if(hit){++s.hitVertices;++s.depth[bin];}else ++s.misses;
+    if(depth>s.maxDepth)s.maxDepth=depth;
+}
+static void MLHeroLightTransparencyStop15pq(){auto&s=mlHeroLightTrace15pq;if(s.enabled&&s.active)++s.transparencyStops;}
+static void MLHeroLightConnect15pq(unsigned depth,unsigned before,unsigned after) {
+    auto&s=mlHeroLightTrace15pq;if(!s.enabled||!s.active)return;++s.connectAttempts;
+    if(after>before){s.visibleConnections+=after-before;s.connectionDepth[depth<=64?depth:65]+=after-before;}
+}
+static void MLHeroLightBSDF15pq(double pdf,bool black) {
+    auto&s=mlHeroLightTrace15pq;if(!s.enabled||!s.active)return;
+    if(black)++s.bsdfBlackStops;if(!black&&(!std::isfinite(pdf)||pdf<=0.))++s.invalidBSDFPdf;
+}
+static void MLHeroLightNonSpecularStop15pq(){auto&s=mlHeroLightTrace15pq;if(s.enabled&&s.active)++s.nonSpecularStops;}
+static void MLHeroLightRR15pq(double q,bool survived) {
+    auto&s=mlHeroLightTrace15pq;if(!s.enabled||!s.active)return;
+    if(!std::isfinite(q)||q<=0.||q>1.)++s.invalidRR;if(!survived)++s.rrStops;
+}
+static void MLHeroLightDepthStop15pq(){auto&s=mlHeroLightTrace15pq;if(s.enabled&&s.active)++s.depthStops;}
+template<class Results> static void MLHeroLightFinish15pq(const Results&results) {
+    auto&s=mlHeroLightTrace15pq;if(!s.enabled||!s.active)return;
+    for(const auto&r:results){++s.results;bool ok=true;double sum[3]={};
+        for(unsigned g=0;g<r.radiance.Size();++g)for(unsigned c=0;c<3;++c){const double v=r.radiance[g].c[c];ok=ok&&std::isfinite(v);sum[c]+=v;}
+        if(!ok){++s.invalidResults;continue;}for(unsigned c=0;c<3;++c)s.rgb[c]+=sum[c];}
+    s.active=false;
 }
 static void MLHeroCycle15fh() {
     if(!mlHeroState15fh.enabled)return;
@@ -252,6 +314,11 @@ static void MLHeroWrite15fh(FILE*f,const char*engine,unsigned thread) {
     MLHeroVolumeCandidateWrite15fq(f,engine,thread);
     MLHeroVolumeReferenceWrite15fr(f,engine,thread);
     const auto&s=mlHeroState15fh;if(!f||!s.enabled)return;
+    const auto&lt=mlHeroLightTrace15pq;
+    fprintf(f,"phase15pq PATH_LIGHTTRACE_CONFIG engine=%s thread=%u enabled=%u diagnosticsOnly=1 rendererPhysicsChanged=0 noAdditionalRays=1 noAdditionalSamplerDimensions=1 sampler=METROPOLIS separateFromZSobolEye=1 postHeroReconstructionRGB=1 depthBins=0_64_OVER64\n",engine,thread,lt.enabled?1u:0u);
+    fprintf(f,"phase15pq PATH_LIGHTTRACE_SUMMARY engine=%s thread=%u paths=%llu selectedLights=%llu nullLights=%llu blackEmissions=%llu hitVertices=%llu misses=%llu transparencyStops=%llu connectAttempts=%llu visibleConnections=%llu bsdfBlackStops=%llu nonSpecularStops=%llu rrStops=%llu depthStops=%llu invalidLightPickPdf=%llu legacyInvalidEmitPdfOrFlux=%llu blackEmissionZeroPdfSafe=%llu blackEmissionValidPdf=%llu nonBlackInvalidEmitPdf=%llu invalidEmitFlux=%llu invalidBSDFPdf=%llu invalidRR=%llu sampleResults=%llu invalidResults=%llu maxDepth=%u sumRGB=(%.17g,%.17g,%.17g)\n",engine,thread,lt.paths,lt.selectedLights,lt.nullLights,lt.blackEmissions,lt.hitVertices,lt.misses,lt.transparencyStops,lt.connectAttempts,lt.visibleConnections,lt.bsdfBlackStops,lt.nonSpecularStops,lt.rrStops,lt.depthStops,lt.invalidLightPickPdf,lt.invalidEmitPdf,lt.blackEmissionZeroPdfSafe,lt.blackEmissionValidPdf,lt.nonBlackInvalidEmitPdf,lt.invalidEmitFlux,lt.invalidBSDFPdf,lt.invalidRR,lt.results,lt.invalidResults,lt.maxDepth,lt.rgb[0],lt.rgb[1],lt.rgb[2]);
+    for(unsigned d=0;d<67;++d)if(lt.depth[d]||lt.connectionDepth[d])
+        fprintf(f,"phase15pq PATH_LIGHTTRACE_DEPTH engine=%s thread=%u depthBin=%u kind=%s hitVertices=%llu visibleConnections=%llu\n",engine,thread,d,d<=64?"EXACT":(d==65?"OVER64":"UNKNOWN"),lt.depth[d],lt.connectionDepth[d]);
     fprintf(f,"phase15fh ESTIMATOR_CONFIG engine=%s thread=%u threadLocalPartition=1 sumThreadsOnce=1 cycles=%llu generatedEyes=%llu width=%u height=%u preClamp=1 preImagePipeline=1 filterWeightApplied=0 samplerWeightApplied=0 eyeMeanDenominator=finiteEyes rawScreenSumsNotEyeEnergy=1 nonfiniteExcludedFromDiagnosticsOnly=1 regions=FULL,BALL,SOCKEL_LEFT ROI_TOP_ORIGIN=1 BALL=0.21,0.24,0.74,0.60 SOCKEL_LEFT=0.18,0.65,0.27,0.82\n",engine,thread,s.cycles,s.generatedEyes,s.width,s.height);
     fprintf(f,"phase15fk RR_CONFIG engine=%s thread=%u diagnosticsOnly=1 rendererPhysicsChanged=0 candidateApplied=0 capIsMinimumSurvival=1 candidate=directionalEvalDivForwardPDF reverseCandidateNotProven=1 sumsDenominator=validCalls noEnergyEstimate=1 detailBudgetPerStage=8 threadLocalPartition=1 stageCallsIncludeRejectedSamples=1\n",engine,thread);
     fprintf(f,"phase15fl MIS_CONFIG engine=%s thread=%u rendererPhysicsChanged=0 candidateApplied=0 pairedHitReconstructed=1 fullBidirClosure=0 rawOtherIsReferenceOnly=1 eligibility=MatteOrMatteTranslucentSurfacePlainFlatTrianglePositionIndependentLightPick noAdditionalRays=1 noAdditionalSamplerDimensions=1 tolerance=1e-5 skippedReasons=1_MISOrVisibility,2_Depth,3_LightOrMaterial,4_Strategy,5_Volume,6_LightNormals,7_Other\n",engine,thread);
@@ -263,9 +330,16 @@ static void MLHeroWrite15fh(FILE*f,const char*engine,unsigned thread) {
         if(a.valid)fprintf(f,"phase15fn BIDIR_RAW_DETAIL engine=%s thread=%u stage=%s depthBin=%u otherDepth=%u materialType=%u actual=%.17g candidate=%.17g rawForward=%.17g rawReverse=%.17g\n",engine,thread,candidateNames15fn[stage],depth,a.otherDepth,a.material,a.detailActual,a.detailCandidate,a.forward,a.reverse);
     }
     const char*misStages[]={"PATH_TERMINAL_PAIR","BIDIR_TERMINAL_PAIR"};
-    for(unsigned stage=0;stage<2;++stage)for(unsigned depth=0;depth<67;++depth){const auto&a=s.terminalMIS[stage][depth];if(!a.calls)continue;
+    for(unsigned stage=0;stage<2;++stage){
+        unsigned long long totalCalls=0,totalEligible=0,totalInvalid=0,totalSkipped[8]={};
+        for(unsigned depth=0;depth<67;++depth){const auto&a=s.terminalMIS[stage][depth];
+        totalCalls+=a.calls;totalEligible+=a.eligible;totalInvalid+=a.invalid;
+        for(unsigned reason=1;reason<8;++reason)totalSkipped[reason]+=a.skipped[reason];
+        if(!a.calls)continue;
         fprintf(f,"phase15fl MIS_TERMINAL engine=%s thread=%u stage=%s depthBin=%u calls=%llu eligible=%llu invalid=%llu pairExceedsOne=%llu referenceDifferent=%llu dlsWeightSum=%.17g reconstructedHitWeightSum=%.17g rawReferenceOtherWeightSum=%.17g rawReferenceDlsWeightSum=%.17g pairMax=%.17g referenceDeltaMax=%.17g skipped=(%llu,%llu,%llu,%llu,%llu,%llu,%llu)\n",engine,thread,misStages[stage],depth,a.calls,a.eligible,a.invalid,a.pairExceedsOne,a.referenceDifferent,a.dlsSum,a.hitSum,a.rawOtherSum,a.rawDlsSum,a.pairMax,a.referenceDeltaMax,a.skipped[1],a.skipped[2],a.skipped[3],a.skipped[4],a.skipped[5],a.skipped[6],a.skipped[7]);
         if(a.detail)fprintf(f,"phase15fl MIS_TERMINAL_DETAIL engine=%s thread=%u stage=%s depthBin=%u materialType=%u event=%u lightID=%u actualDls=%.17g reconstructedHit=%.17g rawReferenceOther=%.17g rawReferenceDls=%.17g pairSum=%.17g rawForwardPdf=%.17g usedForwardPdf=%.17g fullBidirClosure=0\n",engine,thread,misStages[stage],depth,a.material,a.event,a.light,a.detailDls,a.detailHit,a.detailOther,a.detailRawDls,a.detailDls+a.detailHit,a.detailRawPdf,a.detailUsedPdf);
+        }
+        fprintf(f,"phase15pq MIS_TERMINAL_COVERAGE engine=%s thread=%u stage=%s calls=%llu eligible=%llu invalid=%llu zeroEligible=%u skipped=(%llu,%llu,%llu,%llu,%llu,%llu,%llu) diagnosticsOnly=1 rendererPhysicsChanged=0\n",engine,thread,misStages[stage],totalCalls,totalEligible,totalInvalid,(totalCalls&&totalEligible==0)?1u:0u,totalSkipped[1],totalSkipped[2],totalSkipped[3],totalSkipped[4],totalSkipped[5],totalSkipped[6],totalSkipped[7]);
     }
     const char*rrNames[]={"BD_BOUNCE_EYE","BD_BOUNCE_LIGHT","BD_CONNECT_EYE","BD_CONNECT_LIGHT","BD_CONNECT_CAMERA","BD_DLS","PATH_BOUNCE","PATH_DLS"};
     for(unsigned stage=0;stage<8;++stage){
