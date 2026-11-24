@@ -18,12 +18,15 @@
 
 #if !defined(LUXRAYS_DISABLE_OPENCL)
 
+#include <cstdint>
+
 #include "luxrays/devices/ocldevice.h"
 
 #include "slg/slg.h"
 #include "slg/kernels/kernels.h"
 #include "slg/film/imagepipeline/plugins/gammacorrection.h"
 #include "slg/film/imagepipeline/plugins/tonemaps/linear.h"
+#include "slg/engines/mlhero_version.h"
 #include "slg/engines/rtpathocl/rtpathocl.h"
 #include "slg/engines/rtpathcpu/rtpathcpu.h"
 
@@ -31,6 +34,13 @@ using namespace std;
 using namespace luxrays;
 using namespace slg;
 using namespace std::literals::chrono_literals;
+
+// ML HERO DIAGNOSTIC_ARCHIVE_MARKER RTPATH_HOST_LIFECYCLE_V2
+// Retained for a dedicated lifecycle build only. HERO 201 validated RTPATH
+// startup/frame progress; production builds no longer pay its timing/log cost.
+#ifndef ML_HERO_RTPATH_LIFECYCLE_DIAGNOSTICS
+#define ML_HERO_RTPATH_LIFECYCLE_DIAGNOSTICS 0
+#endif
 
 //------------------------------------------------------------------------------
 // RTPathOCLRenderThread
@@ -177,6 +187,28 @@ void RTPathOCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 		frameBarrier->arrive_and_wait();
 
 	const u_int taskCount = engine->taskCount;
+#if ML_HERO_RTPATH_LIFECYCLE_DIAGNOSTICS
+	const u_int worstCaseIterationCount =
+		(engine->pathTracer.maxPathDepth.depth == 1) ? 2 :
+		(engine->pathTracer.maxPathDepth.depth * 2 - 1);
+	if (threadIndex == 0) {
+		SLG_LOG("phase" << ML_HERO_TEST_PHASE <<
+			" RTPATH_HERO_DIAGNOSTIC_CONFIG thread=0" <<
+			" mode=PASSIVE_HOST_LIFECYCLE" <<
+			" diagnosticRevision=2" <<
+			" heroEnabled=" << (engine->pathTracer.mlHeroEnabled ? 1 : 0) <<
+			" taskCount=" << taskCount <<
+			" pathDepth=" << engine->pathTracer.maxPathDepth.depth <<
+			" worstCaseIterations=" << worstCaseIterationCount <<
+			" previewReduction=" << engine->previewResolutionReduction <<
+			" previewPasses=" << engine->previewResolutionReductionStep <<
+			" normalReduction=" << engine->resolutionReduction <<
+			" currentHeroSequenceSource=TASK_STATS_SAMPLE_COUNT" <<
+			" taskStatsResetEachFrame=1" <<
+			" noExtraSamplerDimensions=1 noAdditionalRays=1" <<
+			" filmChanged=0 rendererPhysicsChanged=0");
+	}
+#endif
 
         //----------------------------------------------------------------------
         // Execute initialization kernels
@@ -210,6 +242,12 @@ void RTPathOCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 
                 // tileWork can be NULL after a scene edit
                 if (tileWork.HasWork()) {
+#if ML_HERO_RTPATH_LIFECYCLE_DIAGNOSTICS
+				const u_int diagnosticPass = tileWork.passToRender;
+				const bool diagnosticPreviewPhase = diagnosticPass <
+					engine->previewResolutionReductionStep;
+				const double diagnosticStartTime = WallClockTime();
+#endif
                         //const double t0 = WallClockTime();
                         //SLG_LOG("[RTPathOCLRenderThread::" << threadIndex << "] TileWork: " << tileWork);
 
@@ -222,6 +260,29 @@ void RTPathOCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
                                 sizeof(slg::ocl::pathoclbase::GPUTaskStats) * taskCount,
                                 gpuTaskStats);
                         intersectionDevice->FinishQueue();
+
+#if ML_HERO_RTPATH_LIFECYCLE_DIAGNOSTICS
+				const double diagnosticFrameMilliseconds =
+					(WallClockTime() - diagnosticStartTime) * 1000.0;
+				if ((diagnosticPass < 32u) ||
+						(diagnosticFrameMilliseconds >= 1000.0)) {
+					std::uint64_t diagnosticCompletedPaths = 0u;
+					for (u_int i = 0; i < taskCount; ++i)
+						diagnosticCompletedPaths += gpuTaskStats[i].sampleCount;
+					SLG_LOG("phase" << ML_HERO_TEST_PHASE <<
+						" RTPATH_HERO_FRAME thread=" << threadIndex <<
+						" diagnosticRevision=2" <<
+						" pass=" << diagnosticPass <<
+						" phase=" << (diagnosticPreviewPhase ? "PREVIEW" : "NORMAL") <<
+						" frameMilliseconds=" << diagnosticFrameMilliseconds <<
+						" completedPaths=" << diagnosticCompletedPaths <<
+						" taskCount=" << taskCount <<
+						" worstCaseIterations=" << worstCaseIterationCount <<
+						" heroSequenceCounterAfterInit=0" <<
+						" noExtraSamplerDimensions=1 noAdditionalRays=1" <<
+						" filmChanged=0 rendererPhysicsChanged=0");
+				}
+#endif
 
                         engine->tileRepository->NextTile(engine->GetFilm(), engine->filmMutex, tileWork, threadFilms[0]->GetFilm());
 

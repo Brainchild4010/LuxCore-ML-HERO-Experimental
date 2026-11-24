@@ -36,6 +36,30 @@
 
 namespace slg {
 
+// ML HERO phase 15qh: exact rejection site for the wavelength-specific ideal
+// Glass helper. Values are diagnostic metadata only and never select transport.
+enum MLHeroGlassRejectReason15qh : u_int {
+	MLHERO_GLASS_REJECT_NONE_15QH = 0u,
+	MLHERO_GLASS_REJECT_INPUT_15QH,
+	MLHERO_GLASS_REJECT_NOT_EVALUATED_15QH,
+	MLHERO_GLASS_REJECT_WRAPPER_CONTRACT_15QH,
+	MLHERO_GLASS_REJECT_OUTER_FIXED_GRAZING_15QH,
+	MLHERO_GLASS_REJECT_BASE_SELECTION_WEIGHT_15QH,
+	MLHERO_GLASS_REJECT_BASE_PDF_15QH,
+	MLHERO_GLASS_REJECT_BASE_HELPER_15QH,
+	MLHERO_GLASS_REJECT_BASE_HELPER_TIR_15QH,
+	MLHERO_GLASS_REJECT_OUTER_GEOMETRY_GRAZING_15QH,
+	MLHERO_GLASS_REJECT_WRAPPER_SIDE_EVENT_15QH,
+	MLHERO_GLASS_REJECT_WRAPPER_MULTIPLIER_15QH,
+	MLHERO_GLASS_REJECT_DIRECT_MATERIAL_15QH,
+	MLHERO_GLASS_REJECT_DIRECT_HELPER_15QH,
+	MLHERO_GLASS_REJECT_DIRECTION_NONFINITE_15QH,
+	MLHERO_GLASS_REJECT_DIRECTION_TOLERANCE_15QH,
+	MLHERO_GLASS_REJECT_ADJOINT_COS_15QH,
+	MLHERO_GLASS_REJECT_FINAL_VALUE_15QH,
+	MLHERO_GLASS_REJECT_REASON_COUNT_15QH
+};
+
 struct MLHeroGlossy2SpectralEndpoint15nk;
 struct MLHeroMixSpectralEndpoint15nm;
 struct MLHeroMixDiagnostic15no;
@@ -199,14 +223,25 @@ public:
 			float *directionDelta, luxrays::Spectrum *sampleMultiplier,
 			float *cosFixedOut = nullptr, float *sinI2Out = nullptr,
 			float *sinT2Out = nullptr, bool *tirOut = nullptr,
-			float *laneEventPdfWOut = nullptr) const;
+			float *laneEventPdfWOut = nullptr,
+			u_int *rejectReason15qh = nullptr,
+			float *rejectMetric15qh = nullptr) const;
 
     bool HasMLHeroGlassDispersion() const;
+    // Direct ideal Glass or one direct GlossyCoating wrapper around ideal Glass.
+    // This classification is intentionally narrow; other nested materials are
+    // audited separately before being admitted to spectral Glass transport.
+    bool IsMLHeroGlassFamily() const;
+    // ML HERO phase 15qf retained audit: report the direct base material hidden
+    // by a GlossyCoating wrapper without issuing additional material queries.
+    bool GetMLHeroGlossyCoatingBaseTypeDiagnostic(MaterialType *baseType) const;
     // Sample multiplier for the selected Dirac event, with the shared HERO
     // PDF and the same light-side adjoint factor as BSDF::Sample().
     bool EvaluateMLHeroGlassSampleAtWaveLength(const luxrays::Vector &dir,
         const BSDFEvent event, const float pdfW, const float wavelength,
-        luxrays::Spectrum *value, float *directionDelta = nullptr) const;
+        luxrays::Spectrum *value, float *directionDelta = nullptr,
+		u_int *rejectReason15qh = nullptr,
+		float *rejectMetric15qh = nullptr) const;
     bool HasMLHeroRoughGlassDispersion() const;
     bool EvaluateMLHeroRoughGlassAtWaveLength(const luxrays::Vector &dir,
         const BSDFEvent expectedEvent, const float wavelength,

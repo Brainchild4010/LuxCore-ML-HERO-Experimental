@@ -1429,10 +1429,10 @@ void PathTracer::LogMLHeroMatteTranslucent15fg(const u_int threadIndex) const {
     // 15fh BEGIN diagnostic-only
 fprintf(f,"phase15fi DEPTH_CONFIG engine=PATHCPU thread=%u total=%u diffuse=%u glossy=%u specular=%u rrStart=%u rrLimit=%.9g rrCounter=diffusePlusGlossy rrAfterSampledBounce=1 rrSkipSpecularBaseline=1 glassOverrideSee15fzConfig=1 lastVertexTest=nextPossibleEvent lastVertexDLS=firstVertexOnly rendererPhysicsChanged=1\n",threadIndex,maxPathDepth.depth,maxPathDepth.diffuseDepth,maxPathDepth.glossyDepth,maxPathDepth.specularDepth,rrDepth,rrImportanceCap);
 fprintf(f,"phase15fm PATH_MIS_CONFIG engine=PATHCPU thread=%u rendererPhysicsChanged=1 nativeBSDFEvalDlsPDF=RAW_DIRECTIONAL rrCompensation=THROUGHPUT_ONLY hybridEnabled=%u hybridRawExperiment=%u bakeBaselineRetained=1 unchangedTransparencyFactor=1 BIDIR_UNCHANGED=1\n",threadIndex,hybridBackForwardEnable?1u:0u,mlHeroHybridMISRawExperiment15px?1u:0u);
-fprintf(f,"phase15px PATH_HYBRID_MIS_EXPERIMENT_CONFIG engine=PATHCPU thread=%u configured=%u effective=%u hybrid=%u mode=%s scoped=PATHCPU_HYBRID_EYE_DLS extraSamplerDimensions=0 lightTracingTransportUnchanged=1 eyeSpectralGlassRRStillDisabledInHybrid=1 diagnosticIndependent=1\n",threadIndex,mlHeroHybridMISRawExperiment15px?1u:0u,(mlHeroHybridMISRawExperiment15px&&hybridBackForwardEnable&&mlHeroRRCPUPath15fz)?1u:0u,hybridBackForwardEnable?1u:0u,(mlHeroHybridMISRawExperiment15px&&hybridBackForwardEnable&&mlHeroRRCPUPath15fz)?"RAW_DIRECTIONAL":"BASELINE");
+fprintf(f,"phase15px PATH_HYBRID_MIS_EXPERIMENT_CONFIG engine=PATHCPU thread=%u configured=%u effective=%u hybrid=%u mode=%s scoped=PATHCPU_HYBRID_EYE_DLS extraSamplerDimensions=0 lightTracingTransportUnchanged=1 hybridEyeGlassRR=%u diagnosticIndependent=1\n",threadIndex,mlHeroHybridMISRawExperiment15px?1u:0u,(mlHeroHybridMISRawExperiment15px&&hybridBackForwardEnable&&mlHeroRRCPUPath15fz)?1u:0u,hybridBackForwardEnable?1u:0u,(mlHeroHybridMISRawExperiment15px&&hybridBackForwardEnable&&mlHeroRRCPUPath15fz)?"RAW_DIRECTIONAL":"BASELINE",(mlHeroRRGlassEtaExperiment&&hybridBackForwardEnable)?1u:0u);
 MLHeroWrite15fh(f,"PATHCPU",threadIndex);
-    MLHeroPathRRWrite15fz(f,threadIndex,mlHeroRRCPUPath15fz,mlHeroRRGlassEtaExperiment,mlHeroRRMaterialExperiment);
-    MLHeroEyeHybridWrite15pv(f,threadIndex,hybridBackForwardEnable,rrDepth,rrImportanceCap);
+    MLHeroPathRRWrite15fz(f,threadIndex,mlHeroRRCPUPath15fz,mlHeroRRGlassEtaExperiment,mlHeroRRMaterialExperiment,hybridBackForwardEnable&&mlHeroRRGlassEtaExperiment);
+    MLHeroEyeHybridWrite15pv(f,threadIndex,hybridBackForwardEnable,mlHeroRRGlassEtaExperiment,rrDepth,rrImportanceCap);
     MLHeroMISWrite15pw(f,threadIndex,hybridBackForwardEnable);
     MLHeroPathLightRRWrite15pt(f,"PATHCPU",threadIndex,hybridBackForwardEnable,
         mlHeroRRGlassEtaExperiment,mlHeroRRMaterialExperiment);
@@ -1991,9 +1991,13 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		vector<SampleResult> &sampleResults) const {
 	mlHeroContinuation15ev = MLHeroPathContinuation15ev();
     mlHeroHybridPrevious15pw=MLHeroHybridPrevious15pw();
-    const bool spectralRR15fz=mlHeroRRCPUPath15fz && !hybridBackForwardEnable &&
-        mlHeroEnabled && mlHeroWavelengthCount>1 &&
-        (mlHeroRRGlassEtaExperiment || mlHeroRRMaterialExperiment);
+    // 15qk: the existing Camera / Eye Paths switch follows the selected engine.
+    // Hybrid enables only ideal-Glass eye RR; Material and RoughGlass stay off.
+    const bool hybridEyeGlassRR15qk=mlHeroRRCPUPath15fz && hybridBackForwardEnable &&
+        mlHeroRRGlassEtaExperiment && mlHeroEnabled && mlHeroWavelengthCount>1;
+    const bool spectralRR15fz=mlHeroRRCPUPath15fz && mlHeroEnabled &&
+        mlHeroWavelengthCount>1 && ((!hybridBackForwardEnable &&
+        (mlHeroRRGlassEtaExperiment || mlHeroRRMaterialExperiment)) || hybridEyeGlassRR15qk);
     const bool eyeHybridAudit15pv=mlHeroState15fh.enabled && mlHeroRRCPUPath15fz &&
         hybridBackForwardEnable && mlHeroEnabled && mlHeroWavelengthCount>1;
     bool etaValid15fz=true;
@@ -2362,10 +2366,13 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
         const bool materialScope15fz=bsdf.GetMaterialType()==MATTE ||
             bsdf.GetMaterialType()==METAL2 || bsdf.GetMaterialType()==GLOSSY2;
         const bool nativeRR15fz=pathInfo.UseRR(rrDepth);
-        const bool glassRR15fz=spectralRR15fz && mlHeroRRGlassEtaExperiment &&
+        const bool glassRR15fz=spectralRR15fz &&
+            ((!hybridBackForwardEnable && mlHeroRRGlassEtaExperiment) || hybridEyeGlassRR15qk) &&
             idealGlass15fz && pathInfo.depth.depth>=rrDepth;
+        const bool materialRR15fz=spectralRR15fz && !hybridBackForwardEnable &&
+            nativeRR15fz && mlHeroRRMaterialExperiment && materialScope15fz;
         const bool deferRR15fz=spectralRR15fz && mlHeroPathNativeSample15fg &&
-            (glassRR15fz || (nativeRR15fz && mlHeroRRMaterialExperiment && materialScope15fz));
+            (glassRR15fz || materialRR15fz);
 
 		// Russian Roulette
 

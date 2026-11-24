@@ -15,12 +15,21 @@
 #include "luxrays/core/color/color.h"
 #include "luxrays/usings.h"
 #include "slg/usings.h"
+#include "slg/engines/mlhero_version.h"
 #include "slg/samplers/zsobol.h"
 #include "slg/utils/mortoncurve.h"
 
 using namespace std;
 using namespace luxrays;
 using namespace slg;
+
+// ML HERO ZSOBOL_DIAGNOSTIC_ARCHIVE_MARKER CPU_DEEP_PARITY_V1
+// Set to 1 only for a dedicated CPU ZSobol parity build. The archived checks
+// intentionally recompute every production index/value and are therefore not
+// suitable for the hot production path.
+#ifndef ML_HERO_ZSOBOL_DEEP_DIAGNOSTICS
+#define ML_HERO_ZSOBOL_DEEP_DIAGNOSTICS 0
+#endif
 
 namespace {
 template <typename T> void AtomicMaxRelaxed(std::atomic<T> &target, const T value) {
@@ -29,6 +38,7 @@ template <typename T> void AtomicMaxRelaxed(std::atomic<T> &target, const T valu
 			std::memory_order_relaxed, std::memory_order_relaxed)) { }
 }
 
+#if ML_HERO_ZSOBOL_DEEP_DIAGNOSTICS
 float ZSobolReferenceValue(const ZSobolSequence &sequence,
 		const std::uint64_t index, const u_int generatorDimension,
 		const u_int seed) {
@@ -37,6 +47,7 @@ float ZSobolReferenceValue(const ZSobolSequence &sequence,
 	const double normalized = static_cast<double>(scrambled) * (1.0 / 4294967296.0);
 	return std::min(static_cast<float>(normalized), std::nextafter(1.f, 0.f));
 }
+#endif
 }
 
 //------------------------------------------------------------------------------
@@ -71,7 +82,8 @@ ZSobolSamplerSharedData::~ZSobolSamplerSharedData() {
 	}
 	const std::uint64_t values = diagnosticReturnedValues.load(std::memory_order_relaxed);
 	if (values != 0u)
-		SLG_LOG("phase15pq ZSOBOL_SEQUENCE_SUMMARY requests1D=" << diagnosticSamples1D.load() <<
+		SLG_LOG("phase" << ML_HERO_TEST_PHASE <<
+			" ZSOBOL_SEQUENCE_SUMMARY requests1D=" << diagnosticSamples1D.load() <<
 			" requests2D=" << diagnosticSamples2D.load() << " returnedValues=" << values <<
 			" invalidValues=" << diagnosticInvalidValues.load() <<
 			" rawParityFailures=" << diagnosticRawParityFailures.load()
@@ -181,18 +193,21 @@ ZSobolSampler::ZSobolSampler(const RandomGeneratorUPtr &rnd, FilmPtr flm,
 	bucketSize(bucketSz), tileSize(tileSz), superSampling(superSmpl),
 	overlapping(overlap), samplesPerPixel(spp),
 	bucketIndex(std::make_shared<u_int>(0u)), pixelOffset(0u), passOffset(0u),
-	pass(0u), pixelX(0u), pixelY(0u), sample0(0.f), sample1(0.f) {
+	pass(0u), pixelX(0u), pixelY(0u), currentMortonIndex(0u),
+	sample0(0.f), sample1(0.f) {
 }
 
 ZSobolSampler::~ZSobolSampler() {
 	sharedData->MergeAdaptiveStats(adaptiveCandidates,
 		adaptiveAcceptedByThreshold, adaptiveSkipped,
 		adaptiveForcedAccepts, adaptiveInvalidNoise);
+#if ML_HERO_ZSOBOL_DEEP_DIAGNOSTICS
 	sharedData->MergeDiagnosticStats(diagnosticSamples1D, diagnosticSamples2D,
 		diagnosticReturnedValues, diagnosticInvalidValues, diagnosticRawParityFailures,
 		diagnosticPairIndexFailures, diagnosticPairSeedCollisions, diagnosticOdd2DStarts,
 		diagnosticEven2DStarts, diagnosticDomainEdgeSamples, diagnosticMaxDimension,
 		diagnosticMaxPass, diagnosticMaxMortonIndex, diagnosticMaxPermutedIndex);
+#endif
 }
 
 u_int ZSobolSampler::GetScrambleSeed(const u_int dimension) const {
@@ -202,22 +217,23 @@ u_int ZSobolSampler::GetScrambleSeed(const u_int dimension) const {
 }
 
 float ZSobolSampler::GetZSobolSample1D(const u_int dimension) {
-	const std::uint64_t mortonIndex = zsobolIndex->GetMortonIndex(pixelX, pixelY, pass);
-	const std::uint64_t sampleIndex = zsobolIndex->GetIndex(
-		pixelX, pixelY, pass, dimension);
+	const std::uint64_t sampleIndex = zsobolIndex->PermuteIndex(
+		currentMortonIndex, dimension);
 	// PBRT ZSobol uses logical dimensions for the hierarchical index
 	// permutation, but always Sobol generator dimension 0 for a 1D draw.
 	const u_int seed = GetScrambleSeed(dimension);
 	const float value = zsobolSequence.GetSample(sampleIndex, 0u, seed);
+#if ML_HERO_ZSOBOL_DEEP_DIAGNOSTICS
 	const float reference = ZSobolReferenceValue(zsobolSequence, sampleIndex, 0u, seed);
 	++diagnosticSamples1D; ++diagnosticReturnedValues;
 	diagnosticInvalidValues += !std::isfinite(value) || value < 0.f || value >= 1.f;
 	diagnosticRawParityFailures += value != reference;
 	diagnosticMaxDimension = std::max(diagnosticMaxDimension, dimension);
 	diagnosticMaxPass = std::max(diagnosticMaxPass, pass);
-	diagnosticMaxMortonIndex = std::max(diagnosticMaxMortonIndex, mortonIndex);
+	diagnosticMaxMortonIndex = std::max(diagnosticMaxMortonIndex, currentMortonIndex);
 	diagnosticMaxPermutedIndex = std::max(diagnosticMaxPermutedIndex, sampleIndex);
 	diagnosticDomainEdgeSamples += pass + 1u == samplesPerPixel;
+#endif
 	return value;
 }
 
@@ -226,13 +242,14 @@ void ZSobolSampler::GetZSobolSample2D(const u_int dimension,
 	// Both coordinates must share one permuted index. This is the property
 	// that preserves the Sobol (0,2)-sequence elementary intervals while the
 	// Z-order permutation distributes error with blue-noise characteristics.
-	const std::uint64_t sampleIndex = zsobolIndex->GetIndex(
-		pixelX, pixelY, pass, dimension);
-	const std::uint64_t referenceIndex = zsobolIndex->PermuteIndex(
-		zsobolIndex->GetMortonIndex(pixelX, pixelY, pass), dimension);
+	const std::uint64_t sampleIndex = zsobolIndex->PermuteIndex(
+		currentMortonIndex, dimension);
 	const u_int seed0 = GetScrambleSeed(dimension), seed1 = GetScrambleSeed(dimension + 1u);
 	*u0 = zsobolSequence.GetSample(sampleIndex, 0u, seed0);
 	*u1 = zsobolSequence.GetSample(sampleIndex, 1u, seed1);
+#if ML_HERO_ZSOBOL_DEEP_DIAGNOSTICS
+	const std::uint64_t referenceIndex = zsobolIndex->PermuteIndex(
+		currentMortonIndex, dimension);
 	const float reference0 = ZSobolReferenceValue(zsobolSequence, sampleIndex, 0u, seed0);
 	const float reference1 = ZSobolReferenceValue(zsobolSequence, sampleIndex, 1u, seed1);
 	++diagnosticSamples2D; diagnosticReturnedValues += 2u;
@@ -246,9 +263,10 @@ void ZSobolSampler::GetZSobolSample2D(const u_int dimension,
 	diagnosticMaxDimension = std::max(diagnosticMaxDimension, dimension + 1u);
 	diagnosticMaxPass = std::max(diagnosticMaxPass, pass);
 	diagnosticMaxMortonIndex = std::max(diagnosticMaxMortonIndex,
-		zsobolIndex->GetMortonIndex(pixelX, pixelY, pass));
+		currentMortonIndex);
 	diagnosticMaxPermutedIndex = std::max(diagnosticMaxPermutedIndex, sampleIndex);
 	diagnosticDomainEdgeSamples += pass + 1u == samplesPerPixel;
+#endif
 }
 
 void ZSobolSampler::InitNewSample() {
@@ -346,6 +364,10 @@ void ZSobolSampler::InitNewSample() {
 			throw runtime_error("ZSOBOL exhausted its fixed sample domain of " +
 				ToString(samplesPerPixel) + " samples per pixel. Increase "
 				"sampler.zsobol.samplesperpixel or use an explicit batch.haltspp.");
+
+		// Cache the extended Morton index once for the complete CPU path. Every
+		// logical dimension only applies its own hierarchical permutation.
+		currentMortonIndex = zsobolIndex->GetMortonIndex(pixelX, pixelY, pass);
 
 		float imageU0, imageU1;
 		GetZSobolSample2D(0u, &imageU0, &imageU1);

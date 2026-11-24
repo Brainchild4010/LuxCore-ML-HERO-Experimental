@@ -22,6 +22,8 @@
 #include "slg/scene/scene.h"
 #include "slg/materials/glass.h"
 #include "slg/materials/roughglass.h"
+#include "slg/materials/glossycoating.h"
+#include "slg/textures/fresnel/fresneltexture.h"
 #include "slg/engines/mlhero_rough_frame15kl.h"
 #include "slg/engines/mlhero_direction_trace15ko.h"
 #include "slg/engines/mlhero_volume_direction15kp.h"
@@ -1539,9 +1541,170 @@ bool BSDF::EvaluateMLHeroGlassDebugAtWaveLength(const Vector &sampledDir,
 		float *fresnelR, float *eta, float *eta2, float *transportFactor,
 		float *directionDelta, Spectrum *sampleMultiplier,
 		float *cosFixedOut, float *sinI2Out, float *sinT2Out, bool *tirOut,
-		float *laneEventPdfWOut) const {
-	if (!material || (material->GetType() != GLASS))
+		float *laneEventPdfWOut, u_int *rejectReason15qh,
+		float *rejectMetric15qh) const {
+	if (rejectReason15qh)
+		*rejectReason15qh = MLHERO_GLASS_REJECT_NONE_15QH;
+	if (rejectMetric15qh)
+		*rejectMetric15qh = 0.f;
+	if (!material) {
+		if (rejectReason15qh)
+			*rejectReason15qh = MLHERO_GLASS_REJECT_INPUT_15QH;
 		return false;
+	}
+
+	// phase15qg: unwrap only one direct GlossyCoating -> ideal Glass layer.
+	if (material->GetType() == GLOSSYCOATING) {
+		const GlossyCoatingMaterial &coating =
+			static_cast<const GlossyCoatingMaterial &>(*material);
+		const auto base = coating.GetMaterialBase();
+		if (!base || base->GetType() != GLASS || !(sampledEvent & SPECULAR) ||
+				!(sampledEvent & (REFLECT | TRANSMIT)) ||
+				!std::isfinite(samplePdfW) || samplePdfW <= 0.f) {
+			if (rejectReason15qh)
+				*rejectReason15qh = MLHERO_GLASS_REJECT_WRAPPER_CONTRACT_15QH;
+			return false;
+		}
+
+		const Frame outerFrame(hitPoint.GetFrame());
+		const Vector localFixedDir = outerFrame.ToLocal(hitPoint.fixedDir);
+		const Vector localSampledDir = outerFrame.ToLocal(sampledDir);
+		if (fabsf(localFixedDir.z) < DEFAULT_COS_EPSILON_STATIC) {
+			if (rejectReason15qh)
+				*rejectReason15qh = MLHERO_GLASS_REJECT_OUTER_FIXED_GRAZING_15QH;
+			if (rejectMetric15qh)
+				*rejectMetric15qh = fabsf(localFixedDir.z);
+			return false;
+		}
+
+		Spectrum ks = coating.GetKs()->GetSpectrumValue(hitPoint);
+		const float coatingIndex = coating.GetIndex()->GetFloatValue(hitPoint);
+		if (coatingIndex > 0.f) {
+			const float ti = (coatingIndex - 1.f) / (coatingIndex + 1.f);
+			ks *= ti * ti;
+		}
+		ks = ks.Clamp(0.f, 1.f);
+		const float wCoating = localFixedDir.z > DEFAULT_COS_EPSILON_STATIC ?
+			SchlickBSDF_CoatingWeight(ks, localFixedDir) : 0.f;
+		const float wBase = 1.f - wCoating;
+		if (!std::isfinite(wBase) || wBase <= 1e-20f) {
+			if (rejectReason15qh)
+				*rejectReason15qh = MLHERO_GLASS_REJECT_BASE_SELECTION_WEIGHT_15QH;
+			if (rejectMetric15qh)
+				*rejectMetric15qh = wBase;
+			return false;
+		}
+
+		HitPoint hitPointBase(hitPoint);
+		base->Bump(&hitPointBase);
+		const Frame baseFrame(hitPointBase.GetFrame());
+		const Vector fixedDirBase = baseFrame.ToLocal(
+			outerFrame.ToWorld(localFixedDir));
+		const Vector sampledDirBase = baseFrame.ToLocal(
+			outerFrame.ToWorld(localSampledDir));
+		const float basePdfW = samplePdfW / wBase;
+		if (!std::isfinite(basePdfW) || basePdfW <= 0.f) {
+			if (rejectReason15qh)
+				*rejectReason15qh = MLHERO_GLASS_REJECT_BASE_PDF_15QH;
+			if (rejectMetric15qh)
+				*rejectMetric15qh = basePdfW;
+			return false;
+		}
+
+		Spectrum baseMultiplier;
+		float baseLaneEventPdfW = 0.f;
+		float baseSinT215qh = 0.f;
+		bool baseTir15qh = false;
+		const bool baseOK = static_cast<const GlassMaterial &>(*base)
+			.EvaluateMLHeroDebugAtWaveLength(hitPointBase,
+				fixedDirBase, sampledDirBase, sampledEvent, basePdfW, waveLength,
+				exteriorIOR, interiorIORBase, interiorIORLambda,
+				fresnelR, eta, eta2, transportFactor, directionDelta,
+				&baseMultiplier, cosFixedOut, sinI2Out,
+				sinT2Out ? sinT2Out : &baseSinT215qh,
+				tirOut ? tirOut : &baseTir15qh,
+				laneEventPdfWOut ? &baseLaneEventPdfW : nullptr);
+		if (!baseOK) {
+			if (rejectReason15qh)
+				*rejectReason15qh = (tirOut ? *tirOut : baseTir15qh) ?
+					MLHERO_GLASS_REJECT_BASE_HELPER_TIR_15QH :
+					MLHERO_GLASS_REJECT_BASE_HELPER_15QH;
+			if (rejectMetric15qh)
+				*rejectMetric15qh = sinT2Out ? *sinT2Out : baseSinT215qh;
+			return false;
+		}
+
+		const float cosi = fabsf(localFixedDir.z);
+		const float coso = fabsf(localSampledDir.z);
+		const Spectrum alpha = coating.GetKa()->GetSpectrumValue(hitPoint)
+			.Clamp(0.f, 1.f);
+		const float coatingDepth = coating.GetDepth()->GetFloatValue(hitPoint);
+		const Spectrum absorption = CoatingAbsorption(cosi, coso, alpha,
+			coatingDepth);
+		const float cosWo = Dot(outerFrame.ToWorld(localFixedDir),
+			hitPoint.geometryN);
+		if (fabsf(cosWo) < DEFAULT_EPSILON_STATIC) {
+			if (rejectReason15qh)
+				*rejectReason15qh = MLHERO_GLASS_REJECT_OUTER_GEOMETRY_GRAZING_15QH;
+			if (rejectMetric15qh)
+				*rejectMetric15qh = fabsf(cosWo);
+			return false;
+		}
+		const float sideTest = Dot(outerFrame.ToWorld(localSampledDir),
+			hitPoint.geometryN) / cosWo;
+
+		// phase15qi: follow GlossyCoatingMaterial::Sample() exactly. The outer
+		// wrapper chooses its filtering branch from the geometric side test,
+		// independently of the event produced in the bumped base frame. At an
+		// extreme shading-normal boundary a base TRANSMIT event can therefore
+		// legitimately enter the outer back-face reflection branch (no coating).
+		Spectrum wrapperFactor;
+		if (sideTest > DEFAULT_COS_EPSILON_STATIC) {
+			if (!(cosWo > 0.f))
+				wrapperFactor = Spectrum(1.f);
+			else {
+				const Vector h = Normalize(localFixedDir + localSampledDir);
+				const Spectrum s = FresnelTexture::SchlickEvaluate(ks,
+					AbsDot(localFixedDir, h));
+				wrapperFactor = absorption * (Spectrum(1.f) - s);
+			}
+		} else if (sideTest < -DEFAULT_COS_EPSILON_STATIC) {
+			Vector h(localFixedDir.x + localSampledDir.x,
+				localFixedDir.y + localSampledDir.y,
+				localFixedDir.z - localSampledDir.z);
+			const float hLength = h.Length();
+			Spectrum s;
+			if (hLength < DEFAULT_EPSILON_STATIC)
+				s = Spectrum(0.f);
+			else {
+				h /= hLength;
+				s = FresnelTexture::SchlickEvaluate(ks,
+					AbsDot(localFixedDir, h));
+			}
+			wrapperFactor = absorption * Sqrt(Spectrum(1.f) - s);
+		} else {
+			if (rejectReason15qh)
+				*rejectReason15qh = MLHERO_GLASS_REJECT_WRAPPER_SIDE_EVENT_15QH;
+			if (rejectMetric15qh)
+				*rejectMetric15qh = sideTest;
+			return false;
+		}
+
+		*sampleMultiplier = baseMultiplier * wrapperFactor / wBase;
+		if (laneEventPdfWOut)
+			*laneEventPdfWOut = baseLaneEventPdfW * wBase;
+		const bool multiplierValid = !sampleMultiplier->IsNaN() &&
+			!sampleMultiplier->IsInf() && !sampleMultiplier->IsNeg();
+		if (!multiplierValid && rejectReason15qh)
+			*rejectReason15qh = MLHERO_GLASS_REJECT_WRAPPER_MULTIPLIER_15QH;
+		return multiplierValid;
+	}
+
+	if (material->GetType() != GLASS) {
+		if (rejectReason15qh)
+			*rejectReason15qh = MLHERO_GLASS_REJECT_DIRECT_MATERIAL_15QH;
+		return false;
+	}
 
 	const GlassMaterial &glass = static_cast<const GlassMaterial &>(*material);
 	// 15mv-PDF: Glass::Sample() uses the precise double frame and normalized
@@ -1556,40 +1719,126 @@ bool BSDF::EvaluateMLHeroGlassDebugAtWaveLength(const Vector &sampledDir,
 		fixed15mv.x, fixed15mv.y, fixed15mv.z));
 	const Vector localSampledDir = slg::mlhero15kp::Normalize(Vector(
 		sampled15mv.x, sampled15mv.y, sampled15mv.z));
-	return glass.EvaluateMLHeroDebugAtWaveLength(hitPoint,
+	float directSinT215qh = 0.f;
+	const bool directOK = glass.EvaluateMLHeroDebugAtWaveLength(hitPoint,
 			localFixedDir, localSampledDir, sampledEvent, samplePdfW, waveLength,
 			exteriorIOR, interiorIORBase, interiorIORLambda,
 			fresnelR, eta, eta2, transportFactor, directionDelta, sampleMultiplier,
-			cosFixedOut, sinI2Out, sinT2Out, tirOut, laneEventPdfWOut);
+			cosFixedOut, sinI2Out, sinT2Out ? sinT2Out : &directSinT215qh,
+			tirOut, laneEventPdfWOut);
+	if (!directOK && rejectReason15qh)
+		*rejectReason15qh = MLHERO_GLASS_REJECT_DIRECT_HELPER_15QH;
+	if (!directOK && rejectMetric15qh)
+		*rejectMetric15qh = sinT2Out ? *sinT2Out : directSinT215qh;
+	return directOK;
 }
 
 
 bool BSDF::HasMLHeroGlassDispersion() const {
-    return material && material->GetType() == GLASS &&
-        static_cast<const GlassMaterial &>(*material).HasMLHeroDispersion(hitPoint);
+	if (!material)
+		return false;
+	if (material->GetType() == GLASS)
+		return static_cast<const GlassMaterial &>(*material)
+			.HasMLHeroDispersion(hitPoint);
+	if (material->GetType() == GLOSSYCOATING) {
+		const auto base = static_cast<const GlossyCoatingMaterial &>(*material)
+			.GetMaterialBase();
+		return base && base->GetType() == GLASS &&
+			static_cast<const GlassMaterial &>(*base).HasMLHeroDispersion(hitPoint);
+	}
+	return false;
+}
+
+bool BSDF::IsMLHeroGlassFamily() const {
+	if (!material)
+		return false;
+	if (material->GetType() == GLASS)
+		return true;
+	if (material->GetType() != GLOSSYCOATING)
+		return false;
+	const auto base = static_cast<const GlossyCoatingMaterial &>(*material)
+		.GetMaterialBase();
+	return base && base->GetType() == GLASS;
+}
+
+bool BSDF::GetMLHeroGlossyCoatingBaseTypeDiagnostic(MaterialType *baseType) const {
+	if (!baseType || !material || material->GetType() != GLOSSYCOATING)
+		return false;
+	const GlossyCoatingMaterial &coating =
+		static_cast<const GlossyCoatingMaterial &>(*material);
+	const auto base = coating.GetMaterialBase();
+	if (!base)
+		return false;
+	*baseType = base->GetType();
+	return true;
 }
 
 bool BSDF::EvaluateMLHeroGlassSampleAtWaveLength(const Vector &dir,
         const BSDFEvent event, const float pdfW, const float wavelength,
-        Spectrum *value, float *directionDelta) const {
-    if (!value || !material || material->GetType() != GLASS || !(event & SPECULAR) ||
+        Spectrum *value, float *directionDelta, u_int *rejectReason15qh,
+		float *rejectMetric15qh) const {
+	if (rejectReason15qh)
+		*rejectReason15qh = MLHERO_GLASS_REJECT_NONE_15QH;
+	if (rejectMetric15qh)
+		*rejectMetric15qh = 0.f;
+    if (!value || !material || !IsMLHeroGlassFamily() || !(event & SPECULAR) ||
         !(event & (REFLECT | TRANSMIT)) || !std::isfinite(pdfW) || pdfW <= 0.f ||
-        !std::isfinite(wavelength) || wavelength < 380.f || wavelength > 780.f) return false;
+        !std::isfinite(wavelength) || wavelength < 380.f || wavelength > 780.f) {
+		if (rejectReason15qh)
+			*rejectReason15qh = MLHERO_GLASS_REJECT_INPUT_15QH;
+		return false;
+	}
     float nc = 0.f, base = 0.f, nt = 0.f, fresnel = 0.f, eta = 0.f, eta2 = 0.f;
     float transport = 0.f, delta = 0.f;
+	u_int debugRejectReason15qh = MLHERO_GLASS_REJECT_NONE_15QH;
+	float debugRejectMetric15qh = 0.f;
     const bool valid = EvaluateMLHeroGlassDebugAtWaveLength(dir, event, pdfW, wavelength,
-        &nc, &base, &nt, &fresnel, &eta, &eta2, &transport, &delta, value);
+		&nc, &base, &nt, &fresnel, &eta, &eta2, &transport, &delta, value,
+		nullptr, nullptr, nullptr, nullptr, nullptr,
+		rejectReason15qh ? &debugRejectReason15qh : nullptr,
+		rejectMetric15qh ? &debugRejectMetric15qh : nullptr);
     if (directionDelta) *directionDelta = delta;
     // A delta transmission may only carry the wavelength owning this direction.
     // Reflection is common to all packet wavelengths. Callers evaluate only
     // HERO on dispersive transmission; no companion-direction approximation.
-    if (!valid || !std::isfinite(delta) || delta > 2e-4f) return false;
+	if (!valid) {
+		if (rejectReason15qh)
+			*rejectReason15qh = debugRejectReason15qh !=
+				MLHERO_GLASS_REJECT_NONE_15QH ? debugRejectReason15qh :
+				MLHERO_GLASS_REJECT_DIRECT_HELPER_15QH;
+		if (rejectMetric15qh)
+			*rejectMetric15qh = debugRejectMetric15qh;
+		return false;
+	}
+	if (!std::isfinite(delta)) {
+		if (rejectReason15qh)
+			*rejectReason15qh = MLHERO_GLASS_REJECT_DIRECTION_NONFINITE_15QH;
+		if (rejectMetric15qh)
+			*rejectMetric15qh = delta;
+		return false;
+	}
+	if (delta > 2e-4f) {
+		if (rejectReason15qh)
+			*rejectReason15qh = MLHERO_GLASS_REJECT_DIRECTION_TOLERANCE_15QH;
+		if (rejectMetric15qh)
+			*rejectMetric15qh = delta;
+		return false;
+	}
     if (hitPoint.fromLight) {
         const float fixedNg = AbsDot(hitPoint.fixedDir, hitPoint.geometryN);
-        if (fixedNg <= 1e-20f) return false;
+		if (fixedNg <= 1e-20f) {
+			if (rejectReason15qh)
+				*rejectReason15qh = MLHERO_GLASS_REJECT_ADJOINT_COS_15QH;
+			if (rejectMetric15qh)
+				*rejectMetric15qh = fixedNg;
+			return false;
+		}
         *value *= AbsDot(dir, hitPoint.geometryN) / fixedNg;
     }
-    return !value->IsNaN() && !value->IsInf() && !value->IsNeg();
+	const bool finalValid = !value->IsNaN() && !value->IsInf() && !value->IsNeg();
+	if (!finalValid && rejectReason15qh)
+		*rejectReason15qh = MLHERO_GLASS_REJECT_FINAL_VALUE_15QH;
+	return finalValid;
 }
 
 bool BSDF::HasMLHeroRoughGlassDispersion() const {

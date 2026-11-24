@@ -135,6 +135,21 @@ OPENCL_FORCE_INLINE ulong GPUZSobol_GetMortonIndex(const uint pixelX,
 		log2SamplesPerPixel) | pass;
 }
 
+// ZSobol doesn't use SobolSample::rngPass/rng0 for sample generation. Reuse
+// their 64 bits to keep the extended Morton index for the complete path. This
+// avoids rebuilding it from pixel X/Y for every requested dimension without
+// increasing the per-task sample footprint.
+OPENCL_FORCE_INLINE void GPUZSobol_StoreMortonIndex(
+		__global SobolSample *sample, const ulong mortonIndex) {
+	sample->rngPass = (uint)mortonIndex;
+	sample->rng0 = as_float((uint)(mortonIndex >> 32));
+}
+
+OPENCL_FORCE_INLINE ulong GPUZSobol_LoadMortonIndex(
+		__global const SobolSample *sample) {
+	return (ulong)sample->rngPass | ((ulong)as_uint(sample->rng0) << 32);
+}
+
 OPENCL_FORCE_INLINE uint GPUZSobol_PermuteDigit(const uint permutation,
 		const uint digit) {
 	// PBRT's 24 permutations, packed as two bits per input digit.
@@ -223,13 +238,10 @@ OPENCL_FORCE_INLINE void GPUZSobol_GetProductionMapping(const uint dimension,
 
 OPENCL_FORCE_INLINE float GPUZSobol_GetProductionValue(
 		__global SobolSamplerSharedData *samplerSharedData,
-		const uint pixelX, const uint pixelY, const uint pass,
-		const uint dimension) {
+		const ulong mortonIndex, const uint dimension) {
 	uint indexDimension, generatorDimension;
 	GPUZSobol_GetProductionMapping(dimension, &indexDimension,
 		&generatorDimension);
-	const ulong mortonIndex = GPUZSobol_GetMortonIndex(pixelX, pixelY, pass,
-		samplerSharedData->zsobolLog2SamplesPerPixel);
 	const ulong sampleIndex = GPUZSobol_PermuteIndex(mortonIndex,
 		indexDimension, samplerSharedData->zsobolLog2SamplesPerPixel,
 		samplerSharedData->zsobolBase4Digits);
@@ -237,6 +249,24 @@ OPENCL_FORCE_INLINE float GPUZSobol_GetProductionValue(
 		((ulong)samplerSharedData->seedBase << 32) | dimension);
 	return GPUZSobol_GetValue(GPUZSobol_GetDirectionsPtr(samplerSharedData),
 		sampleIndex, generatorDimension, seed);
+}
+
+// Generate a native ZSobol 2D pair with one hierarchical index permutation.
+// This is bit-identical to two scalar calls because each coordinate keeps its
+// original logical-dimension seed and Sobol generator dimension.
+OPENCL_FORCE_INLINE void GPUZSobol_GetProductionPair(
+		__global SobolSamplerSharedData *samplerSharedData,
+		const ulong mortonIndex, const uint firstDimension,
+		float *u0, float *u1) {
+	const ulong sampleIndex = GPUZSobol_PermuteIndex(mortonIndex,
+		firstDimension, samplerSharedData->zsobolLog2SamplesPerPixel,
+		samplerSharedData->zsobolBase4Digits);
+	const ulong seedKey = (ulong)samplerSharedData->seedBase << 32;
+	const uint seed0 = (uint)GPUZSobol_MixBits(seedKey | firstDimension);
+	const uint seed1 = (uint)GPUZSobol_MixBits(seedKey | (firstDimension + 1u));
+	__global const uint *directions = GPUZSobol_GetDirectionsPtr(samplerSharedData);
+	*u0 = GPUZSobol_GetValue(directions, sampleIndex, 0u, seed0);
+	*u1 = GPUZSobol_GetValue(directions, sampleIndex, 1u, seed1);
 }
 
 OPENCL_FORCE_INLINE bool GPUZSobol_Is2DStart(const uint dimension) {
@@ -266,7 +296,10 @@ OPENCL_FORCE_INLINE int GPUZSobol_GetDiagnosticCheckpoint(const uint pass) {
 
 OPENCL_FORCE_INLINE int GPUZSobol_GetDiagnosticDimension(const uint dimension) {
 	// Screen pair, time, DOF pair, first-vertex pass-through, BSDF pair,
-	// both direct-light pairs, direct-light A and RR.
+	// both direct-light pairs, direct-light A and the first RR value that is
+	// actually requested. RR is not necessarily dimension 13: its logical
+	// dimension follows path.russianroulette.depth. Treat every RR slot as the
+	// same diagnostic key so the first reachable one wins the atomic claim.
 	switch (dimension) {
 		case 0u: return 0;
 		case 2u: return 1;
@@ -276,8 +309,15 @@ OPENCL_FORCE_INLINE int GPUZSobol_GetDiagnosticDimension(const uint dimension) {
 		case 8u: return 5;
 		case 10u: return 6;
 		case 12u: return 7;
-		case 13u: return 8;
-		default: return -1;
+		default: {
+			if (dimension >= IDX_BSDF_OFFSET) {
+				const uint relative =
+						(dimension - IDX_BSDF_OFFSET) % VERTEX_SAMPLE_SIZE;
+				if (relative == IDX_RR)
+					return 8;
+			}
+			return -1;
+		}
 	}
 }
 
@@ -396,8 +436,7 @@ OPENCL_FORCE_INLINE float SobolSampler_GetSample(
 			__global float *samplesData = &samplesDataBuff[gid * SOBOLSAMPLER_TOTAL_U_SIZE];
 			if (taskConfig->sampler.type == ZSOBOL)
 				return GPUZSobol_GetProductionValue(samplerSharedData,
-					(uint)floor(samplesData[IDX_SCREEN_X]),
-					(uint)floor(samplesData[IDX_SCREEN_Y]), sample->pass, index);
+					GPUZSobol_LoadMortonIndex(sample), index);
 
 			__global const uint* restrict sobolDirections = SobolSampler_GetSobolDirectionsPtr(samplerSharedData);
 			GPUZSobol_CaptureDiagnostic(samplerSharedData,
@@ -407,6 +446,23 @@ OPENCL_FORCE_INLINE float SobolSampler_GetSample(
 
 			return SobolSequence_GetSample(sobolDirections, sample->pass, sample->rngPass, sample->rng0, sample->rng1, index);	
 		}
+	}
+}
+
+OPENCL_FORCE_INLINE void SobolSampler_GetSample2D(
+		__constant const GPUTaskConfiguration* restrict taskConfig,
+		const uint index, float *u0, float *u1
+		SAMPLER_PARAM_DECL) {
+	if (taskConfig->sampler.type == ZSOBOL) {
+		const size_t gid = get_global_id(0);
+		__global SobolSamplerSharedData *samplerSharedData =
+			(__global SobolSamplerSharedData *)samplerSharedDataBuff;
+		__global SobolSample *samples = (__global SobolSample *)samplesBuff;
+		GPUZSobol_GetProductionPair(samplerSharedData,
+			GPUZSobol_LoadMortonIndex(&samples[gid]), index, u0, u1);
+	} else {
+		*u0 = SobolSampler_GetSample(taskConfig, index SAMPLER_PARAM);
+		*u1 = SobolSampler_GetSample(taskConfig, index + 1u SAMPLER_PARAM);
 	}
 }
 
@@ -573,10 +629,14 @@ OPENCL_FORCE_INLINE void SobolSampler_InitNewSample(
 		// Initialize IDX_SCREEN_X and IDX_SCREEN_Y sample
 
 		if (useZSobol) {
-			samplesData[IDX_SCREEN_X] = pixelX + GPUZSobol_GetProductionValue(
-				samplerSharedData, pixelX, pixelY, sample->pass, IDX_SCREEN_X);
-			samplesData[IDX_SCREEN_Y] = pixelY + GPUZSobol_GetProductionValue(
-				samplerSharedData, pixelX, pixelY, sample->pass, IDX_SCREEN_Y);
+			const ulong mortonIndex = GPUZSobol_GetMortonIndex(pixelX, pixelY,
+				sample->pass, samplerSharedData->zsobolLog2SamplesPerPixel);
+			GPUZSobol_StoreMortonIndex(sample, mortonIndex);
+			float screenU0, screenU1;
+			GPUZSobol_GetProductionPair(samplerSharedData, mortonIndex,
+				IDX_SCREEN_X, &screenU0, &screenU1);
+			samplesData[IDX_SCREEN_X] = pixelX + screenU0;
+			samplesData[IDX_SCREEN_Y] = pixelY + screenU1;
 		} else {
 			__global const uint* restrict sobolDirections = SobolSampler_GetSobolDirectionsPtr(samplerSharedData);
 			samplesData[IDX_SCREEN_X] = pixelX + SobolSequence_GetSample(sobolDirections, sample->pass, sample->rngPass, sample->rng0, sample->rng1, IDX_SCREEN_X);

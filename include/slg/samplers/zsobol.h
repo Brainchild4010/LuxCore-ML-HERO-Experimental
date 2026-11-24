@@ -134,6 +134,7 @@ private:
 	std::shared_ptr<u_int> bucketIndex;
 	u_int pixelOffset, passOffset, pass;
 	u_int pixelX, pixelY;
+	std::uint64_t currentMortonIndex;
 	float sample0, sample1;
 	std::uint64_t adaptiveCandidates = 0u;
 	std::uint64_t adaptiveAcceptedByThreshold = 0u;

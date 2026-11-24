@@ -754,10 +754,30 @@ __kernel void AdvancePaths_MK_DL_ILLUMINATE(
 
 	// It will set eventually to true if the light is visible
 	taskDirectLight->directLightResult = NOT_VISIBLE;
-
-	if (!BSDF_IsDelta(bsdf
-			MATERIALS_PARAM) &&
-			DirectLight_Illuminate(
+	bool directLightIlluminated = false;
+	if (!BSDF_IsDelta(bsdf MATERIALS_PARAM)) {
+		if (taskConfig->sampler.type == ZSOBOL) {
+			float directLightU0, directLightU1, directLightU2, directLightU3;
+			Sampler_GetSample2D(taskConfig, sampleOffset + IDX_DIRECTLIGHT_X,
+				&directLightU0, &directLightU1 SAMPLER_PARAM);
+			Sampler_GetSample2D(taskConfig, sampleOffset + IDX_DIRECTLIGHT_Z,
+				&directLightU2, &directLightU3 SAMPLER_PARAM);
+			directLightIlluminated = DirectLight_Illuminate(
+					bsdf,
+					&rays[gid],
+					worldCenterX, worldCenterY, worldCenterZ, worldRadius,
+					&task->tmpHitPoint,
+					rays[gid].time,
+					directLightU0,
+					directLightU1,
+					directLightU2,
+					directLightU3,
+					&taskDirectLight->illumInfo
+					LIGHTS_PARAM);
+		} else {
+			// Preserve the original scalar call path and evaluation behavior for
+			// RANDOM, SOBOL, METROPOLIS and TILEPATHSAMPLER.
+			directLightIlluminated = DirectLight_Illuminate(
 				bsdf,
 				&rays[gid],
 				worldCenterX, worldCenterY, worldCenterZ, worldRadius,
@@ -768,7 +788,11 @@ __kernel void AdvancePaths_MK_DL_ILLUMINATE(
 				Sampler_GetSample(taskConfig, sampleOffset + IDX_DIRECTLIGHT_Z SAMPLER_PARAM),
 				Sampler_GetSample(taskConfig, sampleOffset + IDX_DIRECTLIGHT_W SAMPLER_PARAM),
 				&taskDirectLight->illumInfo
-				LIGHTS_PARAM)) {
+				LIGHTS_PARAM);
+		}
+	}
+
+	if (directLightIlluminated) {
 		// I have now to evaluate the BSDF
 		taskState->state = MK_DL_SAMPLE_BSDF;
 	} else {
@@ -947,8 +971,9 @@ __kernel void AdvancePaths_MK_GENERATE_NEXT_VERTEX_RAY(
 			cosSampledDir = -1.f;
 			bsdfEvent = pathInfo->lastBSDFEvent;
 		} else {
-			const float mlBsdfU0 = Sampler_GetSample(taskConfig, sampleOffset + IDX_BSDF_X SAMPLER_PARAM);
-			const float mlBsdfU1 = Sampler_GetSample(taskConfig, sampleOffset + IDX_BSDF_Y SAMPLER_PARAM);
+			float mlBsdfU0, mlBsdfU1;
+			Sampler_GetSample2D(taskConfig, sampleOffset + IDX_BSDF_X,
+				&mlBsdfU0, &mlBsdfU1 SAMPLER_PARAM);
 
 #if defined(LUXRAYS_CUDA_DEVICE)
 			// --------------------------------------------------------------

@@ -1,3 +1,4 @@
+#include "slg/engines/mlhero_thinfilm15ql.h"
 #include "slg/engines/mlhero_volume_direction15kp.h"
 #include "slg/engines/mlhero_glass_reverse_precision15mx.h"
 /***************************************************************************
@@ -820,11 +821,20 @@ bool GlassMaterial::EvaluateMLHeroDebugAtWaveLength(const HitPoint &hitPoint,
 	return false;
 }
 
+// 15ql: capture only data already read by the actual parent sample.
+static thread_local slg::mlhero15ql::Snapshot mlHeroThinFilm15ql = {};
+bool GetMLHeroThinFilm15ql(slg::mlhero15ql::Snapshot *out) {
+    if (!out) return false;
+    *out = mlHeroThinFilm15ql;
+    return out->valid != 0u;
+}
+
 Spectrum GlassMaterial::Sample(const HitPoint &hitPoint,
 		const Vector &localFixedDir, Vector *localSampledDir,
 		const float u0, const float u1, const float passThroughEvent,
 		float *pdfW, BSDFEvent *event) const {
 	// 15ii reset ensures no previous surface data can leak into this event.
+    if (!mlHeroChildReentry15jb) mlHeroThinFilm15ql = {};
     if (!mlHeroChildReentry15jb)
         mlHeroNativeChild15jb=MLHeroNativeChild15jb();
 	mlHeroGlassTIR15ii = MLHeroGlassTIRState15ii();
@@ -940,6 +950,17 @@ Spectrum GlassMaterial::Sample(const HitPoint &hitPoint,
 	Vector reflLocalSampledDir;
 	const Spectrum refl = EvalSpecularReflection(hitPoint, localFixedDir,
 			kr, nc, nt, &reflLocalSampledDir, localFilmThickness, localFilmIor);
+    if (!mlHeroChildReentry15jb) {
+        // Avoid GetMLDispersionWaveLength: diagnostic capture must not create a wavelength.
+        const float w = mlDispersionWaveLength;
+        const bool hasW = mlHeroEnabled && w >= 380.f && w <= 780.f;
+        float glass = nt;
+        if (hasW && (dispersionModel == GLASS_DISPERSION_SELLMEIER || cauchyBValue > 0.f))
+            glass = MLWaveLength2IOR(w, nt, cauchyBValue);
+        mlHeroThinFilm15ql = { hasW ? 1u : 0u, hitPoint.fromLight ? 1u : 0u,
+            w, localFilmThickness, localFilmIor, nc, glass, CosTheta(localFixedDir) };
+    }
+
 
 	// 15ir snapshot: actual computed BSDF lobe filters; no extra evaluations.
 	mlHeroNativeLobe15ir.valid = 1u;

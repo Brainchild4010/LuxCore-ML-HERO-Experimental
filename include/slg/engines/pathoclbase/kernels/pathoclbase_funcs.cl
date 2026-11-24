@@ -112,8 +112,9 @@ OPENCL_FORCE_INLINE void GenerateEyePath(
 	// Generate the came ray
 	const float timeSample = Sampler_GetSample(taskConfig, IDX_EYE_TIME SAMPLER_PARAM);
 
-	const float dofSampleX = Sampler_GetSample(taskConfig, IDX_DOF_X SAMPLER_PARAM);
-	const float dofSampleY = Sampler_GetSample(taskConfig, IDX_DOF_Y SAMPLER_PARAM);
+	float dofSampleX, dofSampleY;
+	Sampler_GetSample2D(taskConfig, IDX_DOF_X, &dofSampleX, &dofSampleY
+		SAMPLER_PARAM);
 
 #if defined(RENDER_ENGINE_TILEPATHOCL) || defined(RENDER_ENGINE_RTPATHOCL)
 	Camera_GenerateRay(camera, cameraBokehDistribution, cameraFilmWidth, cameraFilmHeight,
