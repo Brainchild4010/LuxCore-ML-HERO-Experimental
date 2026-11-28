@@ -1,0 +1,245 @@
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1474,6 +1474,38 @@ enum MNEE15rbEstimatorQuantity : unsigned {
+ 	MNEE15RB_EST_QUANTITY_COUNT
+ };
+ 
++enum MNEE15rbRadianceClass : unsigned {
++	MNEE15RB_RADIANCE_LT_1,
++	MNEE15RB_RADIANCE_LT_1E3,
++	MNEE15RB_RADIANCE_GE_1E3,
++	MNEE15RB_RADIANCE_CLASS_COUNT
++};
++
++enum MNEE15rbRatioClass : unsigned {
++	MNEE15RB_RATIO_LT_1,
++	MNEE15RB_RATIO_LT_1E3,
++	MNEE15RB_RATIO_GE_1E3,
++	MNEE15RB_RATIO_CLASS_COUNT
++};
++
++enum MNEE15rbMISWeightBin : unsigned {
++	MNEE15RB_MIS_LT_05,
++	MNEE15RB_MIS_LT_09,
++	MNEE15RB_MIS_LT_099,
++	MNEE15RB_MIS_LT_0999,
++	MNEE15RB_MIS_LT_09999,
++	MNEE15RB_MIS_LT_099999,
++	MNEE15RB_MIS_LT_0999999,
++	MNEE15RB_MIS_GE_0999999,
++	MNEE15RB_MIS_BIN_COUNT
++};
++
++enum MNEE15rbGlassBin : unsigned {
++	MNEE15RB_GLASS_LT_1, MNEE15RB_GLASS_LT_2, MNEE15RB_GLASS_LT_4,
++	MNEE15RB_GLASS_LT_16, MNEE15RB_GLASS_LT_64, MNEE15RB_GLASS_LT_256,
++	MNEE15RB_GLASS_GE_256, MNEE15RB_GLASS_BIN_COUNT
++};
++
+ static const char *const mnee15rbEstimatorQuantityNames[MNEE15RB_EST_QUANTITY_COUNT] = {
+ 	"directPdfW", "directPdfA", "lightPickPdf", "lightPdfA",
+ 	"receiverPdfW", "rawGeometry", "estimatorFactor",
+@@ -1491,6 +1520,17 @@ struct MNEE15rbEstimatorAudit {
+ 		mnee15rb::VALUE_BIN_COUNT>, MNEE15RB_EST_QUANTITY_COUNT> values{};
+ 	std::array<std::atomic<unsigned long long>,
+ 		MNEE15RB_EST_QUANTITY_COUNT> nonFinite{};
++	std::array<std::atomic<unsigned long long>,
++		MNEE15RB_RADIANCE_CLASS_COUNT * MNEE15RB_RATIO_CLASS_COUNT>
++		radianceRatioCorrelation{};
++	std::array<std::atomic<unsigned long long>,
++		MNEE15RB_MIS_BIN_COUNT> fineMISWeights{};
++	std::array<std::atomic<unsigned long long>,
++		MNEE15RB_GLASS_BIN_COUNT> fineGlassTransmission{};
++	std::array<std::atomic<double>,
++		MNEE15RB_RADIANCE_CLASS_COUNT> radianceEnergySum{};
++	std::array<std::atomic<float>,
++		MNEE15RB_RADIANCE_CLASS_COUNT> radianceMaximum{};
+ };
+ 
+ static std::array<MNEE15rbEstimatorAudit,
+@@ -1506,9 +1545,70 @@ static void ResetMNEE15rbEstimatorAudit() {
+ 				bin.store(0ull, std::memory_order_relaxed);
+ 		for (auto &count : entry.nonFinite)
+ 			count.store(0ull, std::memory_order_relaxed);
++		for (auto &count : entry.radianceRatioCorrelation)
++			count.store(0ull, std::memory_order_relaxed);
++		for (auto &count : entry.fineMISWeights)
++			count.store(0ull, std::memory_order_relaxed);
++		for (auto &count : entry.fineGlassTransmission)
++			count.store(0ull, std::memory_order_relaxed);
++		for (auto &sum : entry.radianceEnergySum)
++			sum.store(0., std::memory_order_relaxed);
++		for (auto &maximum : entry.radianceMaximum)
++			maximum.store(0.f, std::memory_order_relaxed);
+ 	}
+ }
+ 
++static unsigned ClassifyMNEE15rbRadiance(const float value) {
++	if (value < 1.f)
++		return MNEE15RB_RADIANCE_LT_1;
++	if (value < 1e3f)
++		return MNEE15RB_RADIANCE_LT_1E3;
++	return MNEE15RB_RADIANCE_GE_1E3;
++}
++
++static unsigned ClassifyMNEE15rbRatio(const float value) {
++	if (value < 1.f)
++		return MNEE15RB_RATIO_LT_1;
++	if (value < 1e3f)
++		return MNEE15RB_RATIO_LT_1E3;
++	return MNEE15RB_RATIO_GE_1E3;
++}
++
++static unsigned ClassifyMNEE15rbMISWeight(const float value) {
++	if (value < .5f) return MNEE15RB_MIS_LT_05;
++	if (value < .9f) return MNEE15RB_MIS_LT_09;
++	if (value < .99f) return MNEE15RB_MIS_LT_099;
++	if (value < .999f) return MNEE15RB_MIS_LT_0999;
++	if (value < .9999f) return MNEE15RB_MIS_LT_09999;
++	if (value < .99999f) return MNEE15RB_MIS_LT_099999;
++	if (value < .999999f) return MNEE15RB_MIS_LT_0999999;
++	return MNEE15RB_MIS_GE_0999999;
++}
++
++static unsigned ClassifyMNEE15rbGlass(const float value) {
++	if (value < 1.f) return MNEE15RB_GLASS_LT_1;
++	if (value < 2.f) return MNEE15RB_GLASS_LT_2;
++	if (value < 4.f) return MNEE15RB_GLASS_LT_4;
++	if (value < 16.f) return MNEE15RB_GLASS_LT_16;
++	if (value < 64.f) return MNEE15RB_GLASS_LT_64;
++	if (value < 256.f) return MNEE15RB_GLASS_LT_256;
++	return MNEE15RB_GLASS_GE_256;
++}
++
++static void AtomicAddMNEE15rb(std::atomic<double> &target, const double value) {
++	double observed = target.load(std::memory_order_relaxed);
++	while (!target.compare_exchange_weak(observed, observed + value,
++			std::memory_order_relaxed, std::memory_order_relaxed)) {
++	}
++}
++
++static void AtomicMaxMNEE15rb(std::atomic<float> &target, const float value) {
++	float observed = target.load(std::memory_order_relaxed);
++	while (observed < value && !target.compare_exchange_weak(observed, value,
++			std::memory_order_relaxed, std::memory_order_relaxed)) {
++	}
++}
++
+ static void RecordMNEE15rbEstimatorAudit(const mnee15rb::ActiveResult &result) {
+ 	if (result.vertexCount < 1u || result.vertexCount > mnee15rb::MAX_VERTICES)
+ 		return;
+@@ -1534,6 +1632,29 @@ static void RecordMNEE15rbEstimatorAudit(const mnee15rb::ActiveResult &result) {
+ 		else
+ 			entry.nonFinite[q].fetch_add(1ull, std::memory_order_relaxed);
+ 	}
++	if (std::isfinite(result.incomingRadianceY) && result.incomingRadianceY >= 0.f &&
++			std::isfinite(result.mneeOverReceiverPdfRatio) &&
++			result.mneeOverReceiverPdfRatio >= 0.f &&
++			std::isfinite(result.provisionalPowerMISWeight) &&
++			result.provisionalPowerMISWeight >= 0.f &&
++			std::isfinite(result.glassTransmissionY) &&
++			result.glassTransmissionY >= 0.f) {
++		const unsigned radianceClass =
++			ClassifyMNEE15rbRadiance(result.incomingRadianceY);
++		const unsigned ratioClass =
++			ClassifyMNEE15rbRatio(result.mneeOverReceiverPdfRatio);
++		entry.radianceRatioCorrelation[
++			radianceClass * MNEE15RB_RATIO_CLASS_COUNT + ratioClass].fetch_add(
++				1ull, std::memory_order_relaxed);
++		entry.fineMISWeights[ClassifyMNEE15rbMISWeight(
++			result.provisionalPowerMISWeight)].fetch_add(1ull, std::memory_order_relaxed);
++		entry.fineGlassTransmission[ClassifyMNEE15rbGlass(
++			result.glassTransmissionY)].fetch_add(1ull, std::memory_order_relaxed);
++		AtomicAddMNEE15rb(entry.radianceEnergySum[radianceClass],
++			static_cast<double>(result.incomingRadianceY));
++		AtomicMaxMNEE15rb(entry.radianceMaximum[radianceClass],
++			result.incomingRadianceY);
++	}
+ }
+ 
+ }
+@@ -1544,7 +1659,7 @@ void PathTracer::ResetMNEEDiagnostic15rb() const {
+ 			slg::mlhero15gb::Begin("PATH", mlHeroEnabled, ML_HERO_BUILD, "15rb")) {
+ 		FILE *f = fopen(slg::mlhero15gb::FilePath(), "w");
+ 		if (f) {
+-			fprintf(f, "ML HERO %s | Test phase: 15rb r10 | Feature: full-selection MNEE estimator/PDF/MIS audit\n",
++			fprintf(f, "ML HERO %s | Test phase: 15rb r11 | Feature: correlated MNEE outlier/MIS audit\n",
+ 				ML_HERO_BUILD);
+ 			fclose(f);
+ 		}
+@@ -1565,7 +1680,7 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 	const double averageFinalResidual = solverRuns ?
+ 		static_cast<double>(mnee15rb::finalResidualNanoSum.load(std::memory_order_relaxed)) /
+ 		(1.e9 * solverRuns) : 0.;
+-	fprintf(f, "phase15rb CONFIG revision=r10 engine=PATHCPU scope=SPHERE_LIGHT_NORMAL_GLASS_MNEE_FULL_SELECTION_ESTIMATOR_PDF_MIS_AUDIT diagnosticOnly=0 activeMNEE=1 auditOnlyDeltaFromR9=1 radianceChangedFromR9=0 transportChangedFromR9=0 samplerChangedFromR9=0 sampleDimensionsAddedFromR9=0 productionPDFChangedFromR9=0 productionMISChangedFromR9=0 filmChangedFromR9=0 activeSelectionProbability=%.9g activeSelectionCompensation=%.9g selectionSource=ALL_ELIGIBLE_SPHERE_SAMPLES unbiasedThinning=0 referenceMode=1 renderBorderRecommended=1 geometryClamp=NONE hybridLightTracingSupported=0 photonGISupported=0 MISPolicy=PROVISIONAL_RECEIVER_ONLY_AUDIT_NOT_APPLIED maxVertices=%u maxIterations=%u solverThreshold=%.9g source=Cycles_Apache2_MNEE_adaptation\n",
++	fprintf(f, "phase15rb CONFIG revision=r11 engine=PATHCPU scope=SPHERE_LIGHT_NORMAL_GLASS_MNEE_CORRELATED_OUTLIER_MIS_AUDIT diagnosticOnly=0 activeMNEE=1 auditOnlyDeltaFromR10=1 radianceChangedFromR10=0 transportChangedFromR10=0 samplerChangedFromR10=0 sampleDimensionsAddedFromR10=0 productionPDFChangedFromR10=0 productionMISChangedFromR10=0 filmChangedFromR10=0 activeSelectionProbability=%.9g activeSelectionCompensation=%.9g selectionSource=ALL_ELIGIBLE_SPHERE_SAMPLES unbiasedThinning=0 referenceMode=1 renderBorderRecommended=1 geometryClamp=NONE hybridLightTracingSupported=0 photonGISupported=0 MISPolicy=PROVISIONAL_RECEIVER_ONLY_CORRELATION_NOT_APPLIED maxVertices=%u maxIterations=%u solverThreshold=%.9g source=Cycles_Apache2_MNEE_adaptation\n",
+ 		mnee15rb::ACTIVE_SELECTION_PROBABILITY,
+ 		mnee15rb::ACTIVE_SELECTION_COMPENSATION, mnee15rb::MAX_VERTICES,
+ 		mnee15rb::MAX_ITERATIONS, mnee15rb::SOLVER_THRESHOLD);
+@@ -1647,5 +1762,65 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 				static_cast<unsigned>(contributed == valid + nonFinite));
+ 		}
++		const auto &correlation = audit.radianceRatioCorrelation;
++		unsigned long long correlationTotal = 0ull;
++		for (const auto &value : correlation)
++			correlationTotal += value.load(std::memory_order_relaxed);
++		fprintf(f, "phase15rb OUTLIER_CORRELATION_SUMMARY vertices=%u radianceLt1_ratioLt1=%llu radianceLt1_ratioLt1e3=%llu radianceLt1_ratioGe1e3=%llu radianceLt1e3_ratioLt1=%llu radianceLt1e3_ratioLt1e3=%llu radianceLt1e3_ratioGe1e3=%llu radianceGe1e3_ratioLt1=%llu radianceGe1e3_ratioLt1e3=%llu radianceGe1e3_ratioGe1e3=%llu accountingPass=%u\n",
++			i + 1u,
++			correlation[MNEE15RB_RADIANCE_LT_1 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1].load(std::memory_order_relaxed),
++			correlation[MNEE15RB_RADIANCE_LT_1 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1E3].load(std::memory_order_relaxed),
++			correlation[MNEE15RB_RADIANCE_LT_1 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_GE_1E3].load(std::memory_order_relaxed),
++			correlation[MNEE15RB_RADIANCE_LT_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1].load(std::memory_order_relaxed),
++			correlation[MNEE15RB_RADIANCE_LT_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1E3].load(std::memory_order_relaxed),
++			correlation[MNEE15RB_RADIANCE_LT_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_GE_1E3].load(std::memory_order_relaxed),
++			correlation[MNEE15RB_RADIANCE_GE_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1].load(std::memory_order_relaxed),
++			correlation[MNEE15RB_RADIANCE_GE_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1E3].load(std::memory_order_relaxed),
++			correlation[MNEE15RB_RADIANCE_GE_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_GE_1E3].load(std::memory_order_relaxed),
++			static_cast<unsigned>(correlationTotal == contributed));
++		const char *const radianceNames[MNEE15RB_RADIANCE_CLASS_COUNT] = {
++			"lt1", "lt1e3", "ge1e3"
++		};
++		for (unsigned r = 0u; r < MNEE15RB_RADIANCE_CLASS_COUNT; ++r) {
++			unsigned long long count = 0ull;
++			for (unsigned ratio = 0u; ratio < MNEE15RB_RATIO_CLASS_COUNT; ++ratio)
++				count += correlation[r * MNEE15RB_RATIO_CLASS_COUNT + ratio].load(
++					std::memory_order_relaxed);
++			fprintf(f, "phase15rb RADIANCE_ENERGY_SUMMARY vertices=%u class=%s count=%llu sumY=%.17g maxY=%.9g finite=%u\n",
++				i + 1u, radianceNames[r], count,
++				audit.radianceEnergySum[r].load(std::memory_order_relaxed),
++				audit.radianceMaximum[r].load(std::memory_order_relaxed),
++				static_cast<unsigned>(std::isfinite(
++					audit.radianceEnergySum[r].load(std::memory_order_relaxed)) &&
++					std::isfinite(audit.radianceMaximum[r].load(
++						std::memory_order_relaxed))));
++		}
++		const auto &mis = audit.fineMISWeights;
++		unsigned long long misTotal = 0ull;
++		for (const auto &value : mis)
++			misTotal += value.load(std::memory_order_relaxed);
++		fprintf(f, "phase15rb MIS_WEIGHT_FINE_SUMMARY vertices=%u lt0_5=%llu lt0_9=%llu lt0_99=%llu lt0_999=%llu lt0_9999=%llu lt0_99999=%llu lt0_999999=%llu ge0_999999=%llu accountingPass=%u\n",
++			i + 1u, mis[MNEE15RB_MIS_LT_05].load(std::memory_order_relaxed),
++			mis[MNEE15RB_MIS_LT_09].load(std::memory_order_relaxed),
++			mis[MNEE15RB_MIS_LT_099].load(std::memory_order_relaxed),
++			mis[MNEE15RB_MIS_LT_0999].load(std::memory_order_relaxed),
++			mis[MNEE15RB_MIS_LT_09999].load(std::memory_order_relaxed),
++			mis[MNEE15RB_MIS_LT_099999].load(std::memory_order_relaxed),
++			mis[MNEE15RB_MIS_LT_0999999].load(std::memory_order_relaxed),
++			mis[MNEE15RB_MIS_GE_0999999].load(std::memory_order_relaxed),
++			static_cast<unsigned>(misTotal == contributed));
++		const auto &glass = audit.fineGlassTransmission;
++		unsigned long long glassTotal = 0ull;
++		for (const auto &value : glass)
++			glassTotal += value.load(std::memory_order_relaxed);
++		fprintf(f, "phase15rb GLASS_TRANSMISSION_FINE_SUMMARY vertices=%u lt1=%llu lt2=%llu lt4=%llu lt16=%llu lt64=%llu lt256=%llu ge256=%llu accountingPass=%u\n",
++			i + 1u, glass[MNEE15RB_GLASS_LT_1].load(std::memory_order_relaxed),
++			glass[MNEE15RB_GLASS_LT_2].load(std::memory_order_relaxed),
++			glass[MNEE15RB_GLASS_LT_4].load(std::memory_order_relaxed),
++			glass[MNEE15RB_GLASS_LT_16].load(std::memory_order_relaxed),
++			glass[MNEE15RB_GLASS_LT_64].load(std::memory_order_relaxed),
++			glass[MNEE15RB_GLASS_LT_256].load(std::memory_order_relaxed),
++			glass[MNEE15RB_GLASS_GE_256].load(std::memory_order_relaxed),
++			static_cast<unsigned>(glassTotal == contributed));
+ 	}
+ 	fprintf(f, "phase15rb SEED_VERTEX_SUMMARY v1=%llu v2=%llu v3=%llu v4=%llu v5=%llu v6=%llu\n",
+ 		mnee15rb::Count(mnee15rb::CNT_SEED_VERTICES_1),
