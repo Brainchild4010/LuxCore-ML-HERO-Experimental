@@ -1,31 +1,6 @@
 diff --git a/include/slg/engines/mnee/mnee_diagnostic15rb.h b/include/slg/engines/mnee/mnee_diagnostic15rb.h
 --- a/include/slg/engines/mnee/mnee_diagnostic15rb.h
 +++ b/include/slg/engines/mnee/mnee_diagnostic15rb.h
-@@ -16,7 +16,7 @@
-  * limitations under the License.                                          *
-  ***************************************************************************/
- 
--// ML-HERO phase 15rb r8: first active MNEE prototype.
-+// ML-HERO phase 15rb r10: active MNEE estimator/PDF/MIS audit.
- //
- // The manifold constraint, block-tridiagonal Newton solve and conservative
- // projection walk are adapted from the Apache-2.0 Cycles MNEE implementation
-@@ -24,9 +24,10 @@
- // implements Hanika, Droske and Fascione, "Manifold Next Event Estimation",
- // Computer Graphics Forum 34(4), 2015.
- //
- // The active scope is deliberately narrow: PATHCPU, SphereLight, smooth GLASS,
--// no hybrid light tracing and no PhotonGI.  Revision r9 is a deliberately
--// expensive full-selection reference: every eligible blocked SphereLight
--// sample runs the manifold solver and receives no stochastic compensation.
--// Use a small render border.  No new sample dimension is consumed and the
--// original production ray and path state remain untouched.
-+// no hybrid light tracing and no PhotonGI.  Revision r10 retains the expensive
-+// r9 full-selection reference unchanged and only audits estimator components,
-+// equivalent PDFs and a provisional receiver-only MIS comparison.  The audit
-+// MIS weight is never applied to radiance.  Use a small render border.  No new
-+// sample dimension is consumed and the original production ray and path state
-+// remain untouched.
 @@ -342,5 +343,17 @@ struct ActiveResult {
  	BSDFEvent receiverEvent = NONE;
  	float geometryFactor = 0.f;
