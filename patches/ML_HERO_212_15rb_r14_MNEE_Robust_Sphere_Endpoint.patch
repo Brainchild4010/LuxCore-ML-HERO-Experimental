@@ -1,0 +1,307 @@
+diff --git a/include/slg/engines/mnee/mnee_diagnostic15rb.h b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+--- a/include/slg/engines/mnee/mnee_diagnostic15rb.h
++++ b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+@@ -1195,4 +1195,5 @@
+ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
+ 		const PathVolumeInfo &pathVolume, const BSDF &receiverBsdf,
+ 		const luxrays::Ray &seedRay, const luxrays::Vector &lightNormal,
++		const float lightCos, const float directPdfA,
+ 		const bool lightSurfaceValid, const float waveLength,
+@@ -1271,12 +1272,6 @@
+ 				const Spectrum receiverEval = receiverBsdf.Evaluate(receiverDirection,
+ 					&receiverEvent, &receiverPdfW);
+-				// SphereLight::Illuminate() reports a solid-angle PDF at the
+-				// receiver.  The manifold transfer determinant maps differential
+-				// light area to the first glass vertex, so use the matching area
+-				// measure for the sampled light endpoint.
++				// DirectLightSampling converted the density using the same sphere
++				// intersection that supplied this seed endpoint and its normal.
+ 				const float lightDistance = seedRay.maxt;
+-				const float lightCos = lightSurfaceValid ?
+-					fabsf(Dot(lightNormal, -seedRay.d)) : 0.f;
+-				const float directPdfA = directPdfW * lightCos /
+-					(lightDistance * lightDistance);
+ 				const float lightPdf = directPdfA * lightPickPdf;
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1511,78 +1511,100 @@
+ static constexpr float MNEE15RB_OUTLIER_MIN_Y = 1.f;
+ static constexpr double MNEE15RB_ESTIMATOR_REL_TOLERANCE = 1.e-6;
+ 
+ struct MNEE15rbSphereReference {
+ 	const char *status = "invalid";
+ 	double radius = 0.;
+ 	double directionLength = 0.;
+ 	double limbMarginOverRadius = 0.;
+ 	double seedRadialErrorOverRadius = 0.;
+ 	double referenceT = 0.;
+ 	double deltaT = 0.;
+ 	double referenceCos = 0.;
++	double referenceDirectPdfA = 0.;
+ 	double referenceLightPdfA = 0.;
++	float originalLightPdfA = 0.f;
++	float originalLightCos = 0.f;
++	Vector normal;
++	bool nearHit = false;
+ };
+ 
+ static MNEE15rbSphereReference CheckMNEE15rbSphereEndpoint(const Ray &ray,
+-		const Point &center, const double radius, const mnee15rb::ActiveResult &result) {
++		const Point &center, const double radius, const float directPdfW,
++		const float lightPickPdf) {
+ 	MNEE15rbSphereReference check;
+ 	check.radius = radius;
+ 	const double dx = ray.d.x, dy = ray.d.y, dz = ray.d.z;
+ 	const double length = std::sqrt(dx * dx + dy * dy + dz * dz);
+ 	check.directionLength = length;
+ 	if (!(radius > 0.) || !std::isfinite(radius) || !(length > 0.) || !std::isfinite(length))
+ 		return check;
+ 
+ 	const double cx = static_cast<double>(center.x) - ray.o.x;
+ 	const double cy = static_cast<double>(center.y) - ray.o.y;
+ 	const double cz = static_cast<double>(center.z) - ray.o.z;
+ 	const double projection = (cx * dx + cy * dy + cz * dz) / length;
+ 	// The cross product avoids subtracting squared distances at the silhouette.
+ 	const double px = cy * dz - cz * dy;
+ 	const double py = cz * dx - cx * dz;
+ 	const double pz = cx * dy - cy * dx;
+ 	const double perpendicular = std::sqrt(px * px + py * py + pz * pz) / length;
+-	const double seedX = result.lightDistance * dx - cx;
+-	const double seedY = result.lightDistance * dy - cy;
+-	const double seedZ = result.lightDistance * dz - cz;
++	const double seedX = ray.maxt * dx - cx;
++	const double seedY = ray.maxt * dy - cy;
++	const double seedZ = ray.maxt * dz - cz;
+ 	const double seedRadius = std::sqrt(seedX * seedX + seedY * seedY + seedZ * seedZ);
+ 	if (!std::isfinite(projection) || !std::isfinite(perpendicular) || !std::isfinite(seedRadius))
+ 		return check;
+ 	check.seedRadialErrorOverRadius = (seedRadius - radius) / radius;
+ 	check.limbMarginOverRadius = (radius - perpendicular) / radius;
+ 	if (perpendicular > radius) {
+ 		check.status = "ray_miss";
+ 		return check;
+ 	}
+ 
+ 	const double halfChord = std::sqrt((radius - perpendicular) * (radius + perpendicular));
+ 	double distance = projection - halfChord;
+ 	// Avoid cancellation when the near root is close to the ray origin.
+ 	const double farDistance = projection + halfChord;
+ 	if (projection > 0. && distance < .5 * projection) {
+ 		const double centerDistance = std::sqrt(cx * cx + cy * cy + cz * cz);
+ 		distance = (centerDistance - radius) * (centerDistance + radius) / farDistance;
+ 	}
+ 	// The seed ray's maxt is the endpoint under test, so it cannot be a bound here.
+ 	check.status = "near_hit";
++	check.nearHit = true;
+ 	if (distance <= ray.mint * length) {
+ 		distance = farDistance;
+ 		check.status = "far_hit";
++		check.nearHit = false;
+ 	}
+ 	if (distance <= ray.mint * length || !std::isfinite(distance)) {
+ 		check.status = "no_forward_hit";
++		check.nearHit = false;
+ 		return check;
+ 	}
+ 	check.referenceT = distance / length;
+-	check.deltaT = check.referenceT - result.lightDistance;
++	check.deltaT = check.referenceT - ray.maxt;
+ 	check.referenceCos = halfChord / radius;
++	check.normal = Vector(static_cast<float>((check.referenceT * dx - cx) / radius),
++		static_cast<float>((check.referenceT * dy - cy) / radius),
++		static_cast<float>((check.referenceT * dz - cz) / radius));
+ 	// Reuse the sampled solid-angle and light-pick PDFs to isolate the
+ 	// geometry of the solid-angle to area conversion.
+-	check.referenceLightPdfA = (static_cast<double>(result.directPdfW) *
+-		result.lightPickPdf * check.referenceCos) / (distance * distance);
++	check.referenceDirectPdfA = (static_cast<double>(directPdfW) *
++		check.referenceCos) / (distance * distance);
++	check.referenceLightPdfA = check.referenceDirectPdfA * lightPickPdf;
+ 	return check;
+ }
+ 
++struct MNEE15rbSphereEndpointCounters {
++	std::atomic<unsigned long long> corrected{0};
++	std::atomic<unsigned long long> rejected{0};
++	std::atomic<unsigned long long> pointApproximation{0};
++	std::atomic<unsigned long long> pdfRaised1000x{0};
++};
++
++static MNEE15rbSphereEndpointCounters mnee15rbSphereEndpointCounters;
++
+ struct MNEE15rbOutlier {
+ 	float radianceY = 0.f;
+ 	float rawGeometry = 0.f;
+@@ -1712,7 +1734,7 @@
+ }
+ 
+ static void RecordMNEE15rbOutlierAudit(MNEE15rbEstimatorAudit &entry,
+-		const mnee15rb::ActiveResult &result, const Ray &seedRay, const SphereLight &light) {
++		const mnee15rb::ActiveResult &result, const MNEE15rbSphereReference &sphere) {
+ 	// Check the recorded float estimator in double precision. The selection
+ 	// compensation is 1 in reference mode and belongs in this identity.
+ 	const double expectedNumerator = static_cast<double>(result.geometryFactor) *
+@@ -1738,26 +1760,22 @@
+ 		outliers[pos] = outliers[pos - 1];
+ 		--pos;
+ 	}
+-	float centerData[3];
+-	light.GetPreprocessedData(nullptr, centerData, nullptr);
+-	const auto sphere = CheckMNEE15rbSphereEndpoint(seedRay, Point(centerData),
+-		light.radius, result);
+ 	outliers[pos] = {y, result.geometryFactor, result.lightPdfA,
+ 		result.estimatorFactor, result.dx1DxLight, result.dhDx,
+ 		result.receiverEvalY, result.glassTransmissionY, result.lightRadianceY, error,
+ 		result.directPdfW, result.directPdfA, result.lightPickPdf, result.lightCos,
+ 		result.lightDistance, sphere};
+ 	if (outliers.back().radianceY >= MNEE15RB_OUTLIER_MIN_Y)
+ 		entry.outlierCutoffY.store(outliers.back().radianceY, std::memory_order_relaxed);
+ }
+ 
+ static void RecordMNEE15rbEstimatorAudit(const mnee15rb::ActiveResult &result,
+-		const Ray &seedRay, const SphereLight &light) {
++		const MNEE15rbSphereReference &sphere) {
+ 	if (result.vertexCount < 1u || result.vertexCount > mnee15rb::MAX_VERTICES)
+ 		return;
+ 	auto &entry = mnee15rbEstimatorAudit[result.vertexCount - 1u];
+ 	entry.contributed.fetch_add(1ull, std::memory_order_relaxed);
+-	RecordMNEE15rbOutlierAudit(entry, result, seedRay, light);
++	RecordMNEE15rbOutlierAudit(entry, result, sphere);
+ 	if (std::isfinite(result.receiverPdfW) && result.receiverPdfW > 0.f)
+ 		entry.receiverCompetitorPositive.fetch_add(1ull, std::memory_order_relaxed);
+ 	const float values[MNEE15RB_EST_QUANTITY_COUNT] = {
+@@ -1805,3 +1823,8 @@
+ 	mnee15rb::Reset();
+ 	ResetMNEE15rbEstimatorAudit();
++	auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
++	sphereEndpoints.corrected.store(0ull, std::memory_order_relaxed);
++	sphereEndpoints.rejected.store(0ull, std::memory_order_relaxed);
++	sphereEndpoints.pointApproximation.store(0ull, std::memory_order_relaxed);
++	sphereEndpoints.pdfRaised1000x.store(0ull, std::memory_order_relaxed);
+ 	// 15rb can run without the broad legacy diagnostic gate.  Create a normal
+@@ -1813,7 +1836,7 @@
+ 			slg::mlhero15gb::Begin("PATH", mlHeroEnabled, ML_HERO_BUILD, "15rb")) {
+ 		FILE *f = fopen(slg::mlhero15gb::FilePath(), "w");
+ 		if (f) {
+-			fprintf(f, "ML HERO %s | Test phase: 15rb r13 | Feature: MNEE sphere endpoint and light PDF audit\n",
++			fprintf(f, "ML HERO %s | Test phase: 15rb r14 | Feature: MNEE robust sphere endpoint and light PDF\n",
+ 				ML_HERO_BUILD);
+ 			fclose(f);
+ 		}
+@@ -1834,7 +1857,13 @@
+ 	const double averageFinalResidual = solverRuns ?
+ 		static_cast<double>(mnee15rb::finalResidualNanoSum.load(std::memory_order_relaxed)) /
+ 		(1.e9 * solverRuns) : 0.;
++	const auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
++	fprintf(f, "phase15rb SPHERE_ENDPOINT_SUMMARY corrected=%llu rejected=%llu pointApproximationSkipped=%llu pdfRaised1000x=%llu\n",
++		sphereEndpoints.corrected.load(std::memory_order_relaxed),
++		sphereEndpoints.rejected.load(std::memory_order_relaxed),
++		sphereEndpoints.pointApproximation.load(std::memory_order_relaxed),
++		sphereEndpoints.pdfRaised1000x.load(std::memory_order_relaxed));
+-	fprintf(f, "phase15rb CONFIG revision=r13 engine=PATHCPU scope=SPHERE_LIGHT_NORMAL_GLASS_MNEE_SPHERE_ENDPOINT_PDF_AUDIT diagnosticOnly=0 activeMNEE=1 auditOnlyDeltaFromR12=1 radianceChangedFromR12=0 transportChangedFromR12=0 samplerChangedFromR12=0 sampleDimensionsAddedFromR12=0 productionPDFChangedFromR12=0 productionMISChangedFromR12=0 filmChangedFromR12=0 activeSelectionProbability=%.9g activeSelectionCompensation=%.9g selectionSource=ALL_ELIGIBLE_SPHERE_SAMPLES unbiasedThinning=0 referenceMode=1 renderBorderRecommended=1 geometryClamp=NONE hybridLightTracingSupported=0 photonGISupported=0 MISPolicy=PROVISIONAL_RECEIVER_ONLY_CORRELATION_NOT_APPLIED maxVertices=%u maxIterations=%u solverThreshold=%.9g source=Cycles_Apache2_MNEE_adaptation\n",
++	fprintf(f, "phase15rb CONFIG revision=r14 engine=PATHCPU scope=SPHERE_LIGHT_NORMAL_GLASS_MNEE_ROBUST_SPHERE_ENDPOINT diagnosticOnly=0 activeMNEE=1 auditOnlyDeltaFromR13=0 radianceChangedFromR13=1 transportChangedFromR13=1 samplerChangedFromR13=0 sampleDimensionsAddedFromR13=0 productionPDFChangedFromR13=1 productionMISChangedFromR13=0 filmChangedFromR13=1 activeSelectionProbability=%.9g activeSelectionCompensation=%.9g selectionSource=ALL_ELIGIBLE_SPHERE_SAMPLES unbiasedThinning=0 referenceMode=1 renderBorderRecommended=1 geometryClamp=NONE hybridLightTracingSupported=0 photonGISupported=0 MISPolicy=PROVISIONAL_RECEIVER_ONLY_CORRELATION_NOT_APPLIED maxVertices=%u maxIterations=%u solverThreshold=%.9g source=Cycles_Apache2_MNEE_adaptation\n",
+ 		mnee15rb::ACTIVE_SELECTION_PROBABILITY,
+ 		mnee15rb::ACTIVE_SELECTION_COMPENSATION, mnee15rb::MAX_VERTICES,
+ 		mnee15rb::MAX_ITERATIONS, mnee15rb::SOLVER_THRESHOLD);
+@@ -1910,13 +1939,14 @@
+ 					outlier.lightPdfA, outlier.estimatorFactor, outlier.dx1DxLight,
+ 					outlier.dhDx, outlier.receiverEvalY, outlier.glassTransmissionY,
+ 					outlier.lightRadianceY, outlier.relativeError);
+ 				const auto &sphere = outlier.sphere;
+-				fprintf(f, "phase15rb SPHERE_PDF_OUTLIER vertices=%u rank=%u incomingRadianceY=%.9g directPdfW=%.9g directPdfA=%.9g lightPickPdf=%.9g lightPdfA=%.9g lightCos=%.9g lightDistance=%.9g sphereRadius=%.9g directionLength=%.17g doubleStatus=%s limbMarginOverRadius=%.17g seedRadialErrorOverRadius=%.17g doubleT=%.17g deltaT=%.17g doubleCos=%.17g doubleLightPdfA=%.17g\n",
++				fprintf(f, "phase15rb SPHERE_PDF_OUTLIER vertices=%u rank=%u incomingRadianceY=%.9g directPdfW=%.9g directPdfA=%.9g lightPickPdf=%.9g lightPdfA=%.9g lightCos=%.9g lightDistance=%.9g sphereRadius=%.9g directionLength=%.17g doubleStatus=%s limbMarginOverRadius=%.17g seedRadialErrorOverRadius=%.17g doubleT=%.17g deltaT=%.17g doubleCos=%.17g doubleLightPdfA=%.17g originalLightCos=%.9g originalLightPdfA=%.9g\n",
+ 					i + 1u, rank + 1u, outlier.radianceY, outlier.directPdfW,
+ 					outlier.directPdfA, outlier.lightPickPdf, outlier.lightPdfA,
+ 					outlier.lightCos, outlier.lightDistance, sphere.radius, sphere.directionLength,
+ 					sphere.status, sphere.limbMarginOverRadius, sphere.seedRadialErrorOverRadius,
+-					sphere.referenceT, sphere.deltaT, sphere.referenceCos, sphere.referenceLightPdfA);
++					sphere.referenceT, sphere.deltaT, sphere.referenceCos, sphere.referenceLightPdfA,
++					sphere.originalLightCos, sphere.originalLightPdfA);
+ 			}
+ 		}
+ 		fprintf(f, "phase15rb ESTIMATOR_AUDIT_SUMMARY vertices=%u contributed=%llu receiverCompetitorPositive=%llu competitorModel=RECEIVER_BSDF_ONLY provisionalMISApplied=0 accountingPass=%u\n",
+@@ -2285,3 +2315,4 @@
+ 					const Ray mneeSeedRay15rb(shadowRay);
+ 					mnee15rb::ActiveResult mneeActiveResult15rb;
++					MNEE15rbSphereReference mneeSphereEndpoint15rb;
+ 					bool mneeActiveContribution15rb = false;
+@@ -2297,34 +2328,57 @@
+ 							{
+-								Vector mneeLightNormal15rb;
+-								bool mneeLightSurfaceValid15rb = false;
+-								if (light->GetType() == TYPE_SPHERE) {
+-									float centerData[3];
+-									static_cast<const SphereLight *>(light.get())->GetPreprocessedData(
+-										nullptr, centerData, nullptr);
+-									const Point lightCenter(centerData);
+-									mneeLightNormal15rb = mneeSeedRay15rb(mneeSeedRay15rb.maxt) - lightCenter;
+-									const float normalLength = mneeLightNormal15rb.Length();
+-									if (std::isfinite(normalLength) && normalLength > mnee15rb::MIN_DISTANCE) {
+-										mneeLightNormal15rb /= normalLength;
+-										mneeLightSurfaceValid15rb = true;
++								const auto &sphereLight = *static_cast<const SphereLight *>(light.get());
++								float centerData[3];
++								sphereLight.GetPreprocessedData(nullptr, centerData, nullptr);
++								const Point center(centerData);
++								const float centerDistanceSquared = (center - bsdf.hitPoint.p).LengthSquared();
++								const float radiusSquared = sphereLight.radius * sphereLight.radius;
++								const float cosThetaMax = sqrtf(luxrays::Max(0.f,
++									1.f - radiusSquared / centerDistanceSquared));
++								auto &counters = mnee15rbSphereEndpointCounters;
++								// Match SphereLight::Illuminate's point approximation. Its
++								// distance-squared weight is not a solid-angle density.
++								if (cosThetaMax > 1.f - DEFAULT_EPSILON_STATIC) {
++									counters.pointApproximation.fetch_add(1ull, std::memory_order_relaxed);
++								} else {
++									auto &sphere = mneeSphereEndpoint15rb;
++									sphere = CheckMNEE15rbSphereEndpoint(mneeSeedRay15rb, center,
++										sphereLight.radius, directPdfW, lightPickPdf);
++									Ray correctedSeedRay(mneeSeedRay15rb);
++									correctedSeedRay.maxt = static_cast<float>(sphere.referenceT);
++									const float correctedPdfA = static_cast<float>(sphere.referenceDirectPdfA);
++									if (sphere.nearHit && std::isfinite(correctedSeedRay.maxt) &&
++											correctedSeedRay.maxt > correctedSeedRay.mint &&
++											std::isfinite(correctedPdfA) && correctedPdfA > 0.f) {
++										const float originalT = mneeSeedRay15rb.maxt;
++										const Vector originalOffset = mneeSeedRay15rb(originalT) - center;
++										const float originalLength = originalOffset.Length();
++										if (std::isfinite(originalLength) && originalLength > mnee15rb::MIN_DISTANCE) {
++											sphere.originalLightCos = fabsf(Dot(originalOffset / originalLength,
++												-mneeSeedRay15rb.d));
++											sphere.originalLightPdfA = (directPdfW * sphere.originalLightCos /
++												(originalT * originalT)) * lightPickPdf;
++											if (sphere.referenceLightPdfA >= 1000. * sphere.originalLightPdfA)
++												counters.pdfRaised1000x.fetch_add(1ull, std::memory_order_relaxed);
++										}
++										counters.corrected.fetch_add(1ull, std::memory_order_relaxed);
++										mneeActiveContribution15rb = mnee15rb::Run(
++											device, scene, pathInfo.volume, bsdf,
++											correctedSeedRay, sphere.normal,
++											static_cast<float>(sphere.referenceCos), correctedPdfA,
++											true, GetMLHeroWaveLengthAt(0u), u3, directPdfW,
++											lightPickPdf, lightRadiance, &mneeActiveResult15rb);
++									} else {
++										counters.rejected.fetch_add(1ull, std::memory_order_relaxed);
+ 									}
+ 								}
+-								mneeActiveContribution15rb = mnee15rb::Run(
+-									device, scene, pathInfo.volume, bsdf,
+-									mneeSeedRay15rb, mneeLightNormal15rb,
+-									mneeLightSurfaceValid15rb, GetMLHeroWaveLengthAt(0u),
+-									u3, directPdfW, lightPickPdf, lightRadiance,
+-									&mneeActiveResult15rb);
+ 							}
+ 							else
+ 								mneeLight->invalidSegment.fetch_add(1, std::memory_order_relaxed);
+ 						}
+ 					}
+ 					if (shadowed15rb && mneeActiveContribution15rb &&
+ 							!bsdf.IsShadowCatcher()) {
+-						// Only the TYPE_SPHERE diagnostic branch above can set this contribution.
+-						RecordMNEE15rbEstimatorAudit(mneeActiveResult15rb, mneeSeedRay15rb,
+-							*static_cast<const SphereLight *>(light.get()));
++						RecordMNEE15rbEstimatorAudit(mneeActiveResult15rb, mneeSphereEndpoint15rb);
+ 						sampleResult->AddDirectLight(light->GetID(),
+ 							mneeActiveResult15rb.receiverEvent, pathThroughput,
+ 							mneeActiveResult15rb.incomingRadiance, 1.f);
