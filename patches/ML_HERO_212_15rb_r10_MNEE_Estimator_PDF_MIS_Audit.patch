@@ -1,0 +1,237 @@
+diff --git a/include/slg/engines/mnee/mnee_diagnostic15rb.h b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+--- a/include/slg/engines/mnee/mnee_diagnostic15rb.h
++++ b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+@@ -16,7 +16,7 @@
+  * limitations under the License.                                          *
+  ***************************************************************************/
+ 
+-// ML-HERO phase 15rb r8: first active MNEE prototype.
++// ML-HERO phase 15rb r10: active MNEE estimator/PDF/MIS audit.
+ //
+ // The manifold constraint, block-tridiagonal Newton solve and conservative
+ // projection walk are adapted from the Apache-2.0 Cycles MNEE implementation
+@@ -24,11 +24,12 @@
+ // implements Hanika, Droske and Fascione, "Manifold Next Event Estimation",
+ // Computer Graphics Forum 34(4), 2015.
+ //
+ // The active scope is deliberately narrow: PATHCPU, SphereLight, smooth GLASS,
+-// no hybrid light tracing and no PhotonGI.  Revision r9 is a deliberately
+-// expensive full-selection reference: every eligible blocked SphereLight
+-// sample runs the manifold solver and receives no stochastic compensation.
+-// Use a small render border.  No new sample dimension is consumed and the
+-// original production ray and path state remain untouched.
++// no hybrid light tracing and no PhotonGI.  Revision r10 retains the expensive
++// r9 full-selection reference unchanged and only audits estimator components,
++// equivalent PDFs and a provisional receiver-only MIS comparison.  The audit
++// MIS weight is never applied to radiance.  Use a small render border.  No new
++// sample dimension is consumed and the original production ray and path state
++// remain untouched.
+@@ -342,6 +343,20 @@ struct ActiveResult {
+ 	BSDFEvent receiverEvent = NONE;
+ 	float geometryFactor = 0.f;
+ 	float estimatorFactor = 0.f;
++	float directPdfW = 0.f;
++	float directPdfA = 0.f;
++	float lightPickPdf = 0.f;
++	float lightPdfA = 0.f;
++	float receiverPdfW = 0.f;
++	float mneeEquivalentPdfW = 0.f;
++	float mneeOverReceiverPdfRatio = 0.f;
++	float provisionalPowerMISWeight = 0.f;
++	float receiverEvalY = 0.f;
++	float glassTransmissionY = 0.f;
++	float lightRadianceY = 0.f;
++	float incomingRadianceY = 0.f;
+ 	unsigned vertexCount = 0u;
+ };
+@@ -1289,12 +1304,31 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
+ 							1ull, std::memory_order_relaxed);
+ 						activeContributed = true;
+ 						if (activeResult) {
++							const float mneeEquivalentPdfW = lightPdf / rawGeometry;
++							const float mneeOverReceiverPdfRatio =
++								(receiverPdfW > 0.f) ?
++									mneeEquivalentPdfW / receiverPdfW : 0.f;
++							const double mneePdf2 =
++								static_cast<double>(mneeEquivalentPdfW) *
++								static_cast<double>(mneeEquivalentPdfW);
++							const double receiverPdf2 =
++								static_cast<double>(receiverPdfW) *
++								static_cast<double>(receiverPdfW);
++							const double powerDenominator = mneePdf2 + receiverPdf2;
+ 							activeResult->incomingRadiance = incomingRadiance;
+ 							activeResult->receiverEvent = receiverEvent;
+ 							activeResult->geometryFactor = rawGeometry;
+ 							activeResult->estimatorFactor = estimatorFactor;
++							activeResult->directPdfW = directPdfW;
++							activeResult->directPdfA = directPdfA;
++							activeResult->lightPickPdf = lightPickPdf;
++							activeResult->lightPdfA = lightPdf;
++							activeResult->receiverPdfW = receiverPdfW;
++							activeResult->mneeEquivalentPdfW = mneeEquivalentPdfW;
++							activeResult->mneeOverReceiverPdfRatio = mneeOverReceiverPdfRatio;
++							activeResult->provisionalPowerMISWeight =
++								powerDenominator > 0. ?
++									static_cast<float>(mneePdf2 / powerDenominator) : 0.f;
++							activeResult->receiverEvalY = receiverEval.Y();
++							activeResult->glassTransmissionY = glassTransmission.Y();
++							activeResult->lightRadianceY = lightRadiance.Y();
++							activeResult->incomingRadianceY = incomingRadiance.Y();
+ 							activeResult->vertexCount = result.vertexCount;
+ 						}
+ 					}
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1447,7 +1447,93 @@ MLHeroWrite15fh(f,"PATHCPU",threadIndex);
+ }
+ // 15fg END
+ 
+-// 15rb BEGIN active MNEE prototype and diagnostics
++// 15rb BEGIN active MNEE prototype and diagnostics
++namespace {
++
++enum MNEE15rbEstimatorQuantity : unsigned {
++	MNEE15RB_EST_DIRECT_PDF_W,
++	MNEE15RB_EST_DIRECT_PDF_A,
++	MNEE15RB_EST_LIGHT_PICK_PDF,
++	MNEE15RB_EST_LIGHT_PDF_A,
++	MNEE15RB_EST_RECEIVER_PDF_W,
++	MNEE15RB_EST_RAW_GEOMETRY,
++	MNEE15RB_EST_ESTIMATOR_FACTOR,
++	MNEE15RB_EST_MNEE_EQUIVALENT_PDF_W,
++	MNEE15RB_EST_MNEE_OVER_RECEIVER_RATIO,
++	MNEE15RB_EST_PROVISIONAL_POWER_MIS_WEIGHT,
++	MNEE15RB_EST_RECEIVER_EVAL_Y,
++	MNEE15RB_EST_GLASS_TRANSMISSION_Y,
++	MNEE15RB_EST_LIGHT_RADIANCE_Y,
++	MNEE15RB_EST_INCOMING_RADIANCE_Y,
++	MNEE15RB_EST_QUANTITY_COUNT
++};
++
++static const char *const mnee15rbEstimatorQuantityNames[MNEE15RB_EST_QUANTITY_COUNT] = {
++	"directPdfW", "directPdfA", "lightPickPdf", "lightPdfA",
++	"receiverPdfW", "rawGeometry", "estimatorFactor",
++	"mneeEquivalentPdfW", "mneeOverReceiverPdfRatio",
++	"provisionalPowerMISWeight", "receiverEvalY", "glassTransmissionY",
++	"lightRadianceY", "incomingRadianceY"
++};
++
++struct MNEE15rbEstimatorAudit {
++	std::atomic<unsigned long long> contributed{0};
++	std::atomic<unsigned long long> receiverCompetitorPositive{0};
++	std::array<std::array<std::atomic<unsigned long long>,
++		mnee15rb::VALUE_BIN_COUNT>, MNEE15RB_EST_QUANTITY_COUNT> values{};
++	std::array<std::atomic<unsigned long long>,
++		MNEE15RB_EST_QUANTITY_COUNT> nonFinite{};
++};
++
++static std::array<MNEE15rbEstimatorAudit,
++	mnee15rb::MAX_VERTICES> mnee15rbEstimatorAudit;
++
++static void ResetMNEE15rbEstimatorAudit() {
++	for (auto &entry : mnee15rbEstimatorAudit) {
++		entry.contributed.store(0ull, std::memory_order_relaxed);
++		entry.receiverCompetitorPositive.store(0ull, std::memory_order_relaxed);
++		for (auto &quantity : entry.values)
++			for (auto &bin : quantity)
++				bin.store(0ull, std::memory_order_relaxed);
++		for (auto &count : entry.nonFinite)
++			count.store(0ull, std::memory_order_relaxed);
++	}
++}
++
++static void RecordMNEE15rbEstimatorAudit(const mnee15rb::ActiveResult &result) {
++	if (result.vertexCount < 1u || result.vertexCount > mnee15rb::MAX_VERTICES)
++		return;
++	auto &entry = mnee15rbEstimatorAudit[result.vertexCount - 1u];
++	entry.contributed.fetch_add(1ull, std::memory_order_relaxed);
++	if (std::isfinite(result.receiverPdfW) && result.receiverPdfW > 0.f)
++		entry.receiverCompetitorPositive.fetch_add(1ull, std::memory_order_relaxed);
++	const float values[MNEE15RB_EST_QUANTITY_COUNT] = {
++		result.directPdfW, result.directPdfA, result.lightPickPdf,
++		result.lightPdfA, result.receiverPdfW, result.geometryFactor,
++		result.estimatorFactor, result.mneeEquivalentPdfW,
++		result.mneeOverReceiverPdfRatio, result.provisionalPowerMISWeight,
++		result.receiverEvalY, result.glassTransmissionY,
++		result.lightRadianceY, result.incomingRadianceY
++	};
++	for (unsigned q = 0u; q < MNEE15RB_EST_QUANTITY_COUNT; ++q) {
++		if (std::isfinite(values[q]) && values[q] >= 0.f)
++			entry.values[q][mnee15rb::ClassifyValue(values[q])].fetch_add(
++				1ull, std::memory_order_relaxed);
++		else
++			entry.nonFinite[q].fetch_add(1ull, std::memory_order_relaxed);
++	}
++}
++
++}
++
+ void PathTracer::ResetMNEEDiagnostic15rb() const {
+ 	if (!mlHeroMNEEDiagnostic15rb)
+ 		return;
+ 	mnee15rb::Reset();
++	ResetMNEE15rbEstimatorAudit();
+ 	// 15rb can run without the broad legacy diagnostic gate.  Create a normal
+ 	// run log only when ParseOptions() has not already opened one.
+ 	if (slg::mlhero15gb::ActivePath().empty() &&
+@@ -1458,7 +1544,7 @@ void PathTracer::ResetMNEEDiagnostic15rb() const {
+ 			slg::mlhero15gb::Begin("PATH", mlHeroEnabled, ML_HERO_BUILD, "15rb")) {
+ 		FILE *f = fopen(slg::mlhero15gb::FilePath(), "w");
+ 		if (f) {
+-			fprintf(f, "ML HERO %s | Test phase: 15rb r9 | Feature: full-selection Sphere-Light GLASS MNEE reference\n",
++			fprintf(f, "ML HERO %s | Test phase: 15rb r10 | Feature: full-selection MNEE estimator/PDF/MIS audit\n",
+ 				ML_HERO_BUILD);
+ 			fclose(f);
+ 		}
+@@ -1479,7 +1565,7 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 	const double averageFinalResidual = solverRuns ?
+ 		static_cast<double>(mnee15rb::finalResidualNanoSum.load(std::memory_order_relaxed)) /
+ 		(1.e9 * solverRuns) : 0.;
+-	fprintf(f, "phase15rb CONFIG revision=r9 engine=PATHCPU scope=SPHERE_LIGHT_NORMAL_GLASS_MNEE_FULL_SELECTION_REFERENCE diagnosticOnly=0 radianceChanged=1 transportChanged=1 samplerChanged=0 sampleDimensionsAdded=0 PDFChanged=1 MISChanged=0 filmChanged=1 activeSelectionProbability=%.9g activeSelectionCompensation=%.9g selectionSource=ALL_ELIGIBLE_SPHERE_SAMPLES unbiasedThinning=0 referenceMode=1 renderBorderRecommended=1 geometryClamp=NONE hybridLightTracingSupported=0 photonGISupported=0 MISPolicy=NONE_SINGLE_EFFECTIVE_TECHNIQUE maxVertices=%u maxIterations=%u solverThreshold=%.9g source=Cycles_Apache2_MNEE_adaptation\n",
++	fprintf(f, "phase15rb CONFIG revision=r10 engine=PATHCPU scope=SPHERE_LIGHT_NORMAL_GLASS_MNEE_FULL_SELECTION_ESTIMATOR_PDF_MIS_AUDIT diagnosticOnly=0 activeMNEE=1 auditOnlyDeltaFromR9=1 radianceChangedFromR9=0 transportChangedFromR9=0 samplerChangedFromR9=0 sampleDimensionsAddedFromR9=0 productionPDFChangedFromR9=0 productionMISChangedFromR9=0 filmChangedFromR9=0 activeSelectionProbability=%.9g activeSelectionCompensation=%.9g selectionSource=ALL_ELIGIBLE_SPHERE_SAMPLES unbiasedThinning=0 referenceMode=1 renderBorderRecommended=1 geometryClamp=NONE hybridLightTracingSupported=0 photonGISupported=0 MISPolicy=PROVISIONAL_RECEIVER_ONLY_AUDIT_NOT_APPLIED maxVertices=%u maxIterations=%u solverThreshold=%.9g source=Cycles_Apache2_MNEE_adaptation\n",
+ 		mnee15rb::ACTIVE_SELECTION_PROBABILITY,
+ 		mnee15rb::ACTIVE_SELECTION_COMPENSATION, mnee15rb::MAX_VERTICES,
+ 		mnee15rb::MAX_ITERATIONS, mnee15rb::SOLVER_THRESHOLD);
+@@ -1530,6 +1616,42 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 	};
+ 	printActiveBins("geometryFactor", active.geometryFactor);
+ 	printActiveBins("estimatorFactor", active.estimatorFactor);
++	for (unsigned i = 0u; i < mnee15rb::MAX_VERTICES; ++i) {
++		const auto &audit = mnee15rbEstimatorAudit[i];
++		const auto contributed = audit.contributed.load(std::memory_order_relaxed);
++		if (!contributed)
++			continue;
++		const auto competitorPositive =
++			audit.receiverCompetitorPositive.load(std::memory_order_relaxed);
++		fprintf(f, "phase15rb ESTIMATOR_AUDIT_SUMMARY vertices=%u contributed=%llu receiverCompetitorPositive=%llu competitorModel=RECEIVER_BSDF_ONLY provisionalMISApplied=0 accountingPass=%u\n",
++			i + 1u, contributed, competitorPositive,
++			static_cast<unsigned>(competitorPositive <= contributed));
++		for (unsigned q = 0u; q < MNEE15RB_EST_QUANTITY_COUNT; ++q) {
++			const auto &bins = audit.values[q];
++			unsigned long long valid = 0ull;
++			for (unsigned b = 0u; b < mnee15rb::VALUE_BIN_COUNT; ++b)
++				valid += bins[b].load(std::memory_order_relaxed);
++			const auto nonFinite = audit.nonFinite[q].load(std::memory_order_relaxed);
++			fprintf(f, "phase15rb ESTIMATOR_VALUE_SUMMARY vertices=%u quantity=%s valid=%llu nonFinite=%llu zero=%llu lt1e-6=%llu lt1e-3=%llu lt1=%llu lt1e3=%llu ge1e3=%llu accountingPass=%u\n",
++				i + 1u, mnee15rbEstimatorQuantityNames[q], valid, nonFinite,
++				bins[mnee15rb::VALUE_ZERO].load(std::memory_order_relaxed),
++				bins[mnee15rb::VALUE_LT_1E_6].load(std::memory_order_relaxed),
++				bins[mnee15rb::VALUE_LT_1E_3].load(std::memory_order_relaxed),
++				bins[mnee15rb::VALUE_LT_1].load(std::memory_order_relaxed),
++				bins[mnee15rb::VALUE_LT_1E3].load(std::memory_order_relaxed),
++				bins[mnee15rb::VALUE_GE_1E3].load(std::memory_order_relaxed),
++				static_cast<unsigned>(contributed == valid + nonFinite));
++		}
++	}
+ 	fprintf(f, "phase15rb SEED_VERTEX_SUMMARY v1=%llu v2=%llu v3=%llu v4=%llu v5=%llu v6=%llu\n",
+ 		mnee15rb::Count(mnee15rb::CNT_SEED_VERTICES_1),
+ 		mnee15rb::Count(mnee15rb::CNT_SEED_VERTICES_2),
+@@ -1850,6 +1972,7 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
+ 					}
+ 					if (shadowed15rb && mneeActiveContribution15rb &&
+ 							!bsdf.IsShadowCatcher()) {
++						RecordMNEE15rbEstimatorAudit(mneeActiveResult15rb);
+ 						sampleResult->AddDirectLight(light->GetID(),
+ 							mneeActiveResult15rb.receiverEvent, pathThroughput,
+ 							mneeActiveResult15rb.incomingRadiance, 1.f);
