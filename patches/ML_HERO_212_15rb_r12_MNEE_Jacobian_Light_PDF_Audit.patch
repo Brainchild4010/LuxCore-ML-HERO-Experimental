@@ -1,0 +1,177 @@
+diff --git a/include/slg/engines/mnee/mnee_diagnostic15rb.h b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+index cf60d16..51be553 100644
+--- a/include/slg/engines/mnee/mnee_diagnostic15rb.h
++++ b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+@@ -342,6 +342,8 @@ struct ActiveResult {
+ 	BSDFEvent receiverEvent = NONE;
+ 	float geometryFactor = 0.f;
+ 	float estimatorFactor = 0.f;
++	float dx1DxLight = 0.f;
++	float dhDx = 0.f;
+ 	float directPdfW = 0.f;
+ 	float directPdfA = 0.f;
+ 	float lightPickPdf = 0.f;
+@@ -1320,6 +1322,8 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
+ 							activeResult->receiverEvent = receiverEvent;
+ 							activeResult->geometryFactor = rawGeometry;
+ 							activeResult->estimatorFactor = estimatorFactor;
++							activeResult->dx1DxLight = dx1DxLight;
++							activeResult->dhDx = dhDx;
+ 							activeResult->directPdfW = directPdfW;
+ 							activeResult->directPdfA = directPdfA;
+ 							activeResult->lightPickPdf = lightPickPdf;
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+index 781aadb..e2596b4 100644
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1508,6 +1508,22 @@ static const char *const mnee15rbEstimatorQuantityNames[MNEE15RB_EST_QUANTITY_CO
+ 	"lightRadianceY", "incomingRadianceY"
+ };
+ 
++static constexpr float MNEE15RB_OUTLIER_MIN_Y = 1.f;
++static constexpr double MNEE15RB_ESTIMATOR_REL_TOLERANCE = 1.e-6;
++
++struct MNEE15rbOutlier {
++	float radianceY = 0.f;
++	float rawGeometry = 0.f;
++	float lightPdfA = 0.f;
++	float estimatorFactor = 0.f;
++	float dx1DxLight = 0.f;
++	float dhDx = 0.f;
++	float receiverEvalY = 0.f;
++	float glassTransmissionY = 0.f;
++	float lightRadianceY = 0.f;
++	double relativeError = 0.;
++};
++
+ struct MNEE15rbEstimatorAudit {
+ 	std::atomic<unsigned long long> contributed{0};
+ 	std::atomic<unsigned long long> receiverCompetitorPositive{0};
+@@ -1526,6 +1542,12 @@ struct MNEE15rbEstimatorAudit {
+ 		MNEE15RB_RADIANCE_CLASS_COUNT> radianceEnergySum{};
+ 	std::array<std::atomic<float>,
+ 		MNEE15RB_RADIANCE_CLASS_COUNT> radianceMaximum{};
++	std::atomic<unsigned long long> estimatorChecked{0};
++	std::atomic<unsigned long long> estimatorMismatches{0};
++	std::atomic<double> estimatorMaxRelativeError{0.};
++	mutable std::mutex outlierMutex;
++	std::atomic<float> outlierCutoffY{MNEE15RB_OUTLIER_MIN_Y};
++	std::array<MNEE15rbOutlier, 16> outliers{};
+ };
+ 
+ static std::array<MNEE15rbEstimatorAudit,
+@@ -1550,6 +1572,12 @@ static void ResetMNEE15rbEstimatorAudit() {
+ 			sum.store(0., std::memory_order_relaxed);
+ 		for (auto &maximum : entry.radianceMaximum)
+ 			maximum.store(0.f, std::memory_order_relaxed);
++		entry.estimatorChecked.store(0ull, std::memory_order_relaxed);
++		entry.estimatorMismatches.store(0ull, std::memory_order_relaxed);
++		entry.estimatorMaxRelativeError.store(0., std::memory_order_relaxed);
++		std::lock_guard<std::mutex> lock(entry.outlierMutex);
++		entry.outliers.fill(MNEE15rbOutlier{});
++		entry.outlierCutoffY.store(MNEE15RB_OUTLIER_MIN_Y, std::memory_order_relaxed);
+ 	}
+ }
+ 
+@@ -1597,18 +1625,54 @@ static void AtomicAddMNEE15rb(std::atomic<double> &target, const double value) {
+ 	}
+ }
+ 
+-static void AtomicMaxMNEE15rb(std::atomic<float> &target, const float value) {
+-	float observed = target.load(std::memory_order_relaxed);
++template <typename T>
++static void AtomicMaxMNEE15rb(std::atomic<T> &target, const T value) {
++	T observed = target.load(std::memory_order_relaxed);
+ 	while (observed < value && !target.compare_exchange_weak(observed, value,
+ 			std::memory_order_relaxed, std::memory_order_relaxed)) {
+ 	}
+ }
+ 
++static void RecordMNEE15rbOutlierAudit(MNEE15rbEstimatorAudit &entry,
++		const mnee15rb::ActiveResult &result) {
++	// Check the recorded float estimator in double precision. The selection
++	// compensation is 1 in reference mode and belongs in this identity.
++	const double expectedNumerator = static_cast<double>(result.geometryFactor) *
++		mnee15rb::ACTIVE_SELECTION_COMPENSATION;
++	const double restoredNumerator = static_cast<double>(result.estimatorFactor) *
++		result.lightPdfA;
++	const double error = std::abs(restoredNumerator / expectedNumerator - 1.);
++	entry.estimatorChecked.fetch_add(1ull, std::memory_order_relaxed);
++	if (!std::isfinite(error) || error > MNEE15RB_ESTIMATOR_REL_TOLERANCE)
++		entry.estimatorMismatches.fetch_add(1ull, std::memory_order_relaxed);
++	if (std::isfinite(error))
++		AtomicMaxMNEE15rb(entry.estimatorMaxRelativeError, error);
++
++	const float y = result.incomingRadianceY;
++	if (!std::isfinite(y) || y < entry.outlierCutoffY.load(std::memory_order_relaxed))
++		return;
++	std::lock_guard<std::mutex> lock(entry.outlierMutex);
++	auto &outliers = entry.outliers;
++	if (y <= outliers.back().radianceY)
++		return;
++	auto pos = outliers.size() - 1;
++	while (pos > 0 && y > outliers[pos - 1].radianceY) {
++		outliers[pos] = outliers[pos - 1];
++		--pos;
++	}
++	outliers[pos] = {y, result.geometryFactor, result.lightPdfA,
++		result.estimatorFactor, result.dx1DxLight, result.dhDx,
++		result.receiverEvalY, result.glassTransmissionY, result.lightRadianceY, error};
++	if (outliers.back().radianceY >= MNEE15RB_OUTLIER_MIN_Y)
++		entry.outlierCutoffY.store(outliers.back().radianceY, std::memory_order_relaxed);
++}
++
+ static void RecordMNEE15rbEstimatorAudit(const mnee15rb::ActiveResult &result) {
+ 	if (result.vertexCount < 1u || result.vertexCount > mnee15rb::MAX_VERTICES)
+ 		return;
+ 	auto &entry = mnee15rbEstimatorAudit[result.vertexCount - 1u];
+ 	entry.contributed.fetch_add(1ull, std::memory_order_relaxed);
++	RecordMNEE15rbOutlierAudit(entry, result);
+ 	if (std::isfinite(result.receiverPdfW) && result.receiverPdfW > 0.f)
+ 		entry.receiverCompetitorPositive.fetch_add(1ull, std::memory_order_relaxed);
+ 	const float values[MNEE15RB_EST_QUANTITY_COUNT] = {
+@@ -1664,7 +1728,7 @@ void PathTracer::ResetMNEEDiagnostic15rb() const {
+ 			slg::mlhero15gb::Begin("PATH", mlHeroEnabled, ML_HERO_BUILD, "15rb")) {
+ 		FILE *f = fopen(slg::mlhero15gb::FilePath(), "w");
+ 		if (f) {
+-			fprintf(f, "ML HERO %s | Test phase: 15rb r11 | Feature: correlated MNEE outlier/MIS audit\n",
++			fprintf(f, "ML HERO %s | Test phase: 15rb r12 | Feature: MNEE Jacobian and light PDF outlier audit\n",
+ 				ML_HERO_BUILD);
+ 			fclose(f);
+ 		}
+@@ -1685,7 +1749,7 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 	const double averageFinalResidual = solverRuns ?
+ 		static_cast<double>(mnee15rb::finalResidualNanoSum.load(std::memory_order_relaxed)) /
+ 		(1.e9 * solverRuns) : 0.;
+-	fprintf(f, "phase15rb CONFIG revision=r11 engine=PATHCPU scope=SPHERE_LIGHT_NORMAL_GLASS_MNEE_CORRELATED_OUTLIER_MIS_AUDIT diagnosticOnly=0 activeMNEE=1 auditOnlyDeltaFromR10=1 radianceChangedFromR10=0 transportChangedFromR10=0 samplerChangedFromR10=0 sampleDimensionsAddedFromR10=0 productionPDFChangedFromR10=0 productionMISChangedFromR10=0 filmChangedFromR10=0 activeSelectionProbability=%.9g activeSelectionCompensation=%.9g selectionSource=ALL_ELIGIBLE_SPHERE_SAMPLES unbiasedThinning=0 referenceMode=1 renderBorderRecommended=1 geometryClamp=NONE hybridLightTracingSupported=0 photonGISupported=0 MISPolicy=PROVISIONAL_RECEIVER_ONLY_CORRELATION_NOT_APPLIED maxVertices=%u maxIterations=%u solverThreshold=%.9g source=Cycles_Apache2_MNEE_adaptation\n",
++	fprintf(f, "phase15rb CONFIG revision=r12 engine=PATHCPU scope=SPHERE_LIGHT_NORMAL_GLASS_MNEE_JACOBIAN_LIGHT_PDF_AUDIT diagnosticOnly=0 activeMNEE=1 auditOnlyDeltaFromR11=1 radianceChangedFromR11=0 transportChangedFromR11=0 samplerChangedFromR11=0 sampleDimensionsAddedFromR11=0 productionPDFChangedFromR11=0 productionMISChangedFromR11=0 filmChangedFromR11=0 activeSelectionProbability=%.9g activeSelectionCompensation=%.9g selectionSource=ALL_ELIGIBLE_SPHERE_SAMPLES unbiasedThinning=0 referenceMode=1 renderBorderRecommended=1 geometryClamp=NONE hybridLightTracingSupported=0 photonGISupported=0 MISPolicy=PROVISIONAL_RECEIVER_ONLY_CORRELATION_NOT_APPLIED maxVertices=%u maxIterations=%u solverThreshold=%.9g source=Cycles_Apache2_MNEE_adaptation\n",
+ 		mnee15rb::ACTIVE_SELECTION_PROBABILITY,
+ 		mnee15rb::ACTIVE_SELECTION_COMPENSATION, mnee15rb::MAX_VERTICES,
+ 		mnee15rb::MAX_ITERATIONS, mnee15rb::SOLVER_THRESHOLD);
+@@ -1743,6 +1807,26 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 			continue;
+ 		const auto competitorPositive =
+ 			audit.receiverCompetitorPositive.load(std::memory_order_relaxed);
++		const auto checked = audit.estimatorChecked.load(std::memory_order_relaxed);
++		const auto mismatches = audit.estimatorMismatches.load(std::memory_order_relaxed);
++		fprintf(f, "phase15rb ESTIMATOR_IDENTITY_SUMMARY vertices=%u checked=%llu mismatches=%llu maxFiniteRelativeError=%.9g tolerance=%.9g accountingPass=%u\n",
++			i + 1u, checked, mismatches,
++			audit.estimatorMaxRelativeError.load(std::memory_order_relaxed),
++			MNEE15RB_ESTIMATOR_REL_TOLERANCE,
++			static_cast<unsigned>(checked == contributed && mismatches <= checked));
++		{
++			std::lock_guard<std::mutex> outlierLock(audit.outlierMutex);
++			for (unsigned rank = 0u; rank < audit.outliers.size(); ++rank) {
++				const auto &outlier = audit.outliers[rank];
++				if (outlier.radianceY < MNEE15RB_OUTLIER_MIN_Y)
++					break;
++				fprintf(f, "phase15rb JACOBIAN_PDF_OUTLIER vertices=%u rank=%u incomingRadianceY=%.9g rawGeometry=%.9g lightPdfA=%.9g estimatorFactor=%.9g dx1DxLight=%.9g dhDx=%.9g receiverEvalY=%.9g glassTransmissionY=%.9g lightRadianceY=%.9g relativeError=%.9g\n",
++					i + 1u, rank + 1u, outlier.radianceY, outlier.rawGeometry,
++					outlier.lightPdfA, outlier.estimatorFactor, outlier.dx1DxLight,
++					outlier.dhDx, outlier.receiverEvalY, outlier.glassTransmissionY,
++					outlier.lightRadianceY, outlier.relativeError);
++			}
++		}
+ 		fprintf(f, "phase15rb ESTIMATOR_AUDIT_SUMMARY vertices=%u contributed=%llu receiverCompetitorPositive=%llu competitorModel=RECEIVER_BSDF_ONLY provisionalMISApplied=0 accountingPass=%u\n",
+ 			i + 1u, contributed, competitorPositive,
+ 			static_cast<unsigned>(competitorPositive <= contributed));
