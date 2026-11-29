@@ -1,0 +1,349 @@
+diff --git a/include/slg/engines/mnee/mnee_diagnostic15rb.h b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+--- a/include/slg/engines/mnee/mnee_diagnostic15rb.h
++++ b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+@@ -848,12 +848,45 @@
+ 	}
+ };
+ 
++enum LTJacobianStatus : unsigned {
++	LT_JACOBIAN_OK, LT_JACOBIAN_PROBE_FAILED, LT_JACOBIAN_DEGENERATE,
++	LT_JACOBIAN_UNSTABLE, LT_JACOBIAN_STATUS_COUNT
++};
++
++static constexpr unsigned LT_JACOBIAN_BUDGET = 128u;
++static constexpr float LT_JACOBIAN_STEP = 2.e-4f;
++static constexpr double LT_JACOBIAN_REL_TOLERANCE = .1;
++static constexpr const char *LT_JACOBIAN_NAMES[] = {
++	"valid", "probeFailed", "degenerate", "unstable"
++};
++static_assert(std::size(LT_JACOBIAN_NAMES) == LT_JACOBIAN_STATUS_COUNT, "Jacobian outcome names");
++
++struct LTJacobianResult {
++	LTJacobianStatus status = LT_JACOBIAN_PROBE_FAILED;
++	double areaPerSolidAngle = 0.;
++	double relativeStepError = 0.;
++};
++
++struct LTReplayGeometry {
++	std::array<unsigned, MAX_VERTICES + 1> triangles{};
++	luxrays::Normal receiverNormal;
++};
++
++struct LTReplayProbe {
++	luxrays::Vector launchDirection;
++	luxrays::Point receiverPoint;
++};
++
+ struct LTReplayCounters {
+ 	std::atomic<unsigned> started{0};
+ 	std::array<std::atomic<unsigned>, LT_REPLAY_OUTCOME_COUNT> outcomes{};
+ 	std::mutex pdfMutex;
+ 	unsigned pdfValid = 0, pdfZeroEmitPick = 0, pdfInvalid = 0;
+ 	std::array<LTReplayFactorStats, LT_FACTOR_COUNT> pdfFactors{};
+ 	std::array<LTReplayFactorStats, MAX_VERTICES> interfaceMass{};
++	std::atomic<unsigned> jacobianStarted{0};
++	std::array<unsigned, LT_JACOBIAN_STATUS_COUNT> jacobianOutcomes{};
++	LTReplayFactorStats jacobianAreaPerW, jacobianStepError, ltEndpointPdfAA;
++	unsigned ltEndpointPdfSamples = 0;
+ };
+ 
+@@ -863,6 +896,6 @@
+ 		const float emitLightPickMass, const float radius, const float emissionCosine,
+ 		const double mneeSelectedEndpointPdfA,
+-		const std::array<float, MAX_VERTICES> &nativeMass) {
++		const std::array<float, MAX_VERTICES> &nativeMass, const LTJacobianResult *jacobian) {
+ 	constexpr double invPi = .31830988618379067154;
+ 	const double r = radius;
+ 	const double positionPdfA = (std::isfinite(r) && r > 0.) ? invPi / (4. * r * r) : 0.;
+@@ -888,7 +921,19 @@
+ 			(factors[i] > 0. || (zeroAllowed && factors[i] == 0.));
+ 	}
+ 	std::lock_guard<std::mutex> lock(counter.pdfMutex);
++	if (jacobian) {
++		++counter.jacobianOutcomes[jacobian->status];
++		if (jacobian->status == LT_JACOBIAN_OK) {
++			counter.jacobianAreaPerW.Add(jacobian->areaPerSolidAngle);
++			counter.jacobianStepError.Add(jacobian->relativeStepError);
++			const double converted = launchAndGlass / jacobian->areaPerSolidAngle;
++			if (valid && emitLightPickMass > 0.f && std::isfinite(converted) && converted > 0.) {
++				counter.ltEndpointPdfAA.Add(converted);
++				++counter.ltEndpointPdfSamples;
++			}
++		}
++	}
+ 	if (!valid) {
+ 		++counter.pdfInvalid;
+ 		return;
+ 	}
+@@ -904,11 +949,11 @@
+ }
+ 
+-inline bool ClaimLTReplay(LTReplayCounters &counter) {
+-	unsigned started = counter.started.load(std::memory_order_relaxed);
+-	while (started < LT_REPLAY_BUDGET) {
+-		if (counter.started.compare_exchange_weak(started, started + 1,
++inline bool ClaimLTReplaySlot(std::atomic<unsigned> &tickets, const unsigned budget) {
++	unsigned started = tickets.load(std::memory_order_relaxed);
++	while (started < budget) {
++		if (tickets.compare_exchange_weak(started, started + 1,
+ 				std::memory_order_relaxed))
+ 			return true;
+ 	}
+ 	return false;
+ }
+@@ -915,88 +960,159 @@
+ 
+ inline LTReplayOutcome ReplayLightChain(luxrays::IntersectionDevice *device,
+ 		SceneConstRef scene, const unsigned vertexCount, const Vertex *vertices,
+ 		const BSDF &receiver, const luxrays::Point &lightPoint,
+ 		const float waveLength, const float time,
+-		std::array<float, MAX_VERTICES> &nativeMass) {
++		std::array<float, MAX_VERTICES> &nativeMass, LTReplayGeometry &geometry,
++		LTReplayProbe *probe = nullptr) {
+ 	using namespace luxrays;
+ 	// Run() already has a spectral cursor save/restore scope. Selecting
+ 	// lane zero here reuses the wavelength of the solved path.
+ 	::SetMLHeroActiveLane(0u);
+ 	if (!::GetMLHeroEnabled() || ::GetMLCurrentWaveLength() != waveLength)
+ 		return LT_REPLAY_WAVELENGTH;
+ 
+ 	Vector direction = vertices[vertexCount - 1].p - lightPoint;
+ 	const float initialLength = direction.Length();
+ 	if (!std::isfinite(initialLength) || initialLength < MIN_DISTANCE)
+ 		return LT_REPLAY_INVALID_SEGMENT;
+ 	direction /= initialLength;
++	if (probe)
++		direction = probe->launchDirection;
+ 	Point origin = lightPoint;
+ 	PathVolumeInfo volume;
+ 	// Trace the sampled transmission direction from each actual hit. The
+ 	// expected vertices are references only and never steer later rays.
+ 	for (unsigned remaining = vertexCount; ; --remaining) {
+ 		const Point &target = remaining ? vertices[remaining - 1].p : receiver.hitPoint.p;
+ 		const float distance = (target - origin).Length();
+ 		if (!std::isfinite(distance) || distance < MIN_DISTANCE || !Finite(direction))
+ 			return LT_REPLAY_INVALID_SEGMENT;
+ 		const float tolerance = SegmentTolerance(origin, target, distance);
+ 		Ray ray(origin, direction);
+ 		ray.time = time;
+-		ray.maxt = distance + tolerance;
+-		if (!(ray.maxt > ray.mint) || !std::isfinite(ray.maxt))
++		if (!probe)
++			ray.maxt = distance + tolerance;
++		if (!(ray.maxt > ray.mint) || (!probe && !std::isfinite(ray.maxt)))
+ 			return LT_REPLAY_INVALID_SEGMENT;
+ 		RayHit hit;
+ 		BSDF bsdf;
+ 		Spectrum throughput;
+ 		if (!scene.Intersect(device, LIGHT_RAY | INDIRECT_RAY, &volume, .5f,
+ 				&ray, &hit, &bsdf, &throughput))
+ 			return LT_REPLAY_MISS;
+ 		if (bsdf.IsVolume() || (remaining ?
+ 				hit.meshIndex != vertices[remaining - 1].meshIndex :
+ 				&bsdf.GetSceneObject() != &receiver.GetSceneObject()))
+ 			return LT_REPLAY_WRONG_SURFACE;
+-		const float positionError = (bsdf.hitPoint.p - target).Length();
+-		if (!std::isfinite(positionError) || positionError > tolerance)
+-			return LT_REPLAY_POSITION;
++		const unsigned pathIndex = vertexCount - remaining;
++		if (probe) {
++			if (hit.triangleIndex != geometry.triangles[pathIndex])
++				return LT_REPLAY_WRONG_SURFACE;
++		} else {
++			const float positionError = (bsdf.hitPoint.p - target).Length();
++			if (!std::isfinite(positionError) || positionError > tolerance)
++				return LT_REPLAY_POSITION;
++			geometry.triangles[pathIndex] = hit.triangleIndex;
++		}
+ 		if (!bsdf.GetPassThroughShadowTransparency().Black() &&
+ 				!bsdf.GetPassThroughShadowTransparencyOverride())
+ 			return LT_REPLAY_BLOCKED_TRANSPARENCY;
+ 
+ 		BSDFEvent event = NONE;
+ 		if (!remaining) {
++			if (probe) {
++				probe->receiverPoint = bsdf.hitPoint.p;
++				return Finite(probe->receiverPoint) ? LT_REPLAY_MATCH : LT_REPLAY_POSITION;
++			}
++			geometry.receiverNormal = bsdf.hitPoint.geometryN;
+ 			const Spectrum eval = bsdf.Evaluate(receiver.hitPoint.fixedDir, &event);
+ 			return !eval.Black() && !eval.IsNaN() && !eval.IsInf() &&
+ 				(event & REFLECT) && !(event & TRANSMIT) ?
+ 				LT_REPLAY_MATCH : LT_REPLAY_RECEIVER;
+ 		}
+ 		if (bsdf.GetMaterialType() != GLASS)
+ 			return LT_REPLAY_WRONG_SURFACE;
+ 		// In ideal GLASS, the native sampler assigns the lower interval
+ 		// to transmission. An interior selector probes that branch.
+ 		BSDF transmissionBsdf(bsdf);
+ 		transmissionBsdf.hitPoint.passThroughEvent = .125f;
+ 		float eventPdf = 0.f, cosSample = 0.f;
+ 		const Spectrum weight = transmissionBsdf.Sample(&direction, .5f, .5f,
+ 			&eventPdf, &cosSample, &event);
+ 		if (!(event & SPECULAR) || !(event & TRANSMIT) || (event & REFLECT) ||
+ 				weight.Black() || weight.IsNaN() || weight.IsInf() ||
+ 				!(eventPdf > 0.f) || !std::isfinite(eventPdf))
+ 			return LT_REPLAY_TRANSMISSION;
+ 		nativeMass[vertexCount - remaining] = eventPdf;
+ 
+-		const Point &nextTarget = (remaining > 1) ? vertices[remaining - 2].p : receiver.hitPoint.p;
+-		Vector expectedDirection = nextTarget - bsdf.hitPoint.p;
+-		const float nextDistance = expectedDirection.Length();
+-		if (!(nextDistance >= MIN_DISTANCE) || !std::isfinite(nextDistance))
+-			return LT_REPLAY_INVALID_SEGMENT;
+-		expectedDirection /= nextDistance;
+-		const float directionError = (direction - expectedDirection).Length();
+-		if (!std::isfinite(directionError) || directionError > SOLVER_THRESHOLD)
+-			return LT_REPLAY_DIRECTION;
++		if (!probe) {
++			const Point &nextTarget = (remaining > 1) ? vertices[remaining - 2].p : receiver.hitPoint.p;
++			Vector expectedDirection = nextTarget - bsdf.hitPoint.p;
++			const float nextDistance = expectedDirection.Length();
++			if (!(nextDistance >= MIN_DISTANCE) || !std::isfinite(nextDistance))
++				return LT_REPLAY_INVALID_SEGMENT;
++			expectedDirection /= nextDistance;
++			const float directionError = (direction - expectedDirection).Length();
++			if (!std::isfinite(directionError) || directionError > SOLVER_THRESHOLD)
++				return LT_REPLAY_DIRECTION;
++		}
+ 		volume.Update(event, bsdf);
+ 		origin = bsdf.GetRayOrigin(direction);
+ 	}
+ }
+ 
++// Central differences in an orthonormal tangent chart at the emission
++// direction. Its solid-angle Jacobian at the chart origin is one.
++inline double LTReceiverAreaDerivative(const std::array<luxrays::Point, 4> &points,
++		const luxrays::Normal &normal, const double step) {
++	const double scale = .5 / step;
++	const double ux = (static_cast<double>(points[0].x) - points[1].x) * scale;
++	const double uy = (static_cast<double>(points[0].y) - points[1].y) * scale;
++	const double uz = (static_cast<double>(points[0].z) - points[1].z) * scale;
++	const double vx = (static_cast<double>(points[2].x) - points[3].x) * scale;
++	const double vy = (static_cast<double>(points[2].y) - points[3].y) * scale;
++	const double vz = (static_cast<double>(points[2].z) - points[3].z) * scale;
++	return (uy * vz - uz * vy) * normal.x + (uz * vx - ux * vz) * normal.y +
++		(ux * vy - uy * vx) * normal.z;
++}
++
++inline LTJacobianResult AuditLTReplayJacobian(luxrays::IntersectionDevice *device,
++		SceneConstRef scene, const unsigned vertexCount, const Vertex *vertices,
++		const BSDF &receiver, const luxrays::Point &lightPoint,
++		const luxrays::Vector &lightNormal, const float waveLength, const float time,
++		LTReplayGeometry &geometry) {
++	using namespace luxrays;
++	const Vector direction = Normalize(vertices[vertexCount - 1].p - lightPoint);
++	const Vector axis = (fabsf(direction.z) < .9f) ? Vector(0.f, 0.f, 1.f) : Vector(1.f, 0.f, 0.f);
++	const Vector tangentU = Normalize(Cross(axis, direction));
++	const Vector tangentV = Cross(direction, tangentU);
++	const Vector offsets[] = {tangentU, -tangentU, tangentV, -tangentV};
++	double signedArea[2];
++	for (unsigned scale = 0; scale < 2; ++scale) {
++		const float step = scale ? .5f * LT_JACOBIAN_STEP : LT_JACOBIAN_STEP;
++		std::array<Point, 4> points;
++		for (unsigned i = 0; i < points.size(); ++i) {
++			LTReplayProbe probe;
++			probe.launchDirection = Normalize(direction + step * offsets[i]);
++			if (!(Dot(lightNormal, probe.launchDirection) > 0.f))
++				return {};
++			std::array<float, MAX_VERTICES> nativeMass{};
++			if (ReplayLightChain(device, scene, vertexCount, vertices, receiver, lightPoint,
++					waveLength, time, nativeMass, geometry, &probe) != LT_REPLAY_MATCH)
++				return {};
++			points[i] = probe.receiverPoint;
++		}
++		signedArea[scale] = LTReceiverAreaDerivative(points, geometry.receiverNormal, step);
++	}
++	const double coarse = std::abs(signedArea[0]);
++	const double fine = std::abs(signedArea[1]);
++	if (!(coarse > 0.) || !(fine > 0.) || !std::isfinite(coarse) || !std::isfinite(fine))
++		return {LT_JACOBIAN_DEGENERATE, 0., 0.};
++	const double error = std::abs(fine - coarse) / (fine > coarse ? fine : coarse);
++	if ((signedArea[0] < 0.) != (signedArea[1] < 0.) || error > LT_JACOBIAN_REL_TOLERANCE)
++		return {LT_JACOBIAN_UNSTABLE, 0., error};
++	return {LT_JACOBIAN_OK, fine, error};
++}
++
+ inline SolutionSegmentOutcome TraceExpectedGlassSegment(
+ 		luxrays::IntersectionDevice *device, const luxrays::Point &origin,
+@@ -1534,17 +1650,25 @@
+ 									activeResult->solvedEmissionCos > 0.f) {
+ 								auto &replay = ltReplayCounters[result.vertexCount - 1u];
+-								if (ClaimLTReplay(replay)) {
++								if (ClaimLTReplaySlot(replay.started, LT_REPLAY_BUDGET)) {
++									LTReplayGeometry geometry;
+ 									std::array<float, MAX_VERTICES> nativeMass{};
+ 									const auto outcome = ReplayLightChain(device, scene, result.vertexCount,
+ 										vertices.data(), receiverBsdf, lightPoint, waveLength, seedRay.time,
+-										nativeMass);
++										nativeMass, geometry);
+ 									if (outcome == LT_REPLAY_MATCH) {
++										const bool auditJacobian = ClaimLTReplaySlot(replay.jacobianStarted,
++											LT_JACOBIAN_BUDGET);
++										LTJacobianResult jacobian;
++										if (auditJacobian)
++											jacobian = AuditLTReplayJacobian(device, scene, result.vertexCount,
++												vertices.data(), receiverBsdf, lightPoint, lightNormal,
++												waveLength, seedRay.time, geometry);
+ 										const auto &hit = receiverBsdf.hitPoint;
+ 										const float emitPickMass = scene.GetLightSources().GetEmitLightStrategy()
+ 											.SampleLightPdf(sphereLight, hit.p, hit.geometryN, receiverBsdf.IsVolume());
+ 										RecordLTReplayPdfs(replay, result.vertexCount, emitPickMass,
+ 											sphereLight.radius, activeResult->solvedEmissionCos,
+ 											static_cast<double>(lightPdf) * ACTIVE_SELECTION_PROBABILITY,
+-											nativeMass);
++											nativeMass, auditJacobian ? &jacobian : nullptr);
+ 									}
+ 									replay.outcomes[outcome].fetch_add(1u, std::memory_order_relaxed);
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1917,5 +1917,11 @@
+ 		replay.pdfValid = replay.pdfZeroEmitPick = replay.pdfInvalid = 0;
+ 		replay.pdfFactors = {};
+ 		replay.interfaceMass = {};
++		replay.jacobianStarted.store(0u, std::memory_order_relaxed);
++		replay.jacobianOutcomes = {};
++		replay.jacobianAreaPerW = {};
++		replay.jacobianStepError = {};
++		replay.ltEndpointPdfAA = {};
++		replay.ltEndpointPdfSamples = 0;
+ 	}
+ 	auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+@@ -1953,5 +1959,5 @@
+ 	const auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+-	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r19 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u replayBudgetPerLength=%u replayMode=NATIVE_GLASS_FORCED_TRANSMISSION\n",
++	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r20 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u replayBudgetPerLength=%u replayMode=NATIVE_GLASS_FORCED_TRANSMISSION\n",
+ 		static_cast<unsigned>(hybridBackForwardEnable),
+ 		static_cast<unsigned>(!hybridBackForwardEnable && !photonGICache),
+ 		static_cast<unsigned>(bool(photonGICache)), mnee15rb::LT_REPLAY_BUDGET);
+@@ -1999,5 +2005,29 @@
+ 			i + 1u, matched, replay.pdfValid, replay.pdfZeroEmitPick, replay.pdfInvalid,
+ 			static_cast<unsigned>(matched == replay.pdfValid + replay.pdfZeroEmitPick + replay.pdfInvalid));
++		const unsigned jacStarted = replay.jacobianStarted.load(std::memory_order_relaxed);
++		unsigned jacCompleted = 0;
++		for (unsigned outcome = 0; outcome < replay.jacobianOutcomes.size(); ++outcome) {
++			const auto n = replay.jacobianOutcomes[outcome];
++			jacCompleted += n;
++			if (n)
++				fprintf(f, "phase15rb LT_JACOBIAN_OUTCOME glassVertices=%u outcome=%s count=%u\n",
++					i + 1u, mnee15rb::LT_JACOBIAN_NAMES[outcome], n);
++		}
++		const unsigned jacValid = replay.jacobianOutcomes[mnee15rb::LT_JACOBIAN_OK];
++		fprintf(f, "phase15rb LT_JACOBIAN_ACCOUNTING glassVertices=%u matched=%u started=%u completed=%u valid=%u convertedPdfSamples=%u coarseStep=%.9g relativeTolerance=%.9g accountingPass=%u\n",
++			i + 1u, matched, jacStarted, jacCompleted, jacValid, replay.ltEndpointPdfSamples,
++			mnee15rb::LT_JACOBIAN_STEP, mnee15rb::LT_JACOBIAN_REL_TOLERANCE,
++			static_cast<unsigned>(jacStarted == jacCompleted && jacStarted <= matched &&
++				jacStarted <= mnee15rb::LT_JACOBIAN_BUDGET && replay.ltEndpointPdfSamples <= jacValid));
++		const auto printJacStats = [f, i](const char *factor,
++				const mnee15rb::LTReplayFactorStats &stats, const unsigned samples) {
++			if (samples)
++				fprintf(f, "phase15rb LT_JACOBIAN_SUMMARY glassVertices=%u factor=%s min=%.12g mean=%.12g max=%.12g\n",
++					i + 1u, factor, stats.minimum, stats.sum / samples, stats.maximum);
++		};
++		printJacStats("dReceiverArea_dEmitSolidAngle", replay.jacobianAreaPerW, jacValid);
++		printJacStats("relativeStepError", replay.jacobianStepError, jacValid);
++		printJacStats("ltConditionalEndpointsPdfAA", replay.ltEndpointPdfAA, replay.ltEndpointPdfSamples);
+ 		if (replay.pdfValid == 0)
+ 			continue;
+ 		for (unsigned factor = 0; factor < replay.pdfFactors.size(); ++factor) {
