@@ -1,0 +1,237 @@
+diff --git a/include/slg/engines/mnee/mnee_diagnostic15rb.h b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+index ac2f57a..c7ba009 100644
+--- a/include/slg/engines/mnee/mnee_diagnostic15rb.h
++++ b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+@@ -38,6 +38,7 @@
+ #include <atomic>
+ #include <cmath>
+ #include <cstdio>
++#include <iterator>
+ #include <limits>
+ 
+ #include "luxrays/core/intersectiondevice.h"
+@@ -47,6 +48,11 @@
+ #include "slg/scene/scene.h"
+ #include "slg/utils/pathvolumeinfo.h"
+ 
++// The CPU HERO spectral cursor functions are defined in the global namespace.
++void SetMLHeroActiveLane(const u_int lane);
++bool GetMLHeroEnabled();
++float GetMLCurrentWaveLength();
++
+ namespace slg { namespace mnee15rb {
+ 
+ static constexpr unsigned MAX_VERTICES = 6u;
+@@ -803,6 +809,120 @@ inline float SegmentTolerance(const luxrays::Point &origin,
+ 		luxrays::Max(1e-5f, 1e-4f * distance));
+ }
+ 
++enum LTReplayOutcome : unsigned {
++	LT_REPLAY_MATCH, LT_REPLAY_WAVELENGTH, LT_REPLAY_INVALID_SEGMENT,
++	LT_REPLAY_MISS, LT_REPLAY_WRONG_SURFACE, LT_REPLAY_POSITION,
++	LT_REPLAY_BLOCKED_TRANSPARENCY, LT_REPLAY_TRANSMISSION,
++	LT_REPLAY_DIRECTION, LT_REPLAY_RECEIVER, LT_REPLAY_OUTCOME_COUNT
++};
++
++static constexpr unsigned LT_REPLAY_BUDGET = 1024u;
++static constexpr const char *LT_REPLAY_NAMES[] = {
++	"match", "wavelength", "invalidSegment", "miss", "wrongSurface", "position",
++	"shadowTransparency", "transmission", "direction", "receiver"
++};
++static_assert(std::size(LT_REPLAY_NAMES) == LT_REPLAY_OUTCOME_COUNT, "Replay outcome names");
++
++struct LTReplayCounters {
++	std::atomic<unsigned> started{0};
++	std::array<std::atomic<unsigned>, LT_REPLAY_OUTCOME_COUNT> outcomes{};
++};
++
++inline std::array<LTReplayCounters, MAX_VERTICES> ltReplayCounters;
++
++inline bool ClaimLTReplay(LTReplayCounters &counter) {
++	unsigned started = counter.started.load(std::memory_order_relaxed);
++	while (started < LT_REPLAY_BUDGET) {
++		if (counter.started.compare_exchange_weak(started, started + 1,
++				std::memory_order_relaxed))
++			return true;
++	}
++	return false;
++}
++
++inline LTReplayOutcome ReplayLightChain(luxrays::IntersectionDevice *device,
++		SceneConstRef scene, const unsigned vertexCount, const Vertex *vertices,
++		const BSDF &receiver, const luxrays::Point &lightPoint,
++		const float waveLength, const float time) {
++	using namespace luxrays;
++	// Run() already has a spectral cursor save/restore scope. Selecting
++	// lane zero here reuses the wavelength of the solved path.
++	::SetMLHeroActiveLane(0u);
++	if (!::GetMLHeroEnabled() || ::GetMLCurrentWaveLength() != waveLength)
++		return LT_REPLAY_WAVELENGTH;
++
++	Vector direction = vertices[vertexCount - 1].p - lightPoint;
++	const float initialLength = direction.Length();
++	if (!std::isfinite(initialLength) || initialLength < MIN_DISTANCE)
++		return LT_REPLAY_INVALID_SEGMENT;
++	direction /= initialLength;
++	Point origin = lightPoint;
++	PathVolumeInfo volume;
++	// Trace the sampled transmission direction from each actual hit. The
++	// expected vertices are references only and never steer later rays.
++	for (unsigned remaining = vertexCount; ; --remaining) {
++		const Point &target = remaining ? vertices[remaining - 1].p : receiver.hitPoint.p;
++		const float distance = (target - origin).Length();
++		if (!std::isfinite(distance) || distance < MIN_DISTANCE || !Finite(direction))
++			return LT_REPLAY_INVALID_SEGMENT;
++		const float tolerance = SegmentTolerance(origin, target, distance);
++		Ray ray(origin, direction);
++		ray.time = time;
++		ray.maxt = distance + tolerance;
++		if (!(ray.maxt > ray.mint) || !std::isfinite(ray.maxt))
++			return LT_REPLAY_INVALID_SEGMENT;
++		RayHit hit;
++		BSDF bsdf;
++		Spectrum throughput;
++		if (!scene.Intersect(device, LIGHT_RAY | INDIRECT_RAY, &volume, .5f,
++				&ray, &hit, &bsdf, &throughput))
++			return LT_REPLAY_MISS;
++		if (bsdf.IsVolume() || (remaining ?
++				hit.meshIndex != vertices[remaining - 1].meshIndex :
++				&bsdf.GetSceneObject() != &receiver.GetSceneObject()))
++			return LT_REPLAY_WRONG_SURFACE;
++		const float positionError = (bsdf.hitPoint.p - target).Length();
++		if (!std::isfinite(positionError) || positionError > tolerance)
++			return LT_REPLAY_POSITION;
++		if (!bsdf.GetPassThroughShadowTransparency().Black() &&
++				!bsdf.GetPassThroughShadowTransparencyOverride())
++			return LT_REPLAY_BLOCKED_TRANSPARENCY;
++
++		BSDFEvent event = NONE;
++		if (!remaining) {
++			const Spectrum eval = bsdf.Evaluate(receiver.hitPoint.fixedDir, &event);
++			return !eval.Black() && !eval.IsNaN() && !eval.IsInf() &&
++				(event & REFLECT) && !(event & TRANSMIT) ?
++				LT_REPLAY_MATCH : LT_REPLAY_RECEIVER;
++		}
++		if (bsdf.GetMaterialType() != GLASS)
++			return LT_REPLAY_WRONG_SURFACE;
++		// In ideal GLASS, the native sampler assigns the lower interval
++		// to transmission. An interior selector probes that branch.
++		BSDF transmissionBsdf(bsdf);
++		transmissionBsdf.hitPoint.passThroughEvent = .125f;
++		float eventPdf = 0.f, cosSample = 0.f;
++		const Spectrum weight = transmissionBsdf.Sample(&direction, .5f, .5f,
++			&eventPdf, &cosSample, &event);
++		if (!(event & SPECULAR) || !(event & TRANSMIT) || (event & REFLECT) ||
++				weight.Black() || weight.IsNaN() || weight.IsInf() ||
++				!(eventPdf > 0.f) || !std::isfinite(eventPdf))
++			return LT_REPLAY_TRANSMISSION;
++
++		const Point &nextTarget = (remaining > 1) ? vertices[remaining - 2].p : receiver.hitPoint.p;
++		Vector expectedDirection = nextTarget - bsdf.hitPoint.p;
++		const float nextDistance = expectedDirection.Length();
++		if (!(nextDistance >= MIN_DISTANCE) || !std::isfinite(nextDistance))
++			return LT_REPLAY_INVALID_SEGMENT;
++		expectedDirection /= nextDistance;
++		const float directionError = (direction - expectedDirection).Length();
++		if (!std::isfinite(directionError) || directionError > SOLVER_THRESHOLD)
++			return LT_REPLAY_DIRECTION;
++		volume.Update(event, bsdf);
++		origin = bsdf.GetRayOrigin(direction);
++	}
++}
++
+ inline SolutionSegmentOutcome TraceExpectedGlassSegment(
+ 		luxrays::IntersectionDevice *device, const luxrays::Point &origin,
+ 		const Vertex &target, const float time) {
+@@ -1202,7 +1322,7 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
+ 		const bool lightSurfaceValid, const float waveLength,
+ 		const float selectionSample, const float directPdfW,
+ 		const float lightPickPdf, const luxrays::Spectrum &lightRadiance,
+-		ActiveResult *activeResult) {
++		const unsigned replayMaxDepth, ActiveResult *activeResult) {
+ 	using namespace luxrays;
+ 	if (activeResult)
+ 		*activeResult = ActiveResult();
+@@ -1331,6 +1451,18 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
+ 							activeResult->solvedEmissionCos =
+ 								(std::isfinite(edgeLength) && edgeLength > 0.f) ?
+ 									luxrays::Dot(lightNormal, lightToGlass / edgeLength) : 0.f;
++							if (result.vertexCount < replayMaxDepth &&
++									!receiverBsdf.IsVolume() && !receiverBsdf.IsDelta() &&
++									(receiverEvent & REFLECT) && !(receiverEvent & TRANSMIT) &&
++									std::isfinite(activeResult->solvedEmissionCos) &&
++									activeResult->solvedEmissionCos > 0.f) {
++								auto &replay = ltReplayCounters[result.vertexCount - 1u];
++								if (ClaimLTReplay(replay)) {
++									const auto outcome = ReplayLightChain(device, scene, result.vertexCount,
++										vertices.data(), receiverBsdf, lightPoint, waveLength, seedRay.time);
++									replay.outcomes[outcome].fetch_add(1u, std::memory_order_relaxed);
++								}
++							}
+ 							activeResult->lightCos = lightCos;
+ 							activeResult->lightDistance = lightDistance;
+ 							activeResult->lightPickPdf = lightPickPdf;
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+index 46c8d9b..d01f2ba 100644
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1909,6 +1909,11 @@ void PathTracer::ResetMNEEDiagnostic15rb() const {
+ 		counts.lightReceiverAttempts.store(0ull, std::memory_order_relaxed);
+ 		counts.lightCameraConnections.store(0ull, std::memory_order_relaxed);
+ 	}
++	for (auto &replay : mnee15rb::ltReplayCounters) {
++		replay.started.store(0u, std::memory_order_relaxed);
++		for (auto &count : replay.outcomes)
++			count.store(0u, std::memory_order_relaxed);
++	}
+ 	auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+ 	sphereEndpoints.corrected.store(0ull, std::memory_order_relaxed);
+ 	sphereEndpoints.rejected.store(0ull, std::memory_order_relaxed);
+@@ -1942,10 +1947,10 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 		static_cast<double>(mnee15rb::finalResidualNanoSum.load(std::memory_order_relaxed)) /
+ 		(1.e9 * solverRuns) : 0.;
+ 	const auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+-	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r17 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u\n",
++	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r18 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u replayBudgetPerLength=%u replayMode=NATIVE_GLASS_FORCED_TRANSMISSION\n",
+ 		static_cast<unsigned>(hybridBackForwardEnable),
+ 		static_cast<unsigned>(!hybridBackForwardEnable && !photonGICache),
+-		static_cast<unsigned>(bool(photonGICache)));
++		static_cast<unsigned>(bool(photonGICache)), mnee15rb::LT_REPLAY_BUDGET);
+ 	for (unsigned i = 0; i < mnee15rbCoverage.size(); ++i) {
+ 		const auto &counts = mnee15rbCoverage[i];
+ 		const auto eyePrimary = counts.eyePrimary.load(std::memory_order_relaxed);
+@@ -1968,6 +1973,22 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 		fprintf(f, "phase15rb LT_SUPPORT_ACCOUNTING glassVertices=%u checked=%llu eyeContributed=%llu accountingPass=%u\n",
+ 			i + 1u, supportTotal, eyeContributed,
+ 			static_cast<unsigned>(supportTotal == eyeContributed));
++		const auto &replay = mnee15rb::ltReplayCounters[i];
++		const auto started = replay.started.load(std::memory_order_relaxed);
++		const auto eligible = counts.ltSupport[static_cast<unsigned>(MNEE15rbLTSupport::Candidate)]
++			.load(std::memory_order_relaxed);
++		unsigned completed = 0;
++		for (unsigned outcome = 0; outcome < replay.outcomes.size(); ++outcome) {
++			const auto count = replay.outcomes[outcome].load(std::memory_order_relaxed);
++			completed += count;
++			if (count)
++				fprintf(f, "phase15rb LT_REPLAY_SUMMARY glassVertices=%u outcome=%s count=%u\n",
++					i + 1u, mnee15rb::LT_REPLAY_NAMES[outcome], count);
++		}
++		fprintf(f, "phase15rb LT_REPLAY_ACCOUNTING glassVertices=%u eligible=%llu replayed=%u completed=%u accountingPass=%u\n",
++			i + 1u, eligible, started, completed,
++			static_cast<unsigned>(started == completed && started <= eligible &&
++				started <= mnee15rb::LT_REPLAY_BUDGET));
+ 	}
+ 	fprintf(f, "phase15rb SPHERE_ENDPOINT_SUMMARY corrected=%llu rejected=%llu pointApproximationSkipped=%llu pdfRaised1000x=%llu\n",
+ 		sphereEndpoints.corrected.load(std::memory_order_relaxed),
+@@ -2477,7 +2498,10 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
+ 											correctedSeedRay, sphere.normal,
+ 											static_cast<float>(sphere.referenceCos), correctedPdfA,
+ 											true, GetMLHeroWaveLengthAt(0u), u3, directPdfW,
+-											lightPickPdf, lightRadiance, &mneeActiveResult15rb);
++											lightPickPdf, lightRadiance,
++											(pathInfo.depth.depth == 0 && !bsdf.IsShadowCatcher()) ?
++												maxPathDepth.depth : 0u,
++											&mneeActiveResult15rb);
+ 									} else {
+ 										counters.rejected.fetch_add(1ull, std::memory_order_relaxed);
+ 									}
