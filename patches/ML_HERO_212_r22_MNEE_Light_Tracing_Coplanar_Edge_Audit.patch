@@ -1,0 +1,250 @@
+diff --git a/include/slg/engines/mnee/mnee_diagnostic15rb.h b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+--- a/include/slg/engines/mnee/mnee_diagnostic15rb.h
++++ b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+@@ -815,13 +815,16 @@
+ 	LT_REPLAY_MATCH, LT_REPLAY_WAVELENGTH, LT_REPLAY_INVALID_SEGMENT,
+ 	LT_REPLAY_MISS, LT_REPLAY_WRONG_SURFACE, LT_REPLAY_POSITION,
+ 	LT_REPLAY_BLOCKED_TRANSPARENCY, LT_REPLAY_TRANSMISSION,
+-	LT_REPLAY_DIRECTION, LT_REPLAY_RECEIVER, LT_REPLAY_TRIANGLE_CHANGED, LT_REPLAY_OUTCOME_COUNT
++	LT_REPLAY_DIRECTION, LT_REPLAY_RECEIVER, LT_REPLAY_TRIANGLE_CHANGED,
++	LT_REPLAY_EDGE_NOT_SHARED, LT_REPLAY_EDGE_NORMAL, LT_REPLAY_EDGE_OPTICS,
++	LT_REPLAY_OUTCOME_COUNT
+ };
+ 
+ static constexpr unsigned LT_REPLAY_BUDGET = 1024u;
+ static constexpr const char *LT_REPLAY_NAMES[] = {
+ 	"match", "wavelength", "invalidSegment", "miss", "wrongSurface", "position",
+-	"shadowTransparency", "transmission", "direction", "receiver", "triangleChanged"
++	"shadowTransparency", "transmission", "direction", "receiver", "triangleChanged",
++	"edgeNotShared", "edgeNormalMismatch", "edgeOpticsMismatch"
+ };
+ static_assert(std::size(LT_REPLAY_NAMES) == LT_REPLAY_OUTCOME_COUNT, "Replay outcome names");
+ 
+@@ -876,6 +879,7 @@
+ 
+ struct LTReplayGeometry {
+ 	std::array<unsigned, MAX_VERTICES + 1> triangles{};
++	std::array<HitPoint, MAX_VERTICES + 1> centerHits;
+ 	luxrays::Normal receiverNormal;
+ };
+ 
+@@ -883,6 +887,7 @@
+ 	luxrays::Vector launchDirection;
+ 	luxrays::Point receiverPoint;
+ 	unsigned segmentFromLight = 0;
++	bool allowCoplanarEdges = false;
+ };
+ 
+ struct LTReplayCounters {
+@@ -898,6 +903,10 @@
+ 	// the glass interfaces and finally the receiver.
+ 	std::array<std::array<unsigned, LT_JACOBIAN_PROBE_REASON_COUNT>,
+ 		MAX_VERTICES + 2> jacobianProbeFailures{};
++	std::array<unsigned, LT_JACOBIAN_STATUS_COUNT> edgeRetryOutcomes{};
++	std::array<std::array<unsigned, LT_JACOBIAN_PROBE_REASON_COUNT>,
++		MAX_VERTICES + 2> edgeRetryFailures{};
++	LTReplayFactorStats edgeRetryStepError;
+ 	LTReplayFactorStats jacobianAreaPerW, jacobianStepError, ltEndpointPdfAA;
+ 	unsigned ltEndpointPdfSamples = 0;
+ };
+@@ -908,6 +917,7 @@
+ 		const float emitLightPickMass, const float radius, const float emissionCosine,
+ 		const double mneeSelectedEndpointPdfA,
+-		const std::array<float, MAX_VERTICES> &nativeMass, const LTJacobianResult *jacobian) {
++		const std::array<float, MAX_VERTICES> &nativeMass, const LTJacobianResult *jacobian,
++		const LTJacobianResult *edgeRetry) {
+ 	constexpr double invPi = .31830988618379067154;
+ 	const double r = radius;
+ 	const double positionPdfA = (std::isfinite(r) && r > 0.) ? invPi / (4. * r * r) : 0.;
+@@ -933,6 +943,13 @@
+ 			(factors[i] > 0. || (zeroAllowed && factors[i] == 0.));
+ 	}
+ 	std::lock_guard<std::mutex> lock(counter.pdfMutex);
++	if (edgeRetry) {
++		++counter.edgeRetryOutcomes[edgeRetry->status];
++		if (edgeRetry->status == LT_JACOBIAN_PROBE_FAILED)
++			++counter.edgeRetryFailures[edgeRetry->segmentFromLight][edgeRetry->failedProbeReason];
++		if (edgeRetry->status == LT_JACOBIAN_OK)
++			counter.edgeRetryStepError.Add(edgeRetry->relativeStepError);
++	}
+ 	if (jacobian) {
+ 		++counter.jacobianOutcomes[jacobian->status];
+ 		if (jacobian->status == LT_JACOBIAN_PROBE_FAILED)
+@@ -972,6 +989,59 @@
+ 	return false;
+ }
+ 
++inline bool LTReplaySameNormal(const luxrays::Normal &a, const luxrays::Normal &b) {
++	constexpr float tolerance = 1.e-5f;
++	return std::abs(a.x - b.x) <= tolerance && std::abs(a.y - b.y) <= tolerance &&
++		std::abs(a.z - b.z) <= tolerance;
++}
++
++// A shared edge with opposite winding and matching oriented face normals
++// identifies two adjacent triangles on the same plane.
++inline LTReplayOutcome CheckLTReplayEdge(const HitPoint &center, const BSDF &bsdf,
++		const bool glassInterface) {
++	const auto &probe = bsdf.hitPoint;
++	if (!center.mesh || center.mesh != probe.mesh)
++		return LT_REPLAY_EDGE_NOT_SHARED;
++	const auto *triangles = center.mesh->GetTriangles();
++	const auto &a = triangles[center.triangleIndex];
++	const auto &b = triangles[probe.triangleIndex];
++	bool sharedEdge = false;
++	for (unsigned i = 0; i < 3; ++i) {
++		for (unsigned j = 0; j < 3; ++j)
++			sharedEdge |= a.v[i] == b.v[(j + 1u) % 3u] && a.v[(i + 1u) % 3u] == b.v[j];
++	}
++	if (!sharedEdge)
++		return LT_REPLAY_EDGE_NOT_SHARED;
++	if (!LTReplaySameNormal(center.geometryN, probe.geometryN) ||
++			!LTReplaySameNormal(center.geometryN, center.shadeN) ||
++			!LTReplaySameNormal(probe.geometryN, probe.shadeN))
++		return LT_REPLAY_EDGE_NORMAL;
++	if (center.intoObject != probe.intoObject || center.interiorVolume != probe.interiorVolume ||
++			center.exteriorVolume != probe.exteriorVolume)
++		return LT_REPLAY_EDGE_OPTICS;
++	if (glassInterface) {
++		const auto *glass = dynamic_cast<const GlassMaterial *>(&bsdf.GetSceneObject().GetMaterial());
++		if (!glass || bsdf.GetMaterialType() != GLASS)
++			return LT_REPLAY_EDGE_OPTICS;
++		const auto cauchy = glass->GetCauchyB();
++		const std::array<float, 3> centerIor = {{
++			ExtractExteriorIors(center, glass->GetExteriorIOR()),
++			ExtractInteriorIors(center, glass->GetInteriorIOR()),
++			cauchy ? cauchy->GetFloatValue(center) : 0.f
++		}};
++		const std::array<float, 3> probeIor = {{
++			ExtractExteriorIors(probe, glass->GetExteriorIOR()),
++			ExtractInteriorIors(probe, glass->GetInteriorIOR()),
++			cauchy ? cauchy->GetFloatValue(probe) : 0.f
++		}};
++		if (centerIor != probeIor || !std::isfinite(centerIor[0]) ||
++				!std::isfinite(centerIor[1]) || !std::isfinite(centerIor[2]) ||
++				centerIor[0] <= 0.f || centerIor[1] <= 0.f)
++			return LT_REPLAY_EDGE_OPTICS;
++	}
++	return LT_REPLAY_MATCH;
++}
++
+ inline LTReplayOutcome ReplayLightChain(luxrays::IntersectionDevice *device,
+ 		SceneConstRef scene, const unsigned vertexCount, const Vertex *vertices,
+ 		const BSDF &receiver, const luxrays::Point &lightPoint,
+@@ -1022,13 +1092,19 @@
+ 				&bsdf.GetSceneObject() != &receiver.GetSceneObject()))
+ 			return LT_REPLAY_WRONG_SURFACE;
+ 		if (probe) {
+-			if (hit.triangleIndex != geometry.triangles[pathIndex])
+-				return LT_REPLAY_TRIANGLE_CHANGED;
++			if (hit.triangleIndex != geometry.triangles[pathIndex]) {
++				if (!probe->allowCoplanarEdges)
++					return LT_REPLAY_TRIANGLE_CHANGED;
++				const auto edge = CheckLTReplayEdge(geometry.centerHits[pathIndex], bsdf, remaining != 0u);
++				if (edge != LT_REPLAY_MATCH)
++					return edge;
++			}
+ 		} else {
+ 			const float positionError = (bsdf.hitPoint.p - target).Length();
+ 			if (!std::isfinite(positionError) || positionError > tolerance)
+ 				return LT_REPLAY_POSITION;
+ 			geometry.triangles[pathIndex] = hit.triangleIndex;
++			geometry.centerHits[pathIndex] = bsdf.hitPoint;
+ 		}
+ 		if (!bsdf.GetPassThroughShadowTransparency().Black() &&
+ 				!bsdf.GetPassThroughShadowTransparencyOverride())
+@@ -1096,7 +1172,7 @@
+ 		SceneConstRef scene, const unsigned vertexCount, const Vertex *vertices,
+ 		const BSDF &receiver, const luxrays::Point &lightPoint,
+ 		const luxrays::Vector &lightNormal, const float waveLength, const float time,
+-		LTReplayGeometry &geometry) {
++		LTReplayGeometry &geometry, const bool allowCoplanarEdges = false) {
+ 	using namespace luxrays;
+ 	const Vector direction = Normalize(vertices[vertexCount - 1].p - lightPoint);
+ 	const Vector axis = (fabsf(direction.z) < .9f) ? Vector(0.f, 0.f, 1.f) : Vector(1.f, 0.f, 0.f);
+@@ -1109,6 +1185,7 @@
+ 		std::array<Point, 4> points;
+ 		for (unsigned i = 0; i < points.size(); ++i) {
+ 			LTReplayProbe probe;
++			probe.allowCoplanarEdges = allowCoplanarEdges;
+ 			probe.launchDirection = Normalize(direction + step * offsets[i]);
+ 			if (!(Dot(lightNormal, probe.launchDirection) > 0.f))
+ 				return {};
+@@ -1680,12 +1757,21 @@
+ 											jacobian = AuditLTReplayJacobian(device, scene, result.vertexCount,
+ 												vertices.data(), receiverBsdf, lightPoint, lightNormal,
+ 												waveLength, seedRay.time, geometry);
++										const bool retryEdge = auditJacobian &&
++											jacobian.status == LT_JACOBIAN_PROBE_FAILED &&
++											jacobian.failedProbeReason == LT_REPLAY_TRIANGLE_CHANGED;
++										LTJacobianResult edgeRetry;
++										if (retryEdge)
++											edgeRetry = AuditLTReplayJacobian(device, scene, result.vertexCount,
++												vertices.data(), receiverBsdf, lightPoint, lightNormal,
++												waveLength, seedRay.time, geometry, true);
+ 										const auto &hit = receiverBsdf.hitPoint;
+ 										const float emitPickMass = scene.GetLightSources().GetEmitLightStrategy()
+ 											.SampleLightPdf(sphereLight, hit.p, hit.geometryN, receiverBsdf.IsVolume());
+ 										RecordLTReplayPdfs(replay, result.vertexCount, emitPickMass,
+ 											sphereLight.radius, activeResult->solvedEmissionCos,
+ 											static_cast<double>(lightPdf) * ACTIVE_SELECTION_PROBABILITY,
+-											nativeMass, auditJacobian ? &jacobian : nullptr);
++											nativeMass, auditJacobian ? &jacobian : nullptr,
++											retryEdge ? &edgeRetry : nullptr);
+ 									}
+ 									replay.outcomes[outcome].fetch_add(1u, std::memory_order_relaxed);
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1957,7 +1957,7 @@
+ 		static_cast<double>(mnee15rb::finalResidualNanoSum.load(std::memory_order_relaxed)) /
+ 		(1.e9 * solverRuns) : 0.;
+ 	const auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+-	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r21 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u replayBudgetPerLength=%u replayMode=NATIVE_GLASS_FORCED_TRANSMISSION\n",
++	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r22 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u replayBudgetPerLength=%u replayMode=NATIVE_GLASS_FORCED_TRANSMISSION\n",
+ 		static_cast<unsigned>(hybridBackForwardEnable),
+ 		static_cast<unsigned>(!hybridBackForwardEnable && !photonGICache),
+ 		static_cast<unsigned>(bool(photonGICache)), mnee15rb::LT_REPLAY_BUDGET);
+@@ -2031,6 +2031,35 @@
+ 		fprintf(f, "phase15rb LT_JACOBIAN_PROBE_ACCOUNTING glassVertices=%u probeFailed=%u classified=%u accountingPass=%u\n",
+ 			i + 1u, expectedProbeFailures, probeFailures,
+ 			static_cast<unsigned>(probeFailures == expectedProbeFailures));
++		unsigned edgeRetryTotal = 0;
++		for (unsigned outcome = 0; outcome < replay.edgeRetryOutcomes.size(); ++outcome) {
++			const unsigned count = replay.edgeRetryOutcomes[outcome];
++			edgeRetryTotal += count;
++			if (count)
++				fprintf(f, "phase15rb LT_JACOBIAN_EDGE_RETRY glassVertices=%u outcome=%s count=%u\n",
++					i + 1u, mnee15rb::LT_JACOBIAN_NAMES[outcome], count);
++		}
++		unsigned expectedRetries = 0;
++		unsigned classifiedRetries = 0;
++		for (unsigned segment = 0; segment < replay.edgeRetryFailures.size(); ++segment) {
++			expectedRetries += replay.jacobianProbeFailures[segment][mnee15rb::LT_REPLAY_TRIANGLE_CHANGED];
++			const auto &failures = replay.edgeRetryFailures[segment];
++			for (unsigned reason = 0; reason < failures.size(); ++reason) {
++				const unsigned count = failures[reason];
++				if (!count)
++					continue;
++				classifiedRetries += count;
++				const char *name = reason == mnee15rb::LT_JACOBIAN_EMITTER_HEMISPHERE ?
++					"emitterHemisphere" : mnee15rb::LT_REPLAY_NAMES[reason];
++				fprintf(f, "phase15rb LT_JACOBIAN_EDGE_FAILURE glassVertices=%u segmentFromLight=%u reason=%s count=%u\n",
++					i + 1u, segment, name, count);
++			}
++		}
++		const unsigned recovered = replay.edgeRetryOutcomes[mnee15rb::LT_JACOBIAN_OK];
++		fprintf(f, "phase15rb LT_JACOBIAN_EDGE_ACCOUNTING glassVertices=%u eligible=%u retried=%u recovered=%u classifiedFailures=%u accountingPass=%u\n",
++			i + 1u, expectedRetries, edgeRetryTotal, recovered, classifiedRetries,
++			static_cast<unsigned>(expectedRetries == edgeRetryTotal &&
++				classifiedRetries == replay.edgeRetryOutcomes[mnee15rb::LT_JACOBIAN_PROBE_FAILED]));
+ 		const unsigned jacValid = replay.jacobianOutcomes[mnee15rb::LT_JACOBIAN_OK];
+ 		fprintf(f, "phase15rb LT_JACOBIAN_ACCOUNTING glassVertices=%u matched=%u started=%u completed=%u valid=%u convertedPdfSamples=%u coarseStep=%.9g relativeTolerance=%.9g accountingPass=%u\n",
+ 			i + 1u, matched, jacStarted, jacCompleted, jacValid, replay.ltEndpointPdfSamples,
+@@ -2045,6 +2074,7 @@
+ 		};
+ 		printJacStats("dReceiverArea_dEmitSolidAngle", replay.jacobianAreaPerW, jacValid);
+ 		printJacStats("relativeStepError", replay.jacobianStepError, jacValid);
++		printJacStats("edgeRetryRelativeStepError", replay.edgeRetryStepError, recovered);
+ 		printJacStats("ltConditionalEndpointsPdfAA", replay.ltEndpointPdfAA, replay.ltEndpointPdfSamples);
+ 		if (replay.pdfValid == 0)
+ 			continue;
