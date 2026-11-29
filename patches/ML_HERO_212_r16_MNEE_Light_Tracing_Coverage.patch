@@ -1,0 +1,128 @@
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+index 8119c87..09749ea 100644
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1605,6 +1605,42 @@ struct MNEE15rbSphereEndpointCounters {
+ 
+ static MNEE15rbSphereEndpointCounters mnee15rbSphereEndpointCounters;
+ 
++struct MNEE15rbCoverageCounters {
++	std::atomic<unsigned long long> eyePrimary{0};
++	std::atomic<unsigned long long> eyeNearlySpecularPrefix{0};
++	std::atomic<unsigned long long> eyeOtherPrefix{0};
++	std::atomic<unsigned long long> lightReceiverAttempts{0};
++	std::atomic<unsigned long long> lightCameraConnections{0};
++};
++
++static std::array<MNEE15rbCoverageCounters, mnee15rb::MAX_VERTICES> mnee15rbCoverage;
++
++static void RecordMNEE15rbEyeCoverage(const unsigned vertexCount, const EyePathInfo &pathInfo) {
++	if (vertexCount == 0 || vertexCount > mnee15rb::MAX_VERTICES)
++		return;
++	auto &counts = mnee15rbCoverage[vertexCount - 1];
++	if (pathInfo.depth.depth == 0)
++		counts.eyePrimary.fetch_add(1ull, std::memory_order_relaxed);
++	else if (pathInfo.IsSpecularPath())
++		counts.eyeNearlySpecularPrefix.fetch_add(1ull, std::memory_order_relaxed);
++	else
++		counts.eyeOtherPrefix.fetch_add(1ull, std::memory_order_relaxed);
++}
++
++static void RecordMNEE15rbLightCoverage(const unsigned glassTransmissions, const BSDF &receiver,
++		const bool connected) {
++	if (glassTransmissions == 0 || glassTransmissions > mnee15rb::MAX_VERTICES ||
++			receiver.IsVolume() || receiver.IsDelta())
++		return;
++	const BSDFEvent events = receiver.GetEventTypes();
++	if (!(events & REFLECT) || (events & TRANSMIT))
++		return;
++	auto &counts = mnee15rbCoverage[glassTransmissions - 1];
++	counts.lightReceiverAttempts.fetch_add(1ull, std::memory_order_relaxed);
++	if (connected)
++		counts.lightCameraConnections.fetch_add(1ull, std::memory_order_relaxed);
++}
++
+ struct MNEE15rbOutlier {
+ 	float radianceY = 0.f;
+ 	float rawGeometry = 0.f;
+@@ -1825,6 +1861,13 @@ void PathTracer::ResetMNEEDiagnostic15rb() const {
+ 		return;
+ 	mnee15rb::Reset();
+ 	ResetMNEE15rbEstimatorAudit();
++	for (auto &counts : mnee15rbCoverage) {
++		counts.eyePrimary.store(0ull, std::memory_order_relaxed);
++		counts.eyeNearlySpecularPrefix.store(0ull, std::memory_order_relaxed);
++		counts.eyeOtherPrefix.store(0ull, std::memory_order_relaxed);
++		counts.lightReceiverAttempts.store(0ull, std::memory_order_relaxed);
++		counts.lightCameraConnections.store(0ull, std::memory_order_relaxed);
++	}
+ 	auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+ 	sphereEndpoints.corrected.store(0ull, std::memory_order_relaxed);
+ 	sphereEndpoints.rejected.store(0ull, std::memory_order_relaxed);
+@@ -1858,6 +1901,23 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 		static_cast<double>(mnee15rb::finalResidualNanoSum.load(std::memory_order_relaxed)) /
+ 		(1.e9 * solverRuns) : 0.;
+ 	const auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
++	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r16 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u\n",
++		static_cast<unsigned>(hybridBackForwardEnable),
++		static_cast<unsigned>(!hybridBackForwardEnable && !photonGICache),
++		static_cast<unsigned>(bool(photonGICache)));
++	for (unsigned i = 0; i < mnee15rbCoverage.size(); ++i) {
++		const auto &counts = mnee15rbCoverage[i];
++		const auto eyePrimary = counts.eyePrimary.load(std::memory_order_relaxed);
++		const auto eyeSpecular = counts.eyeNearlySpecularPrefix.load(std::memory_order_relaxed);
++		const auto eyeOther = counts.eyeOtherPrefix.load(std::memory_order_relaxed);
++		const auto lightAttempts = counts.lightReceiverAttempts.load(std::memory_order_relaxed);
++		const auto lightConnected = counts.lightCameraConnections.load(std::memory_order_relaxed);
++		const auto eyeContributed = mnee15rbEstimatorAudit[i].contributed.load(std::memory_order_relaxed);
++		fprintf(f, "phase15rb COVERAGE_SUMMARY glassVertices=%u eyePrimary=%llu eyeNearlySpecularPrefix=%llu eyeOtherPrefix=%llu eyeContributed=%llu lightReceiverAttempts=%llu lightCameraConnections=%llu accountingPass=%u\n",
++			i + 1u, eyePrimary, eyeSpecular, eyeOther, eyeContributed, lightAttempts, lightConnected,
++			static_cast<unsigned>(eyePrimary + eyeSpecular + eyeOther == eyeContributed &&
++				lightConnected <= lightAttempts));
++	}
+ 	fprintf(f, "phase15rb SPHERE_ENDPOINT_SUMMARY corrected=%llu rejected=%llu pointApproximationSkipped=%llu pdfRaised1000x=%llu\n",
+ 		sphereEndpoints.corrected.load(std::memory_order_relaxed),
+ 		sphereEndpoints.rejected.load(std::memory_order_relaxed),
+@@ -2378,6 +2438,7 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
+ 					}
+ 					if (shadowed15rb && mneeActiveContribution15rb &&
+ 							!bsdf.IsShadowCatcher()) {
++						RecordMNEE15rbEyeCoverage(mneeActiveResult15rb.vertexCount, pathInfo);
+ 						RecordMNEE15rbEstimatorAudit(mneeActiveResult15rb, mneeSphereEndpoint15rb);
+ 						sampleResult->AddDirectLight(light->GetID(),
+ 							mneeActiveResult15rb.receiverEvent, pathThroughput,
+@@ -3803,6 +3864,9 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
+ 		}
+ 
+ 		LightPathInfo pathInfo;
++		bool trackGlassPrefix = mlHeroMNEEDiagnostic15rb && hybridBackForwardEnable &&
++			!ConnectToEyeCallBack && light->GetType() == TYPE_SPHERE;
++		unsigned glassTransmissions = 0;
+ 
+ 		/*
+ 		// Sample a point on the camera lens
+@@ -3865,6 +3929,9 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
+ 						*light, bsdf, lightPathFlux, pathInfo, sampleResults);
+ 			}
+ 			MLHeroLightConnect15pq(pathInfo.depth.depth, sampleResultCountBefore, sampleResults.size());
++			if (trackGlassPrefix)
++				RecordMNEE15rbLightCoverage(glassTransmissions, bsdf,
++					sampleResults.size() > sampleResultCountBefore);
+ 
+ 			if (pathInfo.depth.depth == maxPathDepth.depth - 1) {
+ 				MLHeroLightDepthStop15pq();
+@@ -3895,6 +3962,14 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
+ 			const bool transmit15ps=(bsdfEvent & TRANSMIT)!=0;
+ 			const bool idealGlass15ps=bsdf.GetMaterialType()==GLASS &&
+ 				(bsdfEvent & SPECULAR)!=0;
++			// Classify only the sampled BSDF vertices. This is coverage
++			// evidence, not an equivalence test of the two estimators.
++			if (trackGlassPrefix) {
++				trackGlassPrefix = !bsdf.IsVolume() && idealGlass15ps && transmit15ps &&
++					!(bsdfEvent & REFLECT) && glassTransmissions < mnee15rb::MAX_VERTICES;
++				if (trackGlassPrefix)
++					++glassTransmissions;
++			}
+ 			bool etaHelperValid15ps=false;
+ 			double eta2_15ps=1.;
+ 			if(transmit15ps&&idealGlass15ps) {
