@@ -1,0 +1,124 @@
+diff --git a/include/slg/engines/mnee/mnee_diagnostic15rb.h b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+--- a/include/slg/engines/mnee/mnee_diagnostic15rb.h
++++ b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+@@ -347,6 +347,7 @@
+ 	float directPdfW = 0.f;
+ 	float directPdfA = 0.f;
++	float solvedEmissionCos = 0.f;
+ 	float lightCos = 0.f;
+ 	float lightDistance = 0.f;
+ 	float lightPickPdf = 0.f;
+ 	float lightPdfA = 0.f;
+@@ -1324,6 +1325,13 @@
+ 							activeResult->directPdfW = directPdfW;
+ 							activeResult->directPdfA = directPdfA;
++							// The reverse light path leaves the sphere towards the last
++							// solved glass vertex, not along the original seed ray.
++							const auto lightToGlass = vertices[result.vertexCount - 1u].p - lightPoint;
++							const float edgeLength = lightToGlass.Length();
++							activeResult->solvedEmissionCos =
++								(std::isfinite(edgeLength) && edgeLength > 0.f) ?
++									luxrays::Dot(lightNormal, lightToGlass / edgeLength) : 0.f;
+ 							activeResult->lightCos = lightCos;
+ 							activeResult->lightDistance = lightDistance;
+ 							activeResult->lightPickPdf = lightPickPdf;
+ 							activeResult->lightPdfA = lightPdf;
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1606,11 +1606,26 @@
+ static MNEE15rbSphereEndpointCounters mnee15rbSphereEndpointCounters;
+ 
++enum class MNEE15rbLTSupport : unsigned {
++	CameraPrefix,
++	DepthLimit,
++	Receiver,
++	Emitter,
++	Candidate,
++	Count
++};
++
++static constexpr const char *mnee15rbLTSupportNames[] = {
++	"cameraPrefix", "depthLimit", "receiver", "emitter", "candidate"
++};
++
+ struct MNEE15rbCoverageCounters {
++	std::array<std::atomic<unsigned long long>,
++		static_cast<unsigned>(MNEE15rbLTSupport::Count)> ltSupport{};
+ 	std::atomic<unsigned long long> eyePrimary{0};
+ 	std::atomic<unsigned long long> eyeNearlySpecularPrefix{0};
+ 	std::atomic<unsigned long long> eyeOtherPrefix{0};
+ 	std::atomic<unsigned long long> lightReceiverAttempts{0};
+ 	std::atomic<unsigned long long> lightCameraConnections{0};
+ };
+ 
+ static std::array<MNEE15rbCoverageCounters, mnee15rb::MAX_VERTICES> mnee15rbCoverage;
+@@ -1628,5 +1643,29 @@
+ }
+ 
++static void RecordMNEE15rbLTSupport(const mnee15rb::ActiveResult &result,
++		const EyePathInfo &pathInfo, const BSDF &receiver, const unsigned maxDepth) {
++	const unsigned vertexCount = result.vertexCount;
++	if (vertexCount == 0 || vertexCount > mnee15rb::MAX_VERTICES)
++		return;
++
++	// The existing MNEE solution audit supplies the valid glass chain.
++	// These tests screen for support of a direct camera connection.
++	// They do not replay adjoint BSDF sampling or estimate a path PDF.
++	MNEE15rbLTSupport outcome = MNEE15rbLTSupport::Candidate;
++	if (pathInfo.depth.depth != 0)
++		outcome = MNEE15rbLTSupport::CameraPrefix;
++	else if (vertexCount >= maxDepth)
++		outcome = MNEE15rbLTSupport::DepthLimit;
++	else if (receiver.IsVolume() || receiver.IsDelta() ||
++			!(result.receiverEvent & REFLECT) || (result.receiverEvent & TRANSMIT))
++		outcome = MNEE15rbLTSupport::Receiver;
++	else if (!std::isfinite(result.solvedEmissionCos) || !(result.solvedEmissionCos > 0.f))
++		outcome = MNEE15rbLTSupport::Emitter;
++
++	auto &counts = mnee15rbCoverage[vertexCount - 1];
++	counts.ltSupport[static_cast<unsigned>(outcome)].fetch_add(1ull, std::memory_order_relaxed);
++}
++
+ static void RecordMNEE15rbLightCoverage(const unsigned glassTransmissions, const BSDF &receiver,
+ 		const bool connected) {
+ 	if (glassTransmissions == 0 || glassTransmissions > mnee15rb::MAX_VERTICES ||
+@@ -1863,6 +1902,8 @@
+ 	ResetMNEE15rbEstimatorAudit();
+ 	for (auto &counts : mnee15rbCoverage) {
++		for (auto &count : counts.ltSupport)
++			count.store(0ull, std::memory_order_relaxed);
+ 		counts.eyePrimary.store(0ull, std::memory_order_relaxed);
+ 		counts.eyeNearlySpecularPrefix.store(0ull, std::memory_order_relaxed);
+ 		counts.eyeOtherPrefix.store(0ull, std::memory_order_relaxed);
+ 		counts.lightReceiverAttempts.store(0ull, std::memory_order_relaxed);
+@@ -1903,5 +1944,5 @@
+ 	const auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+-	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r16 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u\n",
++	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r17 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u\n",
+ 		static_cast<unsigned>(hybridBackForwardEnable),
+ 		static_cast<unsigned>(!hybridBackForwardEnable && !photonGICache),
+ 		static_cast<unsigned>(bool(photonGICache)));
+@@ -1917,5 +1958,15 @@
+ 			i + 1u, eyePrimary, eyeSpecular, eyeOther, eyeContributed, lightAttempts, lightConnected,
+ 			static_cast<unsigned>(eyePrimary + eyeSpecular + eyeOther == eyeContributed &&
+ 				lightConnected <= lightAttempts));
++		unsigned long long supportTotal = 0;
++		for (unsigned outcome = 0; outcome < counts.ltSupport.size(); ++outcome) {
++			const auto count = counts.ltSupport[outcome].load(std::memory_order_relaxed);
++			supportTotal += count;
++			fprintf(f, "phase15rb LT_SUPPORT_SUMMARY glassVertices=%u outcome=%s count=%llu\n",
++				i + 1u, mnee15rbLTSupportNames[outcome], count);
++		}
++		fprintf(f, "phase15rb LT_SUPPORT_ACCOUNTING glassVertices=%u checked=%llu eyeContributed=%llu accountingPass=%u\n",
++			i + 1u, supportTotal, eyeContributed,
++			static_cast<unsigned>(supportTotal == eyeContributed));
+ 	}
+ 	fprintf(f, "phase15rb SPHERE_ENDPOINT_SUMMARY corrected=%llu rejected=%llu pointApproximationSkipped=%llu pdfRaised1000x=%llu\n",
+@@ -2439,5 +2490,6 @@
+ 					if (shadowed15rb && mneeActiveContribution15rb &&
+ 							!bsdf.IsShadowCatcher()) {
+ 						RecordMNEE15rbEyeCoverage(mneeActiveResult15rb.vertexCount, pathInfo);
++						RecordMNEE15rbLTSupport(mneeActiveResult15rb, pathInfo, bsdf, maxPathDepth.depth);
+ 						RecordMNEE15rbEstimatorAudit(mneeActiveResult15rb, mneeSphereEndpoint15rb);
+ 						sampleResult->AddDirectLight(light->GetID(),
