@@ -1,0 +1,216 @@
+diff --git a/include/slg/engines/mnee/mnee_diagnostic15rb.h b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+index c7ba009..f4ad9bb 100644
+--- a/include/slg/engines/mnee/mnee_diagnostic15rb.h
++++ b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+@@ -40,10 +40,12 @@
+ #include <cstdio>
+ #include <iterator>
+ #include <limits>
++#include <mutex>
+ 
+ #include "luxrays/core/intersectiondevice.h"
+ #include "slg/bsdf/bsdf.h"
+ #include "slg/lights/light.h"
++#include "slg/lights/spherelight.h"
+ #include "slg/materials/glass.h"
+ #include "slg/scene/scene.h"
+ #include "slg/utils/pathvolumeinfo.h"
+@@ -823,13 +825,84 @@ static constexpr const char *LT_REPLAY_NAMES[] = {
+ };
+ static_assert(std::size(LT_REPLAY_NAMES) == LT_REPLAY_OUTCOME_COUNT, "Replay outcome names");
+ 
++enum LTReplayFactor : unsigned {
++	LT_EMIT_PICK, LT_EMIT_AREA, LT_EMIT_DIRECTION, LT_GLASS_MASS,
++	LT_EMIT_CHAIN, LT_MNEE_SELECTED_AREA, LT_FACTOR_COUNT
++};
++
++static constexpr const char *LT_FACTOR_NAMES[] = {
++	"emitLightPickMass", "emitPositionPdfA", "emitDirectionPdfW", "glassTransmissionMass",
++	"launchAndGlassDensity", "mneeSelectedEndpointPdfA"
++};
++static_assert(std::size(LT_FACTOR_NAMES) == LT_FACTOR_COUNT, "Replay factor names");
++
++struct LTReplayFactorStats {
++	double minimum = std::numeric_limits<double>::infinity();
++	double maximum = 0.;
++	double sum = 0.;
++
++	void Add(const double value) {
++		minimum = (value < minimum) ? value : minimum;
++		maximum = (value > maximum) ? value : maximum;
++		sum += value;
++	}
++};
++
+ struct LTReplayCounters {
+ 	std::atomic<unsigned> started{0};
+ 	std::array<std::atomic<unsigned>, LT_REPLAY_OUTCOME_COUNT> outcomes{};
++	std::mutex pdfMutex;
++	unsigned pdfValid = 0, pdfZeroEmitPick = 0, pdfInvalid = 0;
++	std::array<LTReplayFactorStats, LT_FACTOR_COUNT> pdfFactors{};
++	std::array<LTReplayFactorStats, MAX_VERTICES> interfaceMass{};
+ };
+ 
+ inline std::array<LTReplayCounters, MAX_VERTICES> ltReplayCounters;
+ 
++inline void RecordLTReplayPdfs(LTReplayCounters &counter, const unsigned vertexCount,
++		const float emitLightPickMass, const float radius, const float emissionCosine,
++		const double mneeSelectedEndpointPdfA,
++		const std::array<float, MAX_VERTICES> &nativeMass) {
++	constexpr double invPi = .31830988618379067154;
++	const double r = radius;
++	const double positionPdfA = (std::isfinite(r) && r > 0.) ? invPi / (4. * r * r) : 0.;
++	const double directionPdfW = emissionCosine * invPi;
++	double glassMass = 1.;
++	bool valid = emissionCosine <= 1.000001f &&
++		std::isfinite(emitLightPickMass) && emitLightPickMass >= 0.f && emitLightPickMass <= 1.f;
++	for (unsigned i = 0; i < vertexCount; ++i) {
++		valid &= nativeMass[i] > 0.f && nativeMass[i] <= 1.f;
++		glassMass *= nativeMass[i];
++	}
++	const double launchAndGlass = emitLightPickMass * positionPdfA * directionPdfW * glassMass;
++	const std::array<double, LT_FACTOR_COUNT> factors = {{
++		emitLightPickMass, positionPdfA, directionPdfW, glassMass,
++		launchAndGlass, mneeSelectedEndpointPdfA
++	}};
++	// A zero emission-selection mass is useful support information. All other
++	// factors must be positive, including the product when the light is selectable.
++	for (unsigned i = 0; i < LT_FACTOR_COUNT; ++i) {
++		const bool zeroAllowed = emitLightPickMass == 0.f &&
++			(i == LT_EMIT_PICK || i == LT_EMIT_CHAIN);
++		valid &= std::isfinite(factors[i]) &&
++			(factors[i] > 0. || (zeroAllowed && factors[i] == 0.));
++	}
++	std::lock_guard<std::mutex> lock(counter.pdfMutex);
++	if (!valid) {
++		++counter.pdfInvalid;
++		return;
++	}
++	if (emitLightPickMass == 0.f) {
++		++counter.pdfZeroEmitPick;
++		return;
++	}
++	++counter.pdfValid;
++	for (unsigned i = 0; i < LT_FACTOR_COUNT; ++i)
++		counter.pdfFactors[i].Add(factors[i]);
++	for (unsigned i = 0; i < vertexCount; ++i)
++		counter.interfaceMass[i].Add(nativeMass[i]);
++}
++
+ inline bool ClaimLTReplay(LTReplayCounters &counter) {
+ 	unsigned started = counter.started.load(std::memory_order_relaxed);
+ 	while (started < LT_REPLAY_BUDGET) {
+@@ -843,7 +916,8 @@ inline bool ClaimLTReplay(LTReplayCounters &counter) {
+ inline LTReplayOutcome ReplayLightChain(luxrays::IntersectionDevice *device,
+ 		SceneConstRef scene, const unsigned vertexCount, const Vertex *vertices,
+ 		const BSDF &receiver, const luxrays::Point &lightPoint,
+-		const float waveLength, const float time) {
++		const float waveLength, const float time,
++		std::array<float, MAX_VERTICES> &nativeMass) {
+ 	using namespace luxrays;
+ 	// Run() already has a spectral cursor save/restore scope. Selecting
+ 	// lane zero here reuses the wavelength of the solved path.
+@@ -908,6 +982,7 @@ inline LTReplayOutcome ReplayLightChain(luxrays::IntersectionDevice *device,
+ 				weight.Black() || weight.IsNaN() || weight.IsInf() ||
+ 				!(eventPdf > 0.f) || !std::isfinite(eventPdf))
+ 			return LT_REPLAY_TRANSMISSION;
++		nativeMass[vertexCount - remaining] = eventPdf;
+ 
+ 		const Point &nextTarget = (remaining > 1) ? vertices[remaining - 2].p : receiver.hitPoint.p;
+ 		Vector expectedDirection = nextTarget - bsdf.hitPoint.p;
+@@ -1317,6 +1392,7 @@ inline bool NewtonSolve(luxrays::IntersectionDevice *device, SceneConstRef scene
+ 
+ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
+ 		const PathVolumeInfo &pathVolume, const BSDF &receiverBsdf,
++		const SphereLight &sphereLight,
+ 		const luxrays::Ray &seedRay, const luxrays::Vector &lightNormal,
+ 		const float lightCos, const float directPdfA,
+ 		const bool lightSurfaceValid, const float waveLength,
+@@ -1458,8 +1534,19 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
+ 									activeResult->solvedEmissionCos > 0.f) {
+ 								auto &replay = ltReplayCounters[result.vertexCount - 1u];
+ 								if (ClaimLTReplay(replay)) {
++									std::array<float, MAX_VERTICES> nativeMass{};
+ 									const auto outcome = ReplayLightChain(device, scene, result.vertexCount,
+-										vertices.data(), receiverBsdf, lightPoint, waveLength, seedRay.time);
++										vertices.data(), receiverBsdf, lightPoint, waveLength, seedRay.time,
++										nativeMass);
++									if (outcome == LT_REPLAY_MATCH) {
++										const auto &hit = receiverBsdf.hitPoint;
++										const float emitPickMass = scene.GetLightSources().GetEmitLightStrategy()
++											.SampleLightPdf(sphereLight, hit.p, hit.geometryN, receiverBsdf.IsVolume());
++										RecordLTReplayPdfs(replay, result.vertexCount, emitPickMass,
++											sphereLight.radius, activeResult->solvedEmissionCos,
++											static_cast<double>(lightPdf) * ACTIVE_SELECTION_PROBABILITY,
++											nativeMass);
++									}
+ 									replay.outcomes[outcome].fetch_add(1u, std::memory_order_relaxed);
+ 								}
+ 							}
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+index d01f2ba..40338e0 100644
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1913,6 +1913,10 @@ void PathTracer::ResetMNEEDiagnostic15rb() const {
+ 		replay.started.store(0u, std::memory_order_relaxed);
+ 		for (auto &count : replay.outcomes)
+ 			count.store(0u, std::memory_order_relaxed);
++		std::lock_guard<std::mutex> lock(replay.pdfMutex);
++		replay.pdfValid = replay.pdfZeroEmitPick = replay.pdfInvalid = 0;
++		replay.pdfFactors = {};
++		replay.interfaceMass = {};
+ 	}
+ 	auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+ 	sphereEndpoints.corrected.store(0ull, std::memory_order_relaxed);
+@@ -1947,7 +1951,7 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 		static_cast<double>(mnee15rb::finalResidualNanoSum.load(std::memory_order_relaxed)) /
+ 		(1.e9 * solverRuns) : 0.;
+ 	const auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+-	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r18 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u replayBudgetPerLength=%u replayMode=NATIVE_GLASS_FORCED_TRANSMISSION\n",
++	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r19 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u replayBudgetPerLength=%u replayMode=NATIVE_GLASS_FORCED_TRANSMISSION\n",
+ 		static_cast<unsigned>(hybridBackForwardEnable),
+ 		static_cast<unsigned>(!hybridBackForwardEnable && !photonGICache),
+ 		static_cast<unsigned>(bool(photonGICache)), mnee15rb::LT_REPLAY_BUDGET);
+@@ -1973,7 +1977,7 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 		fprintf(f, "phase15rb LT_SUPPORT_ACCOUNTING glassVertices=%u checked=%llu eyeContributed=%llu accountingPass=%u\n",
+ 			i + 1u, supportTotal, eyeContributed,
+ 			static_cast<unsigned>(supportTotal == eyeContributed));
+-		const auto &replay = mnee15rb::ltReplayCounters[i];
++		auto &replay = mnee15rb::ltReplayCounters[i];
+ 		const auto started = replay.started.load(std::memory_order_relaxed);
+ 		const auto eligible = counts.ltSupport[static_cast<unsigned>(MNEE15rbLTSupport::Candidate)]
+ 			.load(std::memory_order_relaxed);
+@@ -1989,6 +1993,24 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 			i + 1u, eligible, started, completed,
+ 			static_cast<unsigned>(started == completed && started <= eligible &&
+ 				started <= mnee15rb::LT_REPLAY_BUDGET));
++		const auto matched = replay.outcomes[mnee15rb::LT_REPLAY_MATCH].load(std::memory_order_relaxed);
++		std::lock_guard<std::mutex> pdfLock(replay.pdfMutex);
++		fprintf(f, "phase15rb LT_REPLAY_PDF_ACCOUNTING glassVertices=%u matched=%u valid=%u zeroEmitPick=%u invalid=%u accountingPass=%u\n",
++			i + 1u, matched, replay.pdfValid, replay.pdfZeroEmitPick, replay.pdfInvalid,
++			static_cast<unsigned>(matched == replay.pdfValid + replay.pdfZeroEmitPick + replay.pdfInvalid));
++		if (replay.pdfValid == 0)
++			continue;
++		for (unsigned factor = 0; factor < replay.pdfFactors.size(); ++factor) {
++			const auto &stats = replay.pdfFactors[factor];
++			fprintf(f, "phase15rb LT_REPLAY_PDF_SUMMARY glassVertices=%u factor=%s min=%.12g mean=%.12g max=%.12g\n",
++				i + 1u, mnee15rb::LT_FACTOR_NAMES[factor], stats.minimum,
++				stats.sum / replay.pdfValid, stats.maximum);
++		}
++		for (unsigned j = 0; j <= i; ++j) {
++			const auto &stats = replay.interfaceMass[j];
++			fprintf(f, "phase15rb LT_REPLAY_INTERFACE_PDF glassVertices=%u interfaceFromLight=%u min=%.12g mean=%.12g max=%.12g\n",
++				i + 1u, j + 1u, stats.minimum, stats.sum / replay.pdfValid, stats.maximum);
++		}
+ 	}
+ 	fprintf(f, "phase15rb SPHERE_ENDPOINT_SUMMARY corrected=%llu rejected=%llu pointApproximationSkipped=%llu pdfRaised1000x=%llu\n",
+ 		sphereEndpoints.corrected.load(std::memory_order_relaxed),
+@@ -2494,7 +2516,7 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
+ 										}
+ 										counters.corrected.fetch_add(1ull, std::memory_order_relaxed);
+ 										mneeActiveContribution15rb = mnee15rb::Run(
+-											device, scene, pathInfo.volume, bsdf,
++											device, scene, pathInfo.volume, bsdf, sphereLight,
+ 											correctedSeedRay, sphere.normal,
+ 											static_cast<float>(sphere.referenceCos), correctedPdfA,
+ 											true, GetMLHeroWaveLengthAt(0u), u3, directPdfW,
