@@ -1,0 +1,140 @@
+diff --git a/include/slg/engines/mnee/mnee_diagnostic15rb.h b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+index 60b09bb..ad3e0a5 100644
+--- a/include/slg/engines/mnee/mnee_diagnostic15rb.h
++++ b/include/slg/engines/mnee/mnee_diagnostic15rb.h
+@@ -815,13 +815,13 @@ enum LTReplayOutcome : unsigned {
+ 	LT_REPLAY_MATCH, LT_REPLAY_WAVELENGTH, LT_REPLAY_INVALID_SEGMENT,
+ 	LT_REPLAY_MISS, LT_REPLAY_WRONG_SURFACE, LT_REPLAY_POSITION,
+ 	LT_REPLAY_BLOCKED_TRANSPARENCY, LT_REPLAY_TRANSMISSION,
+-	LT_REPLAY_DIRECTION, LT_REPLAY_RECEIVER, LT_REPLAY_OUTCOME_COUNT
++	LT_REPLAY_DIRECTION, LT_REPLAY_RECEIVER, LT_REPLAY_TRIANGLE_CHANGED, LT_REPLAY_OUTCOME_COUNT
+ };
+ 
+ static constexpr unsigned LT_REPLAY_BUDGET = 1024u;
+ static constexpr const char *LT_REPLAY_NAMES[] = {
+ 	"match", "wavelength", "invalidSegment", "miss", "wrongSurface", "position",
+-	"shadowTransparency", "transmission", "direction", "receiver"
++	"shadowTransparency", "transmission", "direction", "receiver", "triangleChanged"
+ };
+ static_assert(std::size(LT_REPLAY_NAMES) == LT_REPLAY_OUTCOME_COUNT, "Replay outcome names");
+ 
+@@ -861,10 +861,17 @@ static constexpr const char *LT_JACOBIAN_NAMES[] = {
+ };
+ static_assert(std::size(LT_JACOBIAN_NAMES) == LT_JACOBIAN_STATUS_COUNT, "Jacobian outcome names");
+ 
++// Replay outcomes describe trace failures. Launch hemisphere failures happen
++// before replay, so give them their own bin.
++static constexpr unsigned LT_JACOBIAN_EMITTER_HEMISPHERE = LT_REPLAY_OUTCOME_COUNT;
++static constexpr unsigned LT_JACOBIAN_PROBE_REASON_COUNT = LT_JACOBIAN_EMITTER_HEMISPHERE + 1u;
++
+ struct LTJacobianResult {
+ 	LTJacobianStatus status = LT_JACOBIAN_PROBE_FAILED;
+ 	double areaPerSolidAngle = 0.;
+ 	double relativeStepError = 0.;
++	unsigned failedProbeReason = LT_JACOBIAN_EMITTER_HEMISPHERE;
++	unsigned segmentFromLight = 0;
+ };
+ 
+ struct LTReplayGeometry {
+@@ -875,6 +882,7 @@ struct LTReplayGeometry {
+ struct LTReplayProbe {
+ 	luxrays::Vector launchDirection;
+ 	luxrays::Point receiverPoint;
++	unsigned segmentFromLight = 0;
+ };
+ 
+ struct LTReplayCounters {
+@@ -886,6 +894,10 @@ struct LTReplayCounters {
+ 	std::array<LTReplayFactorStats, MAX_VERTICES> interfaceMass{};
+ 	std::atomic<unsigned> jacobianStarted{0};
+ 	std::array<unsigned, LT_JACOBIAN_STATUS_COUNT> jacobianOutcomes{};
++	// Segment 0 denotes launch, then 1 through vertexCount + 1 trace toward
++	// the glass interfaces and finally the receiver.
++	std::array<std::array<unsigned, LT_JACOBIAN_PROBE_REASON_COUNT>,
++		MAX_VERTICES + 2> jacobianProbeFailures{};
+ 	LTReplayFactorStats jacobianAreaPerW, jacobianStepError, ltEndpointPdfAA;
+ 	unsigned ltEndpointPdfSamples = 0;
+ };
+@@ -923,6 +935,8 @@ inline void RecordLTReplayPdfs(LTReplayCounters &counter, const unsigned vertexC
+ 	std::lock_guard<std::mutex> lock(counter.pdfMutex);
+ 	if (jacobian) {
+ 		++counter.jacobianOutcomes[jacobian->status];
++		if (jacobian->status == LT_JACOBIAN_PROBE_FAILED)
++			++counter.jacobianProbeFailures[jacobian->segmentFromLight][jacobian->failedProbeReason];
+ 		if (jacobian->status == LT_JACOBIAN_OK) {
+ 			counter.jacobianAreaPerW.Add(jacobian->areaPerSolidAngle);
+ 			counter.jacobianStepError.Add(jacobian->relativeStepError);
+@@ -983,6 +997,9 @@ inline LTReplayOutcome ReplayLightChain(luxrays::IntersectionDevice *device,
+ 	// Trace the sampled transmission direction from each actual hit. The
+ 	// expected vertices are references only and never steer later rays.
+ 	for (unsigned remaining = vertexCount; ; --remaining) {
++		const unsigned pathIndex = vertexCount - remaining;
++		if (probe)
++			probe->segmentFromLight = pathIndex + 1u;
+ 		const Point &target = remaining ? vertices[remaining - 1].p : receiver.hitPoint.p;
+ 		const float distance = (target - origin).Length();
+ 		if (!std::isfinite(distance) || distance < MIN_DISTANCE || !Finite(direction))
+@@ -1004,10 +1021,9 @@ inline LTReplayOutcome ReplayLightChain(luxrays::IntersectionDevice *device,
+ 				hit.meshIndex != vertices[remaining - 1].meshIndex :
+ 				&bsdf.GetSceneObject() != &receiver.GetSceneObject()))
+ 			return LT_REPLAY_WRONG_SURFACE;
+-		const unsigned pathIndex = vertexCount - remaining;
+ 		if (probe) {
+ 			if (hit.triangleIndex != geometry.triangles[pathIndex])
+-				return LT_REPLAY_WRONG_SURFACE;
++				return LT_REPLAY_TRIANGLE_CHANGED;
+ 		} else {
+ 			const float positionError = (bsdf.hitPoint.p - target).Length();
+ 			if (!std::isfinite(positionError) || positionError > tolerance)
+@@ -1097,9 +1113,10 @@ inline LTJacobianResult AuditLTReplayJacobian(luxrays::IntersectionDevice *devic
+ 			if (!(Dot(lightNormal, probe.launchDirection) > 0.f))
+ 				return {};
+ 			std::array<float, MAX_VERTICES> nativeMass{};
+-			if (ReplayLightChain(device, scene, vertexCount, vertices, receiver, lightPoint,
+-					waveLength, time, nativeMass, geometry, &probe) != LT_REPLAY_MATCH)
+-				return {};
++			const auto outcome = ReplayLightChain(device, scene, vertexCount, vertices,
++				receiver, lightPoint, waveLength, time, nativeMass, geometry, &probe);
++			if (outcome != LT_REPLAY_MATCH)
++				return {LT_JACOBIAN_PROBE_FAILED, 0., 0., outcome, probe.segmentFromLight};
+ 			points[i] = probe.receiverPoint;
+ 		}
+ 		signedArea[scale] = LTReceiverAreaDerivative(points, geometry.receiverNormal, step);
+diff --git a/src/slg/engines/pathtracer.cpp b/src/slg/engines/pathtracer.cpp
+index 9d03a4f..c09c0e9 100644
+--- a/src/slg/engines/pathtracer.cpp
++++ b/src/slg/engines/pathtracer.cpp
+@@ -1957,7 +1957,7 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 		static_cast<double>(mnee15rb::finalResidualNanoSum.load(std::memory_order_relaxed)) /
+ 		(1.e9 * solverRuns) : 0.;
+ 	const auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+-	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r20 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u replayBudgetPerLength=%u replayMode=NATIVE_GLASS_FORCED_TRANSMISSION\n",
++	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r21 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u replayBudgetPerLength=%u replayMode=NATIVE_GLASS_FORCED_TRANSMISSION\n",
+ 		static_cast<unsigned>(hybridBackForwardEnable),
+ 		static_cast<unsigned>(!hybridBackForwardEnable && !photonGICache),
+ 		static_cast<unsigned>(bool(photonGICache)), mnee15rb::LT_REPLAY_BUDGET);
+@@ -2013,6 +2013,24 @@ void PathTracer::LogMNEEDiagnostic15rb() const {
+ 				fprintf(f, "phase15rb LT_JACOBIAN_OUTCOME glassVertices=%u outcome=%s count=%u\n",
+ 					i + 1u, mnee15rb::LT_JACOBIAN_NAMES[outcome], n);
+ 		}
++		unsigned probeFailures = 0;
++		for (unsigned segment = 0; segment < replay.jacobianProbeFailures.size(); ++segment) {
++			const auto &failures = replay.jacobianProbeFailures[segment];
++			for (unsigned reason = 0; reason < failures.size(); ++reason) {
++				const unsigned count = failures[reason];
++				if (!count)
++					continue;
++				probeFailures += count;
++				const char *name = reason == mnee15rb::LT_JACOBIAN_EMITTER_HEMISPHERE ?
++					"emitterHemisphere" : mnee15rb::LT_REPLAY_NAMES[reason];
++				fprintf(f, "phase15rb LT_JACOBIAN_PROBE_FAILURE glassVertices=%u segmentFromLight=%u reason=%s count=%u\n",
++					i + 1u, segment, name, count);
++			}
++		}
++		const unsigned expectedProbeFailures = replay.jacobianOutcomes[mnee15rb::LT_JACOBIAN_PROBE_FAILED];
++		fprintf(f, "phase15rb LT_JACOBIAN_PROBE_ACCOUNTING glassVertices=%u probeFailed=%u classified=%u accountingPass=%u\n",
++			i + 1u, expectedProbeFailures, probeFailures,
++			static_cast<unsigned>(probeFailures == expectedProbeFailures));
+ 		const unsigned jacValid = replay.jacobianOutcomes[mnee15rb::LT_JACOBIAN_OK];
+ 		fprintf(f, "phase15rb LT_JACOBIAN_ACCOUNTING glassVertices=%u matched=%u started=%u completed=%u valid=%u convertedPdfSamples=%u coarseStep=%.9g relativeTolerance=%.9g accountingPass=%u\n",
+ 			i + 1u, matched, jacStarted, jacCompleted, jacValid, replay.ltEndpointPdfSamples,
