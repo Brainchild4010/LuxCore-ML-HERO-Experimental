@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <mutex>
 #include <memory>
+#include <optional>
 // 15fh BEGIN diagnostic-only
 #include "slg/engines/mlhero_diagnostics15fh.h"
 #include "slg/lights/trianglelight.h"
@@ -2286,6 +2287,29 @@ struct MNEE15rbMeshFilmConnection {
 	float unweightedFactor = 0.f;
 };
 
+struct MNEE15rbNativeMeshFallback {
+	struct GlassHit {
+		unsigned mesh, triangle;
+		Point point;
+		Vector normal;
+		bool entering;
+	};
+
+	const char *reason = "weightRoundedToOne";
+	const char *topologyCheck = nullptr;
+	unsigned seedGlassCount = 0;
+	std::array<GlassHit, mnee15rb::MAX_VERTICES> seedGlass{};
+	std::array<GlassHit, 2> nativeGlass{};
+	unsigned pixelX = 0, pixelY = 0;
+	unsigned mesh = 0, triangle = 0;
+	unsigned tracedMesh = NULL_INDEX, tracedTriangle = NULL_INDEX;
+	float lightPickPdf = 0.f, contributionY = 0.f, wavelengthNm = 0.f;
+	float positionError = 0.f, positionTolerance = 0.f;
+};
+
+static std::array<MNEE15rbNativeMeshFallback, 64> mnee15rbNativeMeshFallbacks;
+static std::atomic<unsigned long long> mnee15rbNativeMeshFallbackCount{0};
+
 struct MNEE15rbMeshFilmCounters {
 	std::atomic<unsigned long long> selected{0}, added{0}, nativeEligible{0}, nativeWeighted{0};
 };
@@ -2331,32 +2355,40 @@ static bool MNEE15rbMeshFilmGlass(const GlassMaterial &glass, const HitPoint &hi
 static bool SolveMNEE15rbMeshFilm(IntersectionDevice *device, SceneConstRef scene,
 		const BSDF &receiver, const TriangleLight &light, const Point &endpoint,
 		const Normal &lightNormal, const float b1, const float b2, const float time,
-		const float lightPickPdf, MNEE15rbMeshFilmConnection &solution) {
+		const float lightPickPdf, MNEE15rbMeshFilmConnection &solution,
+		MNEE15rbNativeMeshFallback *diagnostic = nullptr) {
+	const auto reject = [diagnostic](const char *reason) {
+		if (diagnostic)
+			diagnostic->reason = reason;
+		return false;
+	};
 	const auto &material = light.sceneObject->GetMaterial();
 	if (!light.IsDirectLightSamplingEnabled() || !light.IsVisibleIndirectSpecular() ||
 			material.GetEmissionFunc() || !MNEE15rbConstantTexture(material.GetEmitTexture()) ||
-			!(lightPickPdf > 0.f) || !MNEE15rbMeshFilmMatte(receiver))
-		return false;
+			!MNEE15rbMeshFilmMatte(receiver))
+		return reject("emitterOrReceiverUnsupported");
+	if (!(lightPickPdf > 0.f))
+		return reject("lightPickPdfNotPositive");
 	const Point &start = receiver.hitPoint.p;
 	const Vector delta = endpoint - start;
 	const float lightDistance = delta.Length();
 	if (!std::isfinite(lightDistance) || lightDistance <= mnee15rb::MIN_DISTANCE)
-		return false;
+		return reject("endpointDistance");
 	const Vector direct = delta / lightDistance;
 	const float emissionMin = material.GetEmittedCosThetaMax() + DEFAULT_COS_EPSILON_STATIC;
 	if (Dot(lightNormal, -direct) < emissionMin)
-		return false;
+		return reject("seedEmissionCosine");
 
 	const Point origin = receiver.GetRayOrigin(direct);
 	const Vector offset = endpoint + Vector(lightNormal * MachineEpsilon::E(endpoint)) - origin;
 	const float offsetDistance = offset.Length();
 	if (!std::isfinite(offsetDistance) || offsetDistance <= mnee15rb::MIN_DISTANCE)
-		return false;
+		return reject("seedDistance");
 	const Ray seed(origin, offset / offsetDistance, 0.f, offsetDistance, time);
 	BSDFEvent event;
 	float receiverPdfW = 0.f;
 	if (receiver.Evaluate(seed.d, &event, &receiverPdfW).Black())
-		return false;
+		return reject("seedReceiverBsdf");
 
 	struct SpectralScope {
 		SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
@@ -2366,91 +2398,138 @@ static bool SolveMNEE15rbMeshFilm(IntersectionDevice *device, SceneConstRef scen
 	PathVolumeInfo volume;
 	auto &glass = solution.glass;
 	mnee15rb::Result result;
-	if (!mnee15rb::BuildSeed(device, scene, volume, seed, wavelength, glass.data(), &result) ||
-			result.vertexCount != 2u || glass[0].meshIndex != glass[1].meshIndex ||
-			glass[0].glassMaterial != glass[1].glassMaterial ||
-			!glass[0].materialHitPoint.intoObject || glass[1].materialHitPoint.intoObject ||
-			Dot(glass[0].ng, glass[1].ng) > -1.f + 1e-5f ||
-			!MNEE15rbMeshFilmGlass(*glass[0].glassMaterial, glass[0].materialHitPoint) ||
+	if (!mnee15rb::BuildSeed(device, scene, volume, seed, wavelength, glass.data(), &result))
+		return reject("seedTrace");
+	const char *topologyCheck = nullptr;
+	if (result.vertexCount != 2u)
+		topologyCheck = "vertexCount";
+	else if (glass[0].meshIndex != glass[1].meshIndex)
+		topologyCheck = "differentMeshes";
+	else if (glass[0].glassMaterial != glass[1].glassMaterial)
+		topologyCheck = "differentMaterials";
+	else if (!glass[0].materialHitPoint.intoObject || glass[1].materialHitPoint.intoObject)
+		topologyCheck = "entryExitOrder";
+	else if (Dot(glass[0].ng, glass[1].ng) > -1.f + 1e-5f)
+		topologyCheck = "nonParallelNormals";
+	else if (!MNEE15rbMeshFilmGlass(*glass[0].glassMaterial, glass[0].materialHitPoint) ||
 			!MNEE15rbMeshFilmGlass(*glass[1].glassMaterial, glass[1].materialHitPoint))
-		return false;
+		topologyCheck = "unsupportedGlass";
+	if (topologyCheck) {
+		if (diagnostic) {
+			diagnostic->topologyCheck = topologyCheck;
+			diagnostic->seedGlassCount = result.vertexCount;
+			for (unsigned i = 0; i < result.vertexCount; ++i) {
+				const auto &v = glass[i];
+				diagnostic->seedGlass[i] = {v.meshIndex, v.triangleIndex, v.p, v.ng,
+					v.materialHitPoint.intoObject};
+			}
+		}
+		return reject("seedGlassTopology");
+	}
 	const Vector entryNormal = glass[0].ng, exitNormal = glass[1].ng;
 	if (!mnee15rb::NewtonSolve(device, scene, volume, receiver, endpoint, time, glass.data(),
-			&result, wavelength, nullptr, MNEE15rbTriangleEndpointAudit::strictThreshold, false) ||
-			Dot(entryNormal, glass[0].ng) < 1.f - 1e-5f || Dot(exitNormal, glass[1].ng) < 1.f - 1e-5f)
-		return false;
+			&result, wavelength, nullptr, MNEE15rbTriangleEndpointAudit::strictThreshold, false))
+		return reject("newtonSolve");
+	if (Dot(entryNormal, glass[0].ng) < 1.f - 1e-5f || Dot(exitNormal, glass[1].ng) < 1.f - 1e-5f)
+		return reject("solvedGlassNormals");
 
 	const auto toGlass = Normalize(glass[1].p - endpoint);
 	if (Dot(lightNormal, toGlass) < emissionMin)
-		return false;
+		return reject("solvedEmissionCosine");
 	const float finalDistance = (endpoint - glass[1].p).Length();
 	const float finalTolerance = mnee15rb::SegmentTolerance(glass[1].p, endpoint, finalDistance);
 	Ray lightRay(glass[1].p, -toGlass);
 	lightRay.time = time;
 	lightRay.maxt = finalDistance + finalTolerance;
 	RayHit lightRayHit;
-	if (!device->TraceRay(&lightRay, &lightRayHit) || lightRayHit.meshIndex != light.meshIndex ||
-			lightRayHit.triangleIndex != light.triangleIndex || fabsf(lightRayHit.t - finalDistance) > finalTolerance)
-		return false;
+	if (!device->TraceRay(&lightRay, &lightRayHit))
+		return reject("emitterRayMiss");
+	const float finalError = fabsf(lightRayHit.t - finalDistance);
+	if (lightRayHit.meshIndex != light.meshIndex || lightRayHit.triangleIndex != light.triangleIndex ||
+			finalError > finalTolerance) {
+		if (diagnostic) {
+			diagnostic->tracedMesh = lightRayHit.meshIndex;
+			diagnostic->tracedTriangle = lightRayHit.triangleIndex;
+			diagnostic->positionError = finalError;
+			diagnostic->positionTolerance = finalTolerance;
+		}
+		return reject(lightRayHit.meshIndex != light.meshIndex ? "emitterMeshMismatch" :
+			lightRayHit.triangleIndex != light.triangleIndex ? "emitterTriangleMismatch" : "emitterDistanceMismatch");
+	}
 	HitPoint lightHit{};
 	light.sceneObject->GetExtMesh().GetLocal2World(time, lightHit.localToWorld);
 	lightHit.Init(false, false, scene, light.meshIndex, light.triangleIndex, endpoint, toGlass, b1, b2, .5f);
 	if (!MNEE15rbMeshFilmOpaque(material, lightHit))
-		return false;
+		return reject("emitterOpacity");
 	float trianglePdfA = 0.f;
 	solution.lightRadiance = light.GetRadiance(lightHit, &trianglePdfA);
 	if (solution.lightRadiance.Black() || solution.lightRadiance.IsNaN() ||
 			solution.lightRadiance.IsInf() || !(trianglePdfA > 0.f))
-		return false;
+		return reject("emitterRadianceOrPdf");
 
 	const auto toEntry = Normalize(glass[0].p - start);
 	const Spectrum receiverEval = receiver.Evaluate(toEntry, &event, &receiverPdfW);
 	if (event != (DIFFUSE | REFLECT) || receiverEval.Black() || receiverEval.IsNaN() ||
 			receiverEval.IsInf() || !(receiverPdfW > 0.f))
-		return false;
+		return reject("solvedReceiverBsdf");
 	Spectrum transmission;
 	std::array<mnee15rb::GlassInterfaceAudit, mnee15rb::MAX_VERTICES> interfaces;
 	if (!mnee15rb::AuditSolutionPath(device, 2u, glass.data(), start, endpoint, wavelength,
 			time, &transmission, &interfaces, false) || !MLHeroPathIsScalarSpectrum15ev(transmission, 0.f))
-		return false;
+		return reject("glassSegmentAudit");
 
 	float dx1DxLight, dhDx, geometry;
 	if (mnee15rb::ComputeTransferDiagnostics(2u, glass.data(), start, endpoint, Vector(lightNormal),
 			true, &dx1DxLight, &dhDx, &geometry) != mnee15rb::TRANSFER_OK || !(geometry > 0.f))
-		return false;
+		return reject("transferJacobian");
 	solution.nativePdfA = static_cast<double>(receiverPdfW) * interfaces[0].nativeEventMass *
 		interfaces[1].nativeEventMass * geometry;
 	solution.meshPdfA = static_cast<double>(lightPickPdf) * trianglePdfA * MNEE_MESH_FILM_SELECTION15rb;
 	solution.unweightedFactor = receiverEval.c[0] * transmission.c[0] * geometry / solution.meshPdfA;
-	return solution.nativePdfA > 0. && std::isfinite(solution.nativePdfA) &&
-		solution.meshPdfA > 0. && std::isfinite(solution.meshPdfA) &&
-		solution.unweightedFactor > 0.f && std::isfinite(solution.unweightedFactor);
+	if (solution.nativePdfA > 0. && std::isfinite(solution.nativePdfA) &&
+			solution.meshPdfA > 0. && std::isfinite(solution.meshPdfA) &&
+			solution.unweightedFactor > 0.f && std::isfinite(solution.unweightedFactor))
+		return true;
+	return reject("invalidPdfOrFactor");
 }
 
 static double MNEE15rbNativeMeshFilmWeight(IntersectionDevice *device, SceneConstRef scene,
-		const MNEE15rbNativeMeshPrefix &prefix, const BSDF &emitter, const TriangleLight &light) {
+		const MNEE15rbNativeMeshPrefix &prefix, const BSDF &emitter, const TriangleLight &light,
+		MNEE15rbNativeMeshFallback *diagnostic) {
 	PathVolumeInfo volume;
 	const BSDF receiver(false, false, scene, prefix.receiverRay, prefix.receiverHit,
 		prefix.receiverPassThrough, &volume);
 	if ((receiver.hitPoint.p - prefix.receiver).LengthSquared() >
-			Sqr(MachineEpsilon::E(prefix.receiver)))
+			Sqr(MachineEpsilon::E(prefix.receiver))) {
+		if (diagnostic)
+			diagnostic->reason = "receiverPositionMismatch";
 		return 1.;
+	}
 	const auto &source = emitter.hitPoint;
 	const float pickPdf = scene.GetLightSources().GetIlluminateLightStrategy().SampleLightPdf(
 		light, prefix.receiver, prefix.receiverSamplingNormal, false);
+	if (diagnostic)
+		diagnostic->lightPickPdf = pickPdf;
 	MNEE15rbMeshFilmConnection candidate;
 	if (!SolveMNEE15rbMeshFilm(device, scene, receiver, light, source.p, source.geometryN,
-			source.triangleBariCoord1, source.triangleBariCoord2, prefix.receiverRay.time, pickPdf, candidate))
+			source.triangleBariCoord1, source.triangleBariCoord2, prefix.receiverRay.time, pickPdf, candidate, diagnostic))
 		return 1.;
 	Point previous = prefix.receiver;
 	for (unsigned i = 0; i < prefix.glass.size(); ++i) {
 		const auto &native = prefix.glass[i];
 		const Point point = native.ray(native.hit.t);
 		const float tolerance = mnee15rb::SegmentTolerance(previous, point, (point - previous).Length());
+		const float errorSquared = (candidate.glass[i].p - point).LengthSquared();
 		if (candidate.glass[i].meshIndex != native.hit.meshIndex ||
 				Dot(candidate.glass[i].ng, native.geometryNormal) < 1.f - 1e-5f ||
-				(candidate.glass[i].p - point).LengthSquared() > tolerance * tolerance)
+				errorSquared > tolerance * tolerance) {
+			if (diagnostic) {
+				diagnostic->reason = "nativeGlassMismatch";
+				diagnostic->positionError = sqrtf(errorSquared);
+				diagnostic->positionTolerance = tolerance;
+			}
 			return 1.;
+		}
 		previous = point;
 	}
 	return MNEE15rbPowerWeight(candidate.nativePdfA, candidate.meshPdfA);
@@ -3160,6 +3239,7 @@ void PathTracer::ResetMNEEDiagnostic15rb() const {
 		meshFilm.nativeEligible.store(0, std::memory_order_relaxed);
 		meshFilm.nativeWeighted.store(0, std::memory_order_relaxed);
 	}
+	mnee15rbNativeMeshFallbackCount.store(0, std::memory_order_relaxed);
 	mnee15rbNativeMeshHits.hits.store(0, std::memory_order_relaxed);
 	mnee15rbNativeMeshHits.maxContributionY.store(0.f, std::memory_order_relaxed);
 	mnee15rbNativeMeshHits.samples.fill(MNEE15rbNativeMeshAudit::Sample());
@@ -3551,6 +3631,36 @@ void PathTracer::LogMNEEDiagnostic15rb(FilmConstRef film) const {
 		throughGlass.selected.load(std::memory_order_relaxed), throughGlass.added.load(std::memory_order_relaxed),
 		throughGlass.nativeEligible.load(std::memory_order_relaxed),
 		throughGlass.nativeWeighted.load(std::memory_order_relaxed));
+	const auto fallbackCount = mnee15rbNativeMeshFallbackCount.load(std::memory_order_relaxed);
+	const auto loggedFallbackCount = std::min<unsigned long long>(fallbackCount, mnee15rbNativeMeshFallbacks.size());
+	fprintf(f, "phase15rb MNEE_MESH_FILM_THROUGH_GLASS_FALLBACK_SUMMARY total=%llu logged=%llu\n",
+		fallbackCount, loggedFallbackCount);
+	for (unsigned long long i = 0; i < loggedFallbackCount; ++i) {
+		const auto &hit = mnee15rbNativeMeshFallbacks[i];
+		fprintf(f, "phase15rb MNEE_MESH_FILM_THROUGH_GLASS_FALLBACK reason=%s pixel=(%u,%u) "
+			"mesh=%u triangle=%u tracedMesh=%u tracedTriangle=%u lightPickPdf=%.9g "
+			"positionError=%.9g positionTolerance=%.9g wavelengthNm=%.9g contributionY=%.9g\n",
+			hit.reason, hit.pixelX, hit.pixelY, hit.mesh, hit.triangle, hit.tracedMesh,
+			hit.tracedTriangle, hit.lightPickPdf, hit.positionError, hit.positionTolerance,
+			hit.wavelengthNm, hit.contributionY);
+		if (hit.topologyCheck) {
+			fprintf(f, "phase15rb MNEE_MESH_FILM_THROUGH_GLASS_SEED_TOPOLOGY pixel=(%u,%u) check=%s seedCount=%u\n",
+				hit.pixelX, hit.pixelY, hit.topologyCheck, hit.seedGlassCount);
+			const auto logGlass = [&](const char *path, const unsigned index,
+					const MNEE15rbNativeMeshFallback::GlassHit &glassHit) {
+				fprintf(f, "phase15rb MNEE_MESH_FILM_THROUGH_GLASS_INTERFACE pixel=(%u,%u) "
+					"path=%s index=%u mesh=%u triangle=%u entering=%u "
+					"point=(%.9g,%.9g,%.9g) normal=(%.9g,%.9g,%.9g)\n",
+					hit.pixelX, hit.pixelY, path, index, glassHit.mesh, glassHit.triangle,
+					glassHit.entering ? 1u : 0u, glassHit.point.x, glassHit.point.y, glassHit.point.z,
+					glassHit.normal.x, glassHit.normal.y, glassHit.normal.z);
+			};
+			for (unsigned j = 0; j < hit.seedGlassCount; ++j)
+				logGlass("seed", j, hit.seedGlass[j]);
+			for (unsigned j = 0; j < hit.nativeGlass.size(); ++j)
+				logGlass("native", j, hit.nativeGlass[j]);
+		}
+	}
 	if (!hybridBackForwardEnable) {
 		const auto *subRegion = film.GetSubRegion();
 		const auto logLinearRegion = [&](const char *name, const double minX, const double maxX,
@@ -5032,6 +5142,7 @@ void PathTracer::DirectHitFiniteLight(IntersectionDevice *device, SceneConstRef 
 		} else
 			weight = 1.f;
 
+        std::optional<MNEE15rbNativeMeshFallback> fallback;
         if (nativeMeshPrefix && nativeMeshPrefix->filmEligible &&
                 lightSource->GetType() == TYPE_TRIANGLE && (pathInfo.lastBSDFEvent & SPECULAR) &&
                 mlHeroContinuation15ev.active && mlHeroContinuation15ev.valid &&
@@ -5039,8 +5150,14 @@ void PathTracer::DirectHitFiniteLight(IntersectionDevice *device, SceneConstRef 
             auto &meshFilm = mnee15rbMeshFilmCounters[nativeMeshPrefix->receiverDepth == 2u];
             if (mlHeroMNEEDiagnostic15rb)
                 meshFilm.nativeEligible.fetch_add(1, std::memory_order_relaxed);
+            const auto &triangle = static_cast<const TriangleLight &>(*lightSource);
+            if (mlHeroMNEEDiagnostic15rb && nativeMeshPrefix->receiverDepth == 2u) {
+                fallback.emplace();
+                fallback->mesh = triangle.meshIndex;
+                fallback->triangle = triangle.triangleIndex;
+            }
             weight = MNEE15rbNativeMeshFilmWeight(device, scene, *nativeMeshPrefix, bsdf,
-                static_cast<const TriangleLight &>(*lightSource));
+                triangle, fallback ? &*fallback : nullptr);
             if (weight < 1.f && mlHeroMNEEDiagnostic15rb)
                 meshFilm.nativeWeighted.fetch_add(1, std::memory_order_relaxed);
         }
@@ -5075,6 +5192,23 @@ void PathTracer::DirectHitFiniteLight(IntersectionDevice *device, SceneConstRef 
             sampleResult->AddEmission(bsdf.GetLightID(), pathThroughput, weight * emittedRadiance);
         const Spectrum &contribution = useContinuation15ev ? continuationContribution15ev :
             (usePacketContribution15ev ? packetContribution15ev : classicContribution15ev);
+        if (fallback && weight == 1.f) {
+            const auto index = mnee15rbNativeMeshFallbackCount.fetch_add(1, std::memory_order_relaxed);
+            if (index < mnee15rbNativeMeshFallbacks.size()) {
+                fallback->pixelX = sampleResult->pixelX;
+                fallback->pixelY = sampleResult->pixelY;
+                fallback->wavelengthNm = GetMLHeroWaveLengthAt(0u);
+                fallback->contributionY = contribution.Y();
+                if (fallback->topologyCheck) {
+                    for (unsigned i = 0; i < nativeMeshPrefix->glass.size(); ++i) {
+                        const auto &native = nativeMeshPrefix->glass[i];
+                        fallback->nativeGlass[i] = {native.hit.meshIndex, native.hit.triangleIndex,
+                            native.ray(native.hit.t), Vector(native.geometryNormal), i == 0u};
+                    }
+                }
+                mnee15rbNativeMeshFallbacks[index] = *fallback;
+            }
+        }
         if (mlHeroMNEEDiagnostic15rb && nativeMeshPrefix && nativeMeshPrefix->receiverDepth == 0u &&
                 lightSource->GetType() == TYPE_TRIANGLE)
             RecordMNEE15rbNativeMeshHit(device, scene, *nativeMeshPrefix, bsdf,
