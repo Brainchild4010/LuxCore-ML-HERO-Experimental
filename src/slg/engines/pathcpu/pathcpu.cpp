@@ -131,6 +131,8 @@ void PathCPURenderEngine::StartLockLess() {
 	//--------------------------------------------------------------------------
 
 	pathTracer.ParseOptions(cfg, *GetDefaultProps());
+	// 15rb: reset once before any worker can enter DirectLightSampling().
+	pathTracer.ResetMNEEDiagnostic15rb();
 
 	if (pathTracer.hybridBackForwardEnable)
 		lightSamplerSharedData = MetropolisSamplerSharedData::FromProperties(Properties(), seedBaseGenerator, GetFilm());
@@ -150,6 +152,8 @@ void PathCPURenderEngine::StartLockLess() {
 
 void PathCPURenderEngine::StopLockLess() {
 	CPUNoTileRenderEngine::StopLockLess();
+	// 15rb: all workers are stopped; emit one process-wide snapshot.
+	pathTracer.LogMNEEDiagnostic15rb(GetFilm());
 	slg::mlhero15gb::Finish("PATH");
 
 	pathTracer.DeletePixelFilterDistribution();

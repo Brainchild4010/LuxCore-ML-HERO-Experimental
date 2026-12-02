@@ -305,7 +305,7 @@ static void MLHeroCandidate15fn(unsigned stage, unsigned depth, unsigned otherDe
     if(delta>=a.maxDelta){a.maxDelta=delta;a.otherDepth=otherDepth;a.material=material;
         a.detailActual=actual;a.detailCandidate=candidate;a.forward=forward;a.reverse=reverse;}
 }
-static void MLHeroWrite15fh(FILE*f,const char*engine,unsigned thread) {
+static void MLHeroWriteDetails15fh(FILE*f,const char*engine,unsigned thread) {
     MLHeroRRLiveWrite15ft(f,engine,thread);
     MLHeroRRWrite15fs(f,engine,thread);
     MLHeroMaterialRRWrite15fu(f,engine,thread);
@@ -319,7 +319,6 @@ static void MLHeroWrite15fh(FILE*f,const char*engine,unsigned thread) {
     fprintf(f,"phase15pq PATH_LIGHTTRACE_SUMMARY engine=%s thread=%u paths=%llu selectedLights=%llu nullLights=%llu blackEmissions=%llu hitVertices=%llu misses=%llu transparencyStops=%llu connectAttempts=%llu visibleConnections=%llu bsdfBlackStops=%llu nonSpecularStops=%llu rrStops=%llu depthStops=%llu invalidLightPickPdf=%llu legacyInvalidEmitPdfOrFlux=%llu blackEmissionZeroPdfSafe=%llu blackEmissionValidPdf=%llu nonBlackInvalidEmitPdf=%llu invalidEmitFlux=%llu invalidBSDFPdf=%llu invalidRR=%llu sampleResults=%llu invalidResults=%llu maxDepth=%u sumRGB=(%.17g,%.17g,%.17g)\n",engine,thread,lt.paths,lt.selectedLights,lt.nullLights,lt.blackEmissions,lt.hitVertices,lt.misses,lt.transparencyStops,lt.connectAttempts,lt.visibleConnections,lt.bsdfBlackStops,lt.nonSpecularStops,lt.rrStops,lt.depthStops,lt.invalidLightPickPdf,lt.invalidEmitPdf,lt.blackEmissionZeroPdfSafe,lt.blackEmissionValidPdf,lt.nonBlackInvalidEmitPdf,lt.invalidEmitFlux,lt.invalidBSDFPdf,lt.invalidRR,lt.results,lt.invalidResults,lt.maxDepth,lt.rgb[0],lt.rgb[1],lt.rgb[2]);
     for(unsigned d=0;d<67;++d)if(lt.depth[d]||lt.connectionDepth[d])
         fprintf(f,"phase15pq PATH_LIGHTTRACE_DEPTH engine=%s thread=%u depthBin=%u kind=%s hitVertices=%llu visibleConnections=%llu\n",engine,thread,d,d<=64?"EXACT":(d==65?"OVER64":"UNKNOWN"),lt.depth[d],lt.connectionDepth[d]);
-    fprintf(f,"phase15fh ESTIMATOR_CONFIG engine=%s thread=%u threadLocalPartition=1 sumThreadsOnce=1 cycles=%llu generatedEyes=%llu width=%u height=%u preClamp=1 preImagePipeline=1 filterWeightApplied=0 samplerWeightApplied=0 eyeMeanDenominator=finiteEyes rawScreenSumsNotEyeEnergy=1 nonfiniteExcludedFromDiagnosticsOnly=1 regions=FULL,BALL,SOCKEL_LEFT ROI_TOP_ORIGIN=1 BALL=0.21,0.24,0.74,0.60 SOCKEL_LEFT=0.18,0.65,0.27,0.82\n",engine,thread,s.cycles,s.generatedEyes,s.width,s.height);
     fprintf(f,"phase15fk RR_CONFIG engine=%s thread=%u diagnosticsOnly=1 rendererPhysicsChanged=0 candidateApplied=0 capIsMinimumSurvival=1 candidate=directionalEvalDivForwardPDF reverseCandidateNotProven=1 sumsDenominator=validCalls noEnergyEstimate=1 detailBudgetPerStage=8 threadLocalPartition=1 stageCallsIncludeRejectedSamples=1\n",engine,thread);
     fprintf(f,"phase15fl MIS_CONFIG engine=%s thread=%u rendererPhysicsChanged=0 candidateApplied=0 pairedHitReconstructed=1 fullBidirClosure=0 rawOtherIsReferenceOnly=1 eligibility=MatteOrMatteTranslucentSurfacePlainFlatTrianglePositionIndependentLightPick noAdditionalRays=1 noAdditionalSamplerDimensions=1 tolerance=1e-5 skippedReasons=1_MISOrVisibility,2_Depth,3_LightOrMaterial,4_Strategy,5_Volume,6_LightNormals,7_Other\n",engine,thread);
     fprintf(f,"phase15fn BIDIR_RAW_CONFIG engine=%s thread=%u candidateApplied=0 rendererPhysicsChanged=0 rawHistory=1 localCounterfactualOnly=1 fullRuntimePathClosure=0 stageDepth=EyeExceptCameraLight eligibility=NonVolumeNonTerminatedVCMOff noAdditionalRays=1 noAdditionalSamplerDimensions=1\n",engine,thread);
@@ -350,13 +349,21 @@ static void MLHeroWrite15fh(FILE*f,const char*engine,unsigned thread) {
             fprintf(f,"phase15fk RR_DETAIL engine=%s thread=%u stage=%s depth=%u materialType=%u event=%u actualActive=%u candidateActive=%u rawForwardPDF=%.9g rawReversePDF=%.9g qActualInput=%.9g qCandidate=%.9g\n",engine,thread,rrNames[stage],d.depth,d.material,d.event,d.active?1u:0u,d.candidateActive?1u:0u,d.pdf,d.reversePdf,d.qEval,d.qCandidate);
         }
     }
+}
+
+static void MLHeroWrite15fh(FILE*f,const char*engine,unsigned thread,const bool detailed=true) {
+    if(detailed)MLHeroWriteDetails15fh(f,engine,thread);
+    const auto&s=mlHeroState15fh;if(!f||!s.enabled)return;
+    fprintf(f,"phase15fh ESTIMATOR_CONFIG engine=%s thread=%u threadLocalPartition=1 sumThreadsOnce=1 cycles=%llu generatedEyes=%llu width=%u height=%u preClamp=1 preImagePipeline=1 filterWeightApplied=0 samplerWeightApplied=0 eyeMeanDenominator=finiteEyes rawScreenSumsNotEyeEnergy=1 nonfiniteExcludedFromDiagnosticsOnly=1 regions=FULL,BALL,SOCKEL_LEFT ROI_TOP_ORIGIN=1 BALL=0.21,0.24,0.74,0.60 SOCKEL_LEFT=0.18,0.65,0.27,0.82\n",engine,thread,s.cycles,s.generatedEyes,s.width,s.height);
     const char*names[]={"DLS_FIRST","DLS_LATER","CAMERA_LIGHT","HIT_AFTER_FIRST","HIT_LATER","CONNECT_VERTICES"};
     for(unsigned region=0;region<MLHeroRegions15fh;++region){const auto&a=s.regions[region];
         fprintf(f,"phase15fh ESTIMATOR_REGION engine=%s thread=%u region=%u eyeSamples=%llu finiteEyes=%llu invalidEyes=%llu screenSamples=%llu invalidScreens=%llu\n",engine,thread,region,a.eyes,a.finiteEyes,a.invalidEyes,a.screens,a.invalidScreens);
         for(unsigned b=0;b<MLHeroBuckets15fh;++b)fprintf(f,"phase15fh ESTIMATOR_BUCKET engine=%s thread=%u region=%u bucket=%s spectralEvents=%llu classicEvents=%llu sumRGB=(%.17g,%.17g,%.17g)\n",engine,thread,region,names[b],a.events[b][0],a.events[b][1],a.sums[b][0],a.sums[b][1],a.sums[b][2]);
-        const char*depthNames15fi[]={"UNKNOWN","LT10","EQ10","GT10"};
-        for(unsigned d=0;d<4;++d)fprintf(f,"phase15fi DEPTH_BAND engine=%s thread=%u region=%u band=%s finiteSampleEvents=%llu maxScatterDepth=%u sumRGB=(%.17g,%.17g,%.17g) denominator=finiteEyes threadLocalPartition=1 rawScreenExcluded=1 thresholdFixed10=1\n",engine,thread,region,depthNames15fi[d],a.depthEvents15fi[d],a.maxScatterDepth15fi,a.depthRGB15fi[d][0],a.depthRGB15fi[d][1],a.depthRGB15fi[d][2]);
-        for(unsigned d=0;d<MLHeroDepthBins15fj;++d)fprintf(f,"phase15fj DEPTH_EXACT engine=%s thread=%u region=%u scatterDepth=%u kind=%s finiteSampleEvents=%llu sumRGB=(%.17g,%.17g,%.17g) denominator=finiteEyes threadLocalPartition=1 rawScreenExcluded=1\n",engine,thread,region,d,d<=64u?"EXACT":(d==65u?"OVER64":"UNKNOWN"),a.exactDepthEvents15fj[d],a.exactDepthRGB15fj[d][0],a.exactDepthRGB15fj[d][1],a.exactDepthRGB15fj[d][2]);
+        if(detailed){
+            const char*depthNames15fi[]={"UNKNOWN","LT10","EQ10","GT10"};
+            for(unsigned d=0;d<4;++d)fprintf(f,"phase15fi DEPTH_BAND engine=%s thread=%u region=%u band=%s finiteSampleEvents=%llu maxScatterDepth=%u sumRGB=(%.17g,%.17g,%.17g) denominator=finiteEyes threadLocalPartition=1 rawScreenExcluded=1 thresholdFixed10=1\n",engine,thread,region,depthNames15fi[d],a.depthEvents15fi[d],a.maxScatterDepth15fi,a.depthRGB15fi[d][0],a.depthRGB15fi[d][1],a.depthRGB15fi[d][2]);
+            for(unsigned d=0;d<MLHeroDepthBins15fj;++d)fprintf(f,"phase15fj DEPTH_EXACT engine=%s thread=%u region=%u scatterDepth=%u kind=%s finiteSampleEvents=%llu sumRGB=(%.17g,%.17g,%.17g) denominator=finiteEyes threadLocalPartition=1 rawScreenExcluded=1\n",engine,thread,region,d,d<=64u?"EXACT":(d==65u?"OVER64":"UNKNOWN"),a.exactDepthEvents15fj[d],a.exactDepthRGB15fj[d][0],a.exactDepthRGB15fj[d][1],a.exactDepthRGB15fj[d][2]);
+        }
         fprintf(f,"phase15fh ESTIMATOR_TOTAL engine=%s thread=%u region=%u totalEyeRGB=(%.17g,%.17g,%.17g) residualRGB=(%.17g,%.17g,%.17g) rawScreenRGB=(%.17g,%.17g,%.17g)\n",engine,thread,region,a.total[0],a.total[1],a.total[2],a.residual[0],a.residual[1],a.residual[2],a.screen[0],a.screen[1],a.screen[2]);
     }
 }

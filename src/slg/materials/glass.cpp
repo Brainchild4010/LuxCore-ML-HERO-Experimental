@@ -1,3 +1,4 @@
+#include "slg/engines/mlhero_thinfilm15ql.h"
 #include "slg/engines/mlhero_volume_direction15kp.h"
 #include "slg/engines/mlhero_glass_reverse_precision15mx.h"
 /***************************************************************************
@@ -676,6 +677,14 @@ bool GlassMaterial::HasMLHeroDispersion(const HitPoint &hitPoint) const {
         (cauchyB && cauchyB->GetFloatValue(hitPoint) > 0.f);
 }
 
+float GlassMaterial::GetMLHeroInteriorIorAtWavelength(const HitPoint &hitPoint, const float wavelength) const {
+	if (dispersionModel == GLASS_DISPERSION_SELLMEIER)
+		return WaveLength2IORSellmeier(wavelength, sellmeierPreset);
+	const float baseIor = ExtractInteriorIors(hitPoint, interiorIor);
+	const float b = cauchyB ? cauchyB->GetFloatValue(hitPoint) : 0.f;
+	return b > 0.f ? WaveLength2IOR(wavelength, baseIor, b) : baseIor;
+}
+
 bool GlassMaterial::EvaluateMLHeroDebugAtWaveLength(const HitPoint &hitPoint,
 		const Vector &localFixedDir, const Vector &actualLocalSampledDir,
 		const BSDFEvent sampledEvent, const float samplePdfW,
@@ -694,13 +703,7 @@ bool GlassMaterial::EvaluateMLHeroDebugAtWaveLength(const HitPoint &hitPoint,
 	const Spectrum kt = Kt->GetSpectrumValue(hitPoint).Clamp(0.f, 1.f);
 	const float nc = ExtractExteriorIors(hitPoint, exteriorIor);
 	const float ntBase = ExtractInteriorIors(hitPoint, interiorIor);
-	const float cauchyBValue = cauchyB ? cauchyB->GetFloatValue(hitPoint) : 0.f;
-
-	float ntLambda = ntBase;
-	if (dispersionModel == GLASS_DISPERSION_SELLMEIER)
-		ntLambda = WaveLength2IORSellmeier(waveLength, sellmeierPreset);
-	else if (cauchyBValue > 0.f)
-		ntLambda = WaveLength2IOR(waveLength, ntBase, cauchyBValue);
+	const float ntLambda = GetMLHeroInteriorIorAtWavelength(hitPoint, waveLength);
 
 	const float ntc = ntLambda / nc;
 	const float cosFixed = CosTheta(localFixedDir);
@@ -820,11 +823,20 @@ bool GlassMaterial::EvaluateMLHeroDebugAtWaveLength(const HitPoint &hitPoint,
 	return false;
 }
 
+// 15ql: capture only data already read by the actual parent sample.
+static thread_local slg::mlhero15ql::Snapshot mlHeroThinFilm15ql = {};
+bool GetMLHeroThinFilm15ql(slg::mlhero15ql::Snapshot *out) {
+    if (!out) return false;
+    *out = mlHeroThinFilm15ql;
+    return out->valid != 0u;
+}
+
 Spectrum GlassMaterial::Sample(const HitPoint &hitPoint,
 		const Vector &localFixedDir, Vector *localSampledDir,
 		const float u0, const float u1, const float passThroughEvent,
 		float *pdfW, BSDFEvent *event) const {
 	// 15ii reset ensures no previous surface data can leak into this event.
+    if (!mlHeroChildReentry15jb) mlHeroThinFilm15ql = {};
     if (!mlHeroChildReentry15jb)
         mlHeroNativeChild15jb=MLHeroNativeChild15jb();
 	mlHeroGlassTIR15ii = MLHeroGlassTIRState15ii();
@@ -940,6 +952,17 @@ Spectrum GlassMaterial::Sample(const HitPoint &hitPoint,
 	Vector reflLocalSampledDir;
 	const Spectrum refl = EvalSpecularReflection(hitPoint, localFixedDir,
 			kr, nc, nt, &reflLocalSampledDir, localFilmThickness, localFilmIor);
+    if (!mlHeroChildReentry15jb) {
+        // Avoid GetMLDispersionWaveLength: diagnostic capture must not create a wavelength.
+        const float w = mlDispersionWaveLength;
+        const bool hasW = mlHeroEnabled && w >= 380.f && w <= 780.f;
+        float glass = nt;
+        if (hasW && (dispersionModel == GLASS_DISPERSION_SELLMEIER || cauchyBValue > 0.f))
+            glass = MLWaveLength2IOR(w, nt, cauchyBValue);
+        mlHeroThinFilm15ql = { hasW ? 1u : 0u, hitPoint.fromLight ? 1u : 0u,
+            w, localFilmThickness, localFilmIor, nc, glass, CosTheta(localFixedDir) };
+    }
+
 
 	// 15ir snapshot: actual computed BSDF lobe filters; no extra evaluations.
 	mlHeroNativeLobe15ir.valid = 1u;

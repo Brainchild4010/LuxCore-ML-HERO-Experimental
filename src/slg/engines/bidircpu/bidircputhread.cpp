@@ -1,3 +1,5 @@
+#include "slg/engines/mlhero_thinfilm15ql.h"
+bool GetMLHeroThinFilm15ql(slg::mlhero15ql::Snapshot *);
 #include "slg/engines/mlhero_schlick_audit15la.h"
 #include "slg/engines/mlhero_roughglass_pdf_audit15lc.h"
 #include "slg/engines/mlhero_glossy2_pdf_precision15lg.h"
@@ -2249,6 +2251,26 @@ static void MLHeroGlassSampleAudit15ih(const BSDF &bsdf, const Spectrum &sample,
             std::lock_guard<std::recursive_mutex> lock15im(mlHeroDebugLogMutex);
             FILE *f15im=MLHeroOpenAnyLog15gj("a");
             if (f15im) {
+                slg::mlhero15ql::Snapshot film15ql = {};
+                const bool gotFilm15ql = GetMLHeroThinFilm15ql(&film15ql);
+                if (gotFilm15ql && film15ql.thickness > 0.f) {
+                    const bool entering = film15ql.cosFixed > 0.f;
+                    const double n0 = entering ? film15ql.exteriorIor : film15ql.glassIor;
+                    const double n2 = entering ? film15ql.glassIor : film15ql.exteriorIor;
+                    const auto a = slg::mlhero15ql::Evaluate(n0, film15ql.filmIor, n2,
+                        std::fabs((double)film15ql.cosFixed), film15ql.thickness, film15ql.wavelength);
+                    fprintf(f15im, "phase15ql THINFILM_REFERENCE side=%s ticket=%llu lambda_nm=%.9g thickness_nm=%.9g film_ior=%.9g n_incident=%.9g n_substrate=%.9g cos_incident=%.9g reference_valid=%u Rs=%.12g Rp=%.12g R=%.12g T_from_1_minus_R=%.12g substrate_evanescent=%u native_event=%u native_pdf=%.9g selection_consistent=%u native_mass_consistent=%u parent_hero_only=1 reference_only=1 transmission_is_energy_complement_not_independent=1 rng_changed=0 transport_changed=0 film_changed=0\n",
+                        nativeSide15im ? "LIGHT" : "EYE", parentTicket15im,
+                        (double)film15ql.wavelength, (double)film15ql.thickness, (double)film15ql.filmIor,
+                        n0, n2, std::fabs((double)film15ql.cosFixed), a.valid ? 1u : 0u,
+                        a.rs, a.rp, a.r, a.t, a.substrateEvanescent ? 1u : 0u,
+                        selected15im, (double)pdf, selectedConsistent15im ? 1u : 0u,
+                        massConsistent15im ? 1u : 0u);
+                } else {
+                    fprintf(f15im, "phase15ql THINFILM_SKIP side=%s ticket=%llu reason=%s reference_only=1 transport_changed=0\n",
+                        nativeSide15im ? "LIGHT" : "EYE", parentTicket15im,
+                        !gotFilm15ql ? "NO_VALID_PARENT_WAVELENGTH_OR_SNAPSHOT" : "FILM_DISABLED_OR_ZERO");
+                }
                 if (MLHeroLegacyDiagnosticsEnabled15cq()) fprintf(f15im,"phase15im NATIVE_PARENT_EVENT side=%s ticket=%llu "
                     "native=%u reason=%u selected=%u black=%u threshold=%.9g "
                     "observedEventMass=%.9g observedPdf=%.9g selectionConsistent=%u "
@@ -4645,6 +4667,106 @@ struct MLHeroGlassCorrectionStats15az {
 
 static MLHeroGlassCorrectionStats15az mlHeroGlassCorrectionStats15az;
 static std::atomic<u_int> mlHero15azFinishedThreads(0u);
+
+// phase15ra BEGIN archive-ready diagnostic-only
+// Finite-light -> Glass -> diffuse-surface -> Glass -> camera census for the
+// black-shadow investigation. No sampler dimensions, transport weights, MIS
+// terms or film values are changed.
+enum MLBlack15raCounter : u_int {
+	MLB15RA_LIGHT_FINITE = 0,
+	MLB15RA_LIGHT_ENV,
+	MLB15RA_LIGHT_GLASS_HIT,
+	MLB15RA_LIGHT_GLASS_INTO,
+	MLB15RA_LIGHT_GLASS_OUT,
+	MLB15RA_LIGHT_GLASS_BOUNCE_ACCEPTED,
+	MLB15RA_LIGHT_GLASS_BOUNCE_REJECTED,
+	MLB15RA_LIGHT_GLASS_DEPTH_STOP,
+	MLB15RA_LIGHT_GLASS_TRANSMIT,
+	MLB15RA_LIGHT_GLASS_REFLECT,
+	MLB15RA_LIGHT_POST_GLASS_HIT,
+	MLB15RA_LIGHT_POST_GLASS_NONDELTA,
+	MLB15RA_LIGHT_POST_GLASS_MISS,
+	MLB15RA_EYE_GLASS_HIT,
+	MLB15RA_EYE_GLASS_BOUNCE_ACCEPTED,
+	MLB15RA_EYE_GLASS_BOUNCE_REJECTED,
+	MLB15RA_EYE_GLASS_TRANSMIT,
+	MLB15RA_EYE_GLASS_REFLECT,
+	MLB15RA_EYE_POST_GLASS_HIT,
+	MLB15RA_EYE_POST_GLASS_NONDELTA,
+	MLB15RA_DLS_FINITE_TEST,
+	MLB15RA_DLS_FINITE_VISIBLE,
+	MLB15RA_DLS_FINITE_OCCLUDED,
+	MLB15RA_DLS_FINITE_BLOCKED_GLASS,
+	MLB15RA_DLS_ENV_TEST,
+	MLB15RA_DLS_ENV_VISIBLE,
+	MLB15RA_DLS_ENV_OCCLUDED,
+	MLB15RA_DLS_ENV_BLOCKED_GLASS,
+	MLB15RA_DLS_FINITE_EYE_POST_GLASS_TEST,
+	MLB15RA_DLS_FINITE_EYE_POST_GLASS_VISIBLE,
+	MLB15RA_DLS_FINITE_EYE_POST_GLASS_BLOCKED_GLASS,
+	MLB15RA_CTE_POST_GLASS_CALL,
+	MLB15RA_CTE_POST_GLASS_VISIBLE,
+	MLB15RA_CTE_POST_GLASS_BLOCKED,
+	MLB15RA_CTE_POST_GLASS_BLOCKED_GLASS,
+	MLB15RA_CTE_POST_GLASS_LOCAL_REJECT,
+	MLB15RA_CV_SDS_CANDIDATE,
+	MLB15RA_CV_SDS_EYE_REJECT,
+	MLB15RA_CV_SDS_LIGHT_REJECT,
+	MLB15RA_CV_SDS_BLOCKED,
+	MLB15RA_CV_SDS_BLOCKED_GLASS,
+	MLB15RA_CV_SDS_VISIBLE,
+	MLB15RA_COUNT
+};
+static std::atomic<unsigned long long> mlBlack15ra[MLB15RA_COUNT];
+static std::atomic<unsigned long long> mlBlack15raDetailTickets(0ull);
+static thread_local bool mlBlack15raConnectToEyePostGlass = false;
+static thread_local bool mlBlack15raEyePostGlass = false;
+
+static inline bool MLBlackEnabled15ra() {
+	return MLHeroCurrentDiagnosticsEnabled15cq();
+}
+
+static void MLBlackReset15ra() {
+	for (u_int i = 0u; i < MLB15RA_COUNT; ++i)
+		mlBlack15ra[i].store(0ull, std::memory_order_relaxed);
+	mlBlack15raDetailTickets.store(0ull, std::memory_order_relaxed);
+}
+
+static void MLBlackGlassDetail15ra(const char *side, const PathVertexVM &v,
+		const bool accepted, const Ray &outRay) {
+	if (!MLBlackEnabled15ra())
+		return;
+	const unsigned long long ticket = mlBlack15raDetailTickets.fetch_add(1ull,
+		std::memory_order_relaxed);
+	if (ticket >= 32ull)
+		return;
+	std::lock_guard<std::recursive_mutex> lock(mlHeroDebugLogMutex);
+	FILE *f = MLHeroOpenAnyLog15gj("a");
+	if (!f)
+		return;
+	fprintf(f, "phase15ra GLASS_EVENT ticket=%llu side=%s depth=%u accepted=%u "
+		"event=%u transmit=%u reflect=%u intoObject=%u fromLight=%u "
+		"p=(%.9g,%.9g,%.9g) fixed=(%.9g,%.9g,%.9g) "
+		"geometryN=(%.9g,%.9g,%.9g) shadeN=(%.9g,%.9g,%.9g) "
+		"out=(%.9g,%.9g,%.9g) finiteSource=%u diagnosticOnly=1\n",
+		ticket, side, v.depth, accepted ? 1u : 0u, (u_int)v.bsdfEvent,
+		(v.bsdfEvent & TRANSMIT) ? 1u : 0u,
+		(v.bsdfEvent & REFLECT) ? 1u : 0u,
+		v.bsdf.hitPoint.intoObject ? 1u : 0u,
+		v.bsdf.hitPoint.fromLight ? 1u : 0u,
+		v.bsdf.hitPoint.p.x, v.bsdf.hitPoint.p.y, v.bsdf.hitPoint.p.z,
+		v.bsdf.hitPoint.fixedDir.x, v.bsdf.hitPoint.fixedDir.y,
+		v.bsdf.hitPoint.fixedDir.z,
+		v.bsdf.hitPoint.geometryN.x, v.bsdf.hitPoint.geometryN.y,
+		v.bsdf.hitPoint.geometryN.z,
+		v.bsdf.hitPoint.shadeN.x, v.bsdf.hitPoint.shadeN.y,
+		v.bsdf.hitPoint.shadeN.z,
+		outRay.d.x, outRay.d.y, outRay.d.z,
+		v.mlBlackFiniteLightSource15ra ? 1u : 0u);
+	fclose(f);
+}
+// phase15ra END archive-ready diagnostic-only
+
 static std::atomic<unsigned long long> mlHero15bhPdfTerminations(0ull);
 static std::atomic<unsigned long long> mlHero15bhPdfEyeTerminations(0ull);
 static std::atomic<unsigned long long> mlHero15bhPdfLightTerminations(0ull);
@@ -4705,6 +4827,18 @@ static std::atomic<double> mlHero15bjEstimatorG[4][4];
 static std::atomic<double> mlHero15bjEstimatorB[4][4];
 static std::atomic<double> mlHero15bjEstimatorY[4][4];
 static std::atomic<double> mlHero15bjEstimatorAbsY[4][4];
+
+// ML HERO phase 15qc: lightweight current-diagnostic route census for the
+// four visible BIDIR estimators. Unlike 15bj this is available without the
+// legacy/heavy tier. History 1 means at least one endpoint already performed
+// the packet-to-single-HERO transition at dispersive Glass/RoughGlass.
+// Routes: 0=spectral packet, 1=classic RGB fallback, 2=inconsistent flags.
+static std::atomic<unsigned long long> mlHero15qcRouteCount[4][2][3];
+static std::atomic<unsigned long long> mlHero15qcRouteNonFinite[4][2][3];
+static std::atomic<double> mlHero15qcRouteR[4][2][3];
+static std::atomic<double> mlHero15qcRouteG[4][2][3];
+static std::atomic<double> mlHero15qcRouteB[4][2][3];
+static std::atomic<double> mlHero15qcRouteAbsY[4][2][3];
 
 // ML HERO phase 15bk: measure whether single-HERO CIE->RGB contributions
 // acquire an upward bias if negative RGB channels are later clipped.
@@ -6140,6 +6274,204 @@ static void MLHeroSummary15fa(FILE *f) {
 }
 
 // 15fa END diagnostic-only
+
+// 15qd BEGIN diagnostic-only
+// Explain why the two dominant BIDIR lighting estimators select their
+// spectral packet route or the fail-closed classic RGB route. All inputs are
+// values already computed by production; this audit performs no BSDF query,
+// sampler draw, visibility test or contribution mutation.
+enum MLHeroStage15qd : u_int {
+	ML15QD_DLS = 0u,
+	ML15QD_CONNECT_TO_EYE = 1u,
+	ML15QD_STAGE_COUNT = 2u
+};
+enum MLHeroFlag15qd : u_int {
+	ML15QD_NO_PACKET = 1u << 0,
+	ML15QD_LANE_PLAN = 1u << 1,
+	ML15QD_PATH_TP = 1u << 2,
+	ML15QD_CONNECTION = 1u << 3,
+	ML15QD_ROUGH_HELPER = 1u << 4,
+	ML15QD_TRANSLUCENT_HELPER = 1u << 5,
+	ML15QD_GLOSSY2_HELPER = 1u << 6,
+	ML15QD_MIX_HELPER = 1u << 7,
+	ML15QD_ENDPOINT = 1u << 8
+};
+static const u_int MLHERO_15QD_FLAGS = 9u;
+static const u_int MLHERO_15QD_REASONS = 11u;
+static const u_int MLHERO_15QD_MATERIALS = MLHERO_MATERIAL_TYPE_COUNT_15CL + 1u;
+static const u_int MLHERO_15QD_LIGHT_TYPES = 33u;
+static const u_int MLHERO_15QD_DETAIL_LIMIT = 16u;
+static std::atomic<unsigned long long>
+	mlHero15qdReasons[ML15QD_STAGE_COUNT][MLHERO_15QD_REASONS][2],
+	mlHero15qdFlags[ML15QD_STAGE_COUNT][MLHERO_15QD_FLAGS],
+	mlHero15qdDetails[ML15QD_STAGE_COUNT][MLHERO_15QD_REASONS],
+	mlHero15qdMaterials[ML15QD_STAGE_COUNT][MLHERO_15QD_REASONS][MLHERO_15QD_MATERIALS],
+	mlHero15qdLightTypes[ML15QD_STAGE_COUNT][MLHERO_15QD_REASONS][MLHERO_15QD_LIGHT_TYPES];
+
+static const char *MLHeroStageName15qd(const u_int stage) {
+	return stage == ML15QD_DLS ? "DirectLightSampling" :
+		(stage == ML15QD_CONNECT_TO_EYE ? "ConnectToEye" : "UNKNOWN");
+}
+static const char *MLHeroReason15qd(const u_int reason) {
+	static const char *names[MLHERO_15QD_REASONS] = {
+		"SPECTRAL", "PACKET_UNAVAILABLE", "LANE_PLAN_INVALID",
+		"PATH_THROUGHPUT_NONSCALAR", "CONNECTION_NONSCALAR",
+		"ROUGHGLASS_HELPER_REJECTED", "TRANSLUCENT_HELPER_REJECTED",
+		"GLOSSY2_HELPER_REJECTED", "MIX_HELPER_REJECTED",
+		"ENDPOINT_NONSCALAR", "UNCLASSIFIED_RGB"
+	};
+	return reason < MLHERO_15QD_REASONS ? names[reason] : "UNKNOWN";
+}
+static u_int MLHeroPrimary15qd(const bool spectral, const u_int mask) {
+	if (spectral)
+		return 0u;
+	for (u_int bit = 0u; bit < MLHERO_15QD_FLAGS; ++bit)
+		if (mask & (1u << bit))
+			return bit + 1u;
+	return MLHERO_15QD_REASONS - 1u;
+}
+static void MLHeroReset15qd() {
+	for (u_int stage = 0u; stage < ML15QD_STAGE_COUNT; ++stage) {
+		for (u_int bit = 0u; bit < MLHERO_15QD_FLAGS; ++bit)
+			mlHero15qdFlags[stage][bit].store(0ull, std::memory_order_relaxed);
+		for (u_int reason = 0u; reason < MLHERO_15QD_REASONS; ++reason) {
+			mlHero15qdReasons[stage][reason][0].store(0ull, std::memory_order_relaxed);
+			mlHero15qdReasons[stage][reason][1].store(0ull, std::memory_order_relaxed);
+			mlHero15qdDetails[stage][reason].store(0ull, std::memory_order_relaxed);
+			for (u_int material = 0u; material < MLHERO_15QD_MATERIALS; ++material)
+				mlHero15qdMaterials[stage][reason][material].store(
+					0ull, std::memory_order_relaxed);
+			for (u_int lightType = 0u; lightType < MLHERO_15QD_LIGHT_TYPES; ++lightType)
+				mlHero15qdLightTypes[stage][reason][lightType].store(
+					0ull, std::memory_order_relaxed);
+		}
+	}
+}
+static void MLHeroRecordGate15qd(const u_int stage, const bool spectral,
+		const u_int mask, const PathVertexVM &vertex,
+		const Spectrum &nativeEndpoint, const Spectrum &connection,
+		const Spectrum &failedEndpoint, const u_int failedLane,
+		const u_int checkedLanes, const u_int sourceType, const u_int sourceID) {
+	if (!MLHeroCurrentDiagnosticsEnabled15cq() || stage >= ML15QD_STAGE_COUNT)
+		return;
+	const u_int reason = MLHeroPrimary15qd(spectral, mask);
+	const u_int history = vertex.mlHeroSecondaryWavelengthsTerminated ? 1u : 0u;
+	const u_int material = MLHeroMaterialSlot15fa(
+		(u_int)vertex.bsdf.GetMaterialType());
+	const u_int lightType = sourceType < MLHERO_15QD_LIGHT_TYPES - 1u ?
+		sourceType : MLHERO_15QD_LIGHT_TYPES - 1u;
+	mlHero15qdReasons[stage][reason][history].fetch_add(
+		1ull, std::memory_order_relaxed);
+	const unsigned long long materialTicket =
+		mlHero15qdMaterials[stage][reason][material].fetch_add(
+			1ull, std::memory_order_relaxed);
+	mlHero15qdLightTypes[stage][reason][lightType].fetch_add(
+		1ull, std::memory_order_relaxed);
+	if (!spectral)
+		for (u_int bit = 0u; bit < MLHERO_15QD_FLAGS; ++bit)
+			if (mask & (1u << bit))
+				mlHero15qdFlags[stage][bit].fetch_add(
+					1ull, std::memory_order_relaxed);
+
+	// One example per reason/material type, with a small global bound per
+	// stage/reason. No repeated file output on production hot paths.
+	if (spectral || materialTicket != 0ull)
+		return;
+	const unsigned long long detail = mlHero15qdDetails[stage][reason].fetch_add(
+		1ull, std::memory_order_relaxed);
+	if (detail >= MLHERO_15QD_DETAIL_LIMIT)
+		return;
+	std::lock_guard<std::recursive_mutex> lock(mlHeroDebugLogMutex);
+	FILE *f = MLHeroOpenAnyLog15gj("a");
+	if (!f)
+		return;
+	fprintf(f,
+		"phase15qd BIDIR_GATE_DETAIL stage=%s reason=%s mask=%u detail=%llu "
+		"materialType=%s materialTypeID=%u materialID=%u materialName=\"%s\" "
+		"depth=%u lanes=%u active=%u collapsedHistory=%u checkedLanes=%u "
+		"firstFailedLane=%u sourceType=%u sourceID=%u "
+		"nativeEndpoint=(%.9g,%.9g,%.9g) connection=(%.9g,%.9g,%.9g) "
+		"failedEndpoint=(%.9g,%.9g,%.9g) diagnosticOnly=1 "
+		"noExtraBSDFQueries=1 noExtraSamplerDimensions=1 noAdditionalRays=1 "
+		"filmChanged=0 rendererPhysicsChanged=0\n",
+		MLHeroStageName15qd(stage), MLHeroReason15qd(reason), mask, detail,
+		MLHeroMaterialTypeName15cl(material),
+		(u_int)vertex.bsdf.GetMaterialType(), vertex.bsdf.GetMaterialID(),
+		vertex.bsdf.GetMaterialName().c_str(), vertex.depth,
+		vertex.mlHeroLaneCount, vertex.mlHeroActiveWavelengthCount, history,
+		checkedLanes, failedLane, sourceType, sourceID,
+		nativeEndpoint.c[0], nativeEndpoint.c[1], nativeEndpoint.c[2],
+		connection.c[0], connection.c[1], connection.c[2],
+		failedEndpoint.c[0], failedEndpoint.c[1], failedEndpoint.c[2]);
+	fclose(f);
+}
+static void MLHeroSummary15qd(FILE *f) {
+	for (u_int stage = 0u; stage < ML15QD_STAGE_COUNT; ++stage) {
+		unsigned long long total = 0ull, fallback = 0ull;
+		for (u_int reason = 0u; reason < MLHERO_15QD_REASONS; ++reason) {
+			const unsigned long long n =
+				mlHero15qdReasons[stage][reason][0].load(std::memory_order_relaxed) +
+				mlHero15qdReasons[stage][reason][1].load(std::memory_order_relaxed);
+			total += n;
+			if (reason != 0u)
+				fallback += n;
+		}
+		fprintf(f,
+			"phase15qd BIDIR_GATE_TOTAL stage=%s total=%llu spectral=%llu "
+			"rgbFallback=%llu rgbFallbackPct=%.9g diagnosticOnly=1 "
+			"noExtraBSDFQueries=1 noExtraSamplerDimensions=1 noAdditionalRays=1 "
+			"filmChanged=0 rendererPhysicsChanged=0\n",
+			MLHeroStageName15qd(stage), total,
+			mlHero15qdReasons[stage][0][0].load(std::memory_order_relaxed) +
+				mlHero15qdReasons[stage][0][1].load(std::memory_order_relaxed),
+			fallback, total ? 100.0 * (double)fallback / (double)total : 0.0);
+		for (u_int reason = 0u; reason < MLHERO_15QD_REASONS; ++reason) {
+			const unsigned long long ordinary =
+				mlHero15qdReasons[stage][reason][0].load(std::memory_order_relaxed);
+			const unsigned long long collapsed =
+				mlHero15qdReasons[stage][reason][1].load(std::memory_order_relaxed);
+			const unsigned long long n = ordinary + collapsed;
+			fprintf(f,
+				"phase15qd BIDIR_GATE_REASON stage=%s reason=%s events=%llu "
+				"collapsedHistory=%llu rgbFallbackPct=%.9g exclusive=1\n",
+				MLHeroStageName15qd(stage), MLHeroReason15qd(reason), n,
+				collapsed, (reason != 0u && fallback) ?
+					100.0 * (double)n / (double)fallback : 0.0);
+			for (u_int material = 0u; material < MLHERO_15QD_MATERIALS; ++material) {
+				const unsigned long long count =
+					mlHero15qdMaterials[stage][reason][material].load(
+						std::memory_order_relaxed);
+				if (count)
+					fprintf(f,
+						"phase15qd BIDIR_GATE_MATERIAL stage=%s reason=%s "
+						"materialType=%s materialTypeSlot=%u events=%llu\n",
+						MLHeroStageName15qd(stage), MLHeroReason15qd(reason),
+						MLHeroMaterialTypeName15cl(material), material, count);
+			}
+			if (stage == ML15QD_DLS)
+				for (u_int lightType = 0u; lightType < MLHERO_15QD_LIGHT_TYPES; ++lightType) {
+					const unsigned long long count =
+						mlHero15qdLightTypes[stage][reason][lightType].load(
+							std::memory_order_relaxed);
+					if (count)
+						fprintf(f,
+							"phase15qd BIDIR_GATE_LIGHT stage=%s reason=%s "
+							"lightType=%u events=%llu\n",
+							MLHeroStageName15qd(stage), MLHeroReason15qd(reason),
+							lightType, count);
+				}
+		}
+		for (u_int bit = 0u; bit < MLHERO_15QD_FLAGS; ++bit)
+			fprintf(f,
+				"phase15qd BIDIR_GATE_OBSERVED stage=%s flag=%s bit=%u "
+				"events=%llu exclusive=0\n",
+				MLHeroStageName15qd(stage), MLHeroReason15qd(bit + 1u),
+				1u << bit,
+				mlHero15qdFlags[stage][bit].load(std::memory_order_relaxed));
+	}
+}
+// 15qd END diagnostic-only
+
 // 15fb BEGIN
 
 // A NEW permission only. Never relax the existing successful legacy route.
@@ -8634,9 +8966,38 @@ static inline void MLHeroRecordEstimatorContribution15bj(
 		const u_int estimator, const Spectrum &c,
 		const bool eyeTerminated, const bool lightTerminated,
 		const bool packetDivided, const bool classicFallback) {
-    if (!MLHeroLegacyHeavyDiagnosticsEnabled15cq()) return;
 	if (estimator >= 4u)
 		return;
+
+	// 15qc is intentionally a counter-only current diagnostic. It consumes no
+	// sampler values and never changes the contribution or routing decision.
+	if (MLHeroCurrentDiagnosticsEnabled15cq()) {
+		const u_int history = (eyeTerminated || lightTerminated) ? 1u : 0u;
+		const u_int route = (packetDivided != classicFallback) ?
+			(packetDivided ? 0u : 1u) : 2u;
+		mlHero15qcRouteCount[estimator][history][route].fetch_add(
+			1ull, std::memory_order_relaxed);
+
+		const double r15qc = c.c[0];
+		const double g15qc = c.c[1];
+		const double b15qc = c.c[2];
+		const double y15qc = .2126 * r15qc + .7152 * g15qc + .0722 * b15qc;
+		if (std::isfinite(r15qc) && std::isfinite(g15qc) &&
+				std::isfinite(b15qc) && std::isfinite(y15qc)) {
+			mlHero15qcRouteR[estimator][history][route].fetch_add(
+				r15qc, std::memory_order_relaxed);
+			mlHero15qcRouteG[estimator][history][route].fetch_add(
+				g15qc, std::memory_order_relaxed);
+			mlHero15qcRouteB[estimator][history][route].fetch_add(
+				b15qc, std::memory_order_relaxed);
+			mlHero15qcRouteAbsY[estimator][history][route].fetch_add(
+				fabs(y15qc), std::memory_order_relaxed);
+		} else
+			mlHero15qcRouteNonFinite[estimator][history][route].fetch_add(
+				1ull, std::memory_order_relaxed);
+	}
+
+	if (!MLHeroLegacyHeavyDiagnosticsEnabled15cq()) return;
 	const u_int category = MLHeroTerminationCategory15bj(
 		eyeTerminated, lightTerminated);
 	const double r = c.c[0];
@@ -9072,6 +9433,412 @@ static float MLHeroKdReflectance15fx(const Spectrum &kdInput, const float lambda
 static bool MLHeroIsScalarSpectrum(const Spectrum &s, const float eps = 1e-6f) {
 	const float m = Max(1.f, Max(fabsf(s.c[0]), Max(fabsf(s.c[1]), fabsf(s.c[2]))));
 	return (fabsf(s.c[0] - s.c[1]) <= eps * m) && (fabsf(s.c[0] - s.c[2]) <= eps * m);
+}
+
+// ML HERO phase 15qe: colored MATTE endpoint transport for BIDIR lighting.
+//
+// MatteMaterial::Evaluate() returns Kd * a non-negative scalar wrapper.  The
+// RGB-to-reflectance-SPD reconstruction is positively homogeneous, therefore
+// reconstructing the already computed native endpoint value is exactly the
+// same factorization as reconstructing Kd and multiplying the wrapper.  This
+// keeps the native BSDF query, directions, PDFs and MIS terms untouched and
+// avoids an additional texture lookup on the lighting hot paths.
+enum MLHeroMatteEndpointStage15qe : u_int {
+	ML15QE_DLS = 0u,
+	ML15QE_CONNECT_TO_EYE = 1u,
+	ML15QE_CONNECT_VERTICES_EYE = 2u,
+	ML15QE_CONNECT_VERTICES_LIGHT = 3u,
+	ML15QE_STAGE_COUNT = 4u
+};
+static std::atomic<unsigned long long>
+	mlHero15qeCandidates[ML15QE_STAGE_COUNT],
+	mlHero15qeLaneRejected[ML15QE_STAGE_COUNT],
+	mlHero15qeSpectralApplied[ML15QE_STAGE_COUNT],
+	mlHero15qeRgbFallback[ML15QE_STAGE_COUNT];
+
+static const char *MLHeroMatteEndpointStageName15qe(const u_int stage) {
+	static const char *names[ML15QE_STAGE_COUNT] = {
+		"DirectLightSampling", "ConnectToEye",
+		"ConnectVerticesEye", "ConnectVerticesLight"
+	};
+	return stage < ML15QE_STAGE_COUNT ? names[stage] : "UNKNOWN";
+}
+
+// Exact allocation-free equivalent of RGBReflSPD(nativeEndpoint).Sample().
+// The seven static spectra are the same Smits basis selected by
+// RGBReflSPD::init(); only the per-endpoint heap allocation is avoided.
+static float MLHeroMatteEndpointRawSample15qe(const Spectrum &rgb,
+		const float waveLength) {
+	static const RGBReflSPD white(RGBColor(1.f, 1.f, 1.f));
+	static const RGBReflSPD cyan(RGBColor(0.f, 1.f, 1.f));
+	static const RGBReflSPD blue(RGBColor(0.f, 0.f, 1.f));
+	static const RGBReflSPD magenta(RGBColor(1.f, 0.f, 1.f));
+	static const RGBReflSPD green(RGBColor(0.f, 1.f, 0.f));
+	static const RGBReflSPD red(RGBColor(1.f, 0.f, 0.f));
+	static const RGBReflSPD yellow(RGBColor(1.f, 1.f, 0.f));
+
+	const float w = MLHeroRGBReflSample380_780(white, waveLength);
+	const float c = MLHeroRGBReflSample380_780(cyan, waveLength);
+	const float b = MLHeroRGBReflSample380_780(blue, waveLength);
+	const float m = MLHeroRGBReflSample380_780(magenta, waveLength);
+	const float g = MLHeroRGBReflSample380_780(green, waveLength);
+	const float rBasis = MLHeroRGBReflSample380_780(red, waveLength);
+	const float y = MLHeroRGBReflSample380_780(yellow, waveLength);
+	const float r = rgb.c[0], gValue = rgb.c[1], bValue = rgb.c[2];
+
+	float value;
+	if (r <= gValue && r <= bValue) {
+		value = r * w;
+		value += (gValue <= bValue) ?
+			(gValue - r) * c + (bValue - gValue) * b :
+			(bValue - r) * c + (gValue - bValue) * g;
+	} else if (gValue <= r && gValue <= bValue) {
+		value = gValue * w;
+		value += (r <= bValue) ?
+			(r - gValue) * m + (bValue - r) * b :
+			(bValue - gValue) * m + (r - bValue) * rBasis;
+	} else {
+		value = bValue * w;
+		value += (r <= gValue) ?
+			(r - bValue) * y + (gValue - r) * g :
+			(gValue - bValue) * y + (r - gValue) * rBasis;
+	}
+	return value;
+}
+
+static bool MLHeroMatteEndpointValue15qe(const Spectrum &nativeEndpoint,
+		const float waveLength, const bool basisCompensation,
+		const u_int stage, Spectrum *value) {
+	if (!value || stage >= ML15QE_STAGE_COUNT)
+		return false;
+	if (!std::isfinite(nativeEndpoint.c[0]) ||
+			!std::isfinite(nativeEndpoint.c[1]) ||
+			!std::isfinite(nativeEndpoint.c[2]) ||
+			nativeEndpoint.c[0] < 0.f || nativeEndpoint.c[1] < 0.f ||
+			nativeEndpoint.c[2] < 0.f || !std::isfinite(waveLength)) {
+		if (MLHeroCurrentDiagnosticsEnabled15cq())
+			mlHero15qeLaneRejected[stage].fetch_add(1ull,
+				std::memory_order_relaxed);
+		return false;
+	}
+
+	const float scalar = basisCompensation ?
+		MLHeroMatteBasisCompensatedSample15cj(nativeEndpoint, waveLength) :
+		Max(0.f, MLHeroMatteEndpointRawSample15qe(nativeEndpoint, waveLength));
+	if (!std::isfinite(scalar) || scalar < 0.f) {
+		if (MLHeroCurrentDiagnosticsEnabled15cq())
+			mlHero15qeLaneRejected[stage].fetch_add(1ull,
+				std::memory_order_relaxed);
+		return false;
+	}
+	*value = Spectrum(scalar);
+	return true;
+}
+
+static void MLHeroReset15qe() {
+	for (u_int stage = 0u; stage < ML15QE_STAGE_COUNT; ++stage) {
+		mlHero15qeCandidates[stage].store(0ull, std::memory_order_relaxed);
+		mlHero15qeLaneRejected[stage].store(0ull, std::memory_order_relaxed);
+		mlHero15qeSpectralApplied[stage].store(0ull, std::memory_order_relaxed);
+		mlHero15qeRgbFallback[stage].store(0ull, std::memory_order_relaxed);
+	}
+}
+
+static void MLHeroSummary15qe(FILE *f) {
+	for (u_int stage = 0u; stage < ML15QE_STAGE_COUNT; ++stage)
+		fprintf(f,
+			"phase15qe MATTE_ENDPOINT_SUMMARY stage=%s candidates=%llu "
+			"laneRejected=%llu "
+			"spectralApplied=%llu rgbFallback=%llu finitePass=%u "
+			"nativeBSDFQueriesUnchanged=1 textureQueriesAdded=0 "
+			"pdfChanged=0 misChanged=0 directionsChanged=0 "
+			"samplerChanged=0 rendererPhysicsChanged=1\n",
+			MLHeroMatteEndpointStageName15qe(stage),
+			mlHero15qeCandidates[stage].load(std::memory_order_relaxed),
+			mlHero15qeLaneRejected[stage].load(std::memory_order_relaxed),
+			mlHero15qeSpectralApplied[stage].load(std::memory_order_relaxed),
+			mlHero15qeRgbFallback[stage].load(std::memory_order_relaxed),
+			mlHero15qeLaneRejected[stage].load(std::memory_order_relaxed) == 0ull ? 1u : 0u);
+}
+
+// ML HERO phase 15qf: passive proof for a dispersive Glass material hidden
+// behind a direct GlossyCoating wrapper. The native parent Sample() remains
+// the sole material query: mlDispersionUsed is captured immediately after it.
+// No counterfactual BSDF evaluation, texture query, sampler draw or ray is
+// added. The diagnostic only records why the direct-GLASS production gate is
+// missed.
+enum MLHeroGlossyGlassCounter15qf : u_int {
+	ML15QF_WRAPPED_BASE_GLASS = 0u,
+	ML15QF_NATIVE_ACCEPTED = 1u,
+	ML15QF_NATIVE_BLACK = 2u,
+	ML15QF_REFLECT = 3u,
+	ML15QF_TRANSMIT = 4u,
+	ML15QF_SPECULAR_TRANSMIT = 5u,
+	ML15QF_INNER_DISPERSION_USED = 6u,
+	ML15QF_OUTER_GLASS_GATE_TRUE = 7u,
+	ML15QF_LIVE_PACKET_SPECULAR_TRANSMIT = 8u,
+	ML15QF_MISSED_DISPERSIVE_COLLAPSE_GATE = 9u,
+	ML15QF_INVALID_SAMPLE_OR_PDF = 10u,
+	ML15QF_COUNTER_COUNT = 11u
+};
+static std::atomic<unsigned long long>
+	mlHero15qfCounters[2][ML15QF_COUNTER_COUNT],
+	mlHero15qfDetailTickets[2];
+
+static void MLHeroReset15qf() {
+	for (u_int side = 0u; side < 2u; ++side) {
+		for (u_int counter = 0u; counter < ML15QF_COUNTER_COUNT; ++counter)
+			mlHero15qfCounters[side][counter].store(0ull,
+					std::memory_order_relaxed);
+		mlHero15qfDetailTickets[side].store(0ull, std::memory_order_relaxed);
+	}
+}
+
+static void MLHeroSummary15qf(FILE *f) {
+	for (u_int side = 0u; side < 2u; ++side) {
+		const unsigned long long wrapped =
+			mlHero15qfCounters[side][ML15QF_WRAPPED_BASE_GLASS].load(
+					std::memory_order_relaxed);
+		const unsigned long long missed =
+			mlHero15qfCounters[side][ML15QF_MISSED_DISPERSIVE_COLLAPSE_GATE].load(
+					std::memory_order_relaxed);
+		const unsigned long long outerGate =
+			mlHero15qfCounters[side][ML15QF_OUTER_GLASS_GATE_TRUE].load(
+					std::memory_order_relaxed);
+		fprintf(f,
+			"phase15qf GLOSSYCOATING_GLASS_GATE_SUMMARY side=%s "
+			"wrappedBaseGlass=%llu nativeAccepted=%llu nativeBlack=%llu "
+			"reflect=%llu transmit=%llu specularTransmit=%llu "
+			"innerDispersionUsed=%llu outerGlassGateTrue=%llu "
+			"livePacketSpecularTransmit=%llu "
+			"missedDispersiveCollapseGate=%llu invalidSampleOrPdf=%llu "
+			"wrapperObserved=%u blockerConfirmed=%u "
+			"nativeBSDFQueriesUnchanged=1 textureQueriesAdded=0 "
+			"pdfChanged=0 misChanged=0 directionsChanged=0 "
+			"samplerChanged=0 additionalRays=0 filmChanged=0 "
+			"rendererPhysicsChanged=0\n",
+			side ? "LIGHT" : "EYE", wrapped,
+			mlHero15qfCounters[side][ML15QF_NATIVE_ACCEPTED].load(std::memory_order_relaxed),
+			mlHero15qfCounters[side][ML15QF_NATIVE_BLACK].load(std::memory_order_relaxed),
+			mlHero15qfCounters[side][ML15QF_REFLECT].load(std::memory_order_relaxed),
+			mlHero15qfCounters[side][ML15QF_TRANSMIT].load(std::memory_order_relaxed),
+			mlHero15qfCounters[side][ML15QF_SPECULAR_TRANSMIT].load(std::memory_order_relaxed),
+			mlHero15qfCounters[side][ML15QF_INNER_DISPERSION_USED].load(std::memory_order_relaxed),
+			outerGate,
+			mlHero15qfCounters[side][ML15QF_LIVE_PACKET_SPECULAR_TRANSMIT].load(std::memory_order_relaxed),
+			missed,
+			mlHero15qfCounters[side][ML15QF_INVALID_SAMPLE_OR_PDF].load(std::memory_order_relaxed),
+			wrapped > 0ull ? 1u : 0u,
+			(missed > 0ull && outerGate == 0ull) ? 1u : 0u);
+	}
+}
+
+// phase15qg: production-fix accounting for the deliberately narrow
+// GlossyCoating -> ideal Glass route. These counters observe the live helper
+// and packet collapse; they never participate in an acceptance decision.
+enum MLHeroGlossyGlassFixCounter15qg : u_int {
+	ML15QG_SPECULAR_EVENTS = 0u,
+	ML15QG_DISPERSIVE_TRANSMIT_CANDIDATES = 1u,
+	ML15QG_SPECTRAL_HELPER_APPLIED = 2u,
+	ML15QG_SPECTRAL_HELPER_REJECTED = 3u,
+	ML15QG_COLLAPSE_APPLIED = 4u,
+	ML15QG_COLLAPSE_MISSED = 5u,
+	ML15QG_INVALID_FACTOR = 6u,
+	ML15QG_COUNTER_COUNT = 7u
+};
+static std::atomic<unsigned long long>
+	mlHero15qgCounters[2][ML15QG_COUNTER_COUNT];
+
+static void MLHeroReset15qg() {
+	for (u_int side = 0u; side < 2u; ++side)
+		for (u_int counter = 0u; counter < ML15QG_COUNTER_COUNT; ++counter)
+			mlHero15qgCounters[side][counter].store(0ull,
+					std::memory_order_relaxed);
+}
+
+static void MLHeroSummary15qg(FILE *f) {
+	for (u_int side = 0u; side < 2u; ++side) {
+		const auto candidate =
+			mlHero15qgCounters[side][ML15QG_DISPERSIVE_TRANSMIT_CANDIDATES]
+				.load(std::memory_order_relaxed);
+		const auto applied =
+			mlHero15qgCounters[side][ML15QG_SPECTRAL_HELPER_APPLIED]
+				.load(std::memory_order_relaxed);
+		const auto rejected =
+			mlHero15qgCounters[side][ML15QG_SPECTRAL_HELPER_REJECTED]
+				.load(std::memory_order_relaxed);
+		const auto collapsed =
+			mlHero15qgCounters[side][ML15QG_COLLAPSE_APPLIED]
+				.load(std::memory_order_relaxed);
+		const auto missed =
+			mlHero15qgCounters[side][ML15QG_COLLAPSE_MISSED]
+				.load(std::memory_order_relaxed);
+		const auto invalid =
+			mlHero15qgCounters[side][ML15QG_INVALID_FACTOR]
+				.load(std::memory_order_relaxed);
+		fprintf(f,
+			"phase15qg GLOSSYCOATING_GLASS_FIX_SUMMARY side=%s "
+			"specularEvents=%llu dispersiveTransmitCandidates=%llu "
+			"spectralHelperApplied=%llu spectralHelperRejected=%llu "
+			"collapseApplied=%llu collapseMissed=%llu invalidFactor=%llu "
+			"candidateAccountingPass=%u helperCoveragePass=%u "
+			"collapseCoveragePass=%u finitePass=%u pass=%u "
+			"directWrapperOnly=1 baseType=GLASS nestedWrappersExcluded=1 "
+			"pdfChanged=0 misChanged=0 directionsChanged=0 samplerChanged=0 "
+			"additionalRays=0 filmChanged=1 rendererPhysicsChanged=1\n",
+			side ? "LIGHT" : "EYE",
+			mlHero15qgCounters[side][ML15QG_SPECULAR_EVENTS].load(
+				std::memory_order_relaxed), candidate, applied, rejected,
+			collapsed, missed, invalid,
+			(applied + rejected == candidate) ? 1u : 0u,
+			(candidate == applied && rejected == 0ull) ? 1u : 0u,
+			(candidate == collapsed && missed == 0ull) ? 1u : 0u,
+			invalid == 0ull ? 1u : 0u,
+			(candidate > 0ull && candidate == applied && candidate == collapsed &&
+				rejected == 0ull && missed == 0ull && invalid == 0ull) ? 1u : 0u);
+	}
+}
+
+// phase15qh: classify the exceptionally rare phase15qg helper rejection.
+// Counters and detail lines are diagnostic-only and consume no samples.
+static std::atomic<unsigned long long>
+	mlHero15qhRejectReasons[2][MLHERO_GLASS_REJECT_REASON_COUNT_15QH];
+static std::atomic<unsigned long long> mlHero15qhDetailTickets[2];
+
+static const char *MLHeroRejectReasonName15qh(const u_int reason) {
+	switch (reason) {
+		case MLHERO_GLASS_REJECT_NONE_15QH: return "NONE";
+		case MLHERO_GLASS_REJECT_INPUT_15QH: return "INPUT";
+		case MLHERO_GLASS_REJECT_NOT_EVALUATED_15QH: return "NOT_EVALUATED";
+		case MLHERO_GLASS_REJECT_WRAPPER_CONTRACT_15QH: return "WRAPPER_CONTRACT";
+		case MLHERO_GLASS_REJECT_OUTER_FIXED_GRAZING_15QH: return "OUTER_FIXED_GRAZING";
+		case MLHERO_GLASS_REJECT_BASE_SELECTION_WEIGHT_15QH: return "BASE_SELECTION_WEIGHT";
+		case MLHERO_GLASS_REJECT_BASE_PDF_15QH: return "BASE_PDF";
+		case MLHERO_GLASS_REJECT_BASE_HELPER_15QH: return "BASE_HELPER";
+		case MLHERO_GLASS_REJECT_BASE_HELPER_TIR_15QH: return "BASE_HELPER_TIR";
+		case MLHERO_GLASS_REJECT_OUTER_GEOMETRY_GRAZING_15QH: return "OUTER_GEOMETRY_GRAZING";
+		case MLHERO_GLASS_REJECT_WRAPPER_SIDE_EVENT_15QH: return "WRAPPER_SIDE_EVENT";
+		case MLHERO_GLASS_REJECT_WRAPPER_MULTIPLIER_15QH: return "WRAPPER_MULTIPLIER";
+		case MLHERO_GLASS_REJECT_DIRECT_MATERIAL_15QH: return "DIRECT_MATERIAL";
+		case MLHERO_GLASS_REJECT_DIRECT_HELPER_15QH: return "DIRECT_HELPER";
+		case MLHERO_GLASS_REJECT_DIRECTION_NONFINITE_15QH: return "DIRECTION_NONFINITE";
+		case MLHERO_GLASS_REJECT_DIRECTION_TOLERANCE_15QH: return "DIRECTION_TOLERANCE";
+		case MLHERO_GLASS_REJECT_ADJOINT_COS_15QH: return "ADJOINT_COS";
+		case MLHERO_GLASS_REJECT_FINAL_VALUE_15QH: return "FINAL_VALUE";
+		default: return "OUT_OF_RANGE";
+	}
+}
+
+static void MLHeroReset15qh() {
+	for (u_int side = 0u; side < 2u; ++side) {
+		mlHero15qhDetailTickets[side].store(0ull, std::memory_order_relaxed);
+		for (u_int reason = 0u; reason < MLHERO_GLASS_REJECT_REASON_COUNT_15QH;
+				++reason)
+			mlHero15qhRejectReasons[side][reason].store(0ull,
+					std::memory_order_relaxed);
+	}
+}
+
+static void MLHeroSummary15qh(FILE *f) {
+	for (u_int side = 0u; side < 2u; ++side) {
+		unsigned long long classified = 0ull;
+		for (u_int reason = 1u; reason < MLHERO_GLASS_REJECT_REASON_COUNT_15QH;
+				++reason)
+			classified += mlHero15qhRejectReasons[side][reason].load(
+				std::memory_order_relaxed);
+		const unsigned long long qgRejected =
+			mlHero15qgCounters[side][ML15QG_SPECTRAL_HELPER_REJECTED].load(
+				std::memory_order_relaxed);
+		fprintf(f,
+			"phase15qh GLOSSYCOATING_GLASS_REJECT_SUMMARY side=%s "
+			"qgRejected=%llu classified=%llu none=%llu input=%llu notEvaluated=%llu "
+			"wrapperContract=%llu outerFixedGrazing=%llu "
+			"baseSelectionWeight=%llu basePdf=%llu baseHelper=%llu baseHelperTIR=%llu "
+			"outerGeometryGrazing=%llu wrapperSideEvent=%llu "
+			"wrapperMultiplier=%llu directMaterial=%llu directHelper=%llu "
+			"directionNonfinite=%llu directionTolerance=%llu adjointCos=%llu "
+			"finalValue=%llu accountingPass=%u diagnosticOnly=1 "
+			"extraBSDFQueries=0 extraTextureQueries=0 extraSamplerDimensions=0 "
+			"additionalRays=0 filmChanged=0 rendererPhysicsChanged=0\n",
+			side ? "LIGHT" : "EYE", qgRejected, classified,
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_NONE_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_INPUT_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_NOT_EVALUATED_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_WRAPPER_CONTRACT_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_OUTER_FIXED_GRAZING_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_BASE_SELECTION_WEIGHT_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_BASE_PDF_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_BASE_HELPER_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_BASE_HELPER_TIR_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_OUTER_GEOMETRY_GRAZING_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_WRAPPER_SIDE_EVENT_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_WRAPPER_MULTIPLIER_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_DIRECT_MATERIAL_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_DIRECT_HELPER_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_DIRECTION_NONFINITE_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_DIRECTION_TOLERANCE_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_ADJOINT_COS_15QH].load(std::memory_order_relaxed),
+			mlHero15qhRejectReasons[side][MLHERO_GLASS_REJECT_FINAL_VALUE_15QH].load(std::memory_order_relaxed),
+			classified == qgRejected ? 1u : 0u);
+	}
+}
+
+// phase15qi: prove that event/outer-side disagreements now follow the exact
+// native GlossyCoating filtering branch and no longer reject spectral Glass.
+enum MLHeroGlossyGlassSideFixCounter15qi : u_int {
+	ML15QI_MISMATCH_CANDIDATES = 0u,
+	ML15QI_HELPER_APPLIED,
+	ML15QI_HELPER_REJECTED,
+	ML15QI_BACKFACE_NO_COATING,
+	ML15QI_FRONTFACE_REFLECTION_FILTER,
+	ML15QI_TRANSMISSION_FILTER,
+	ML15QI_COUNTER_COUNT
+};
+static std::atomic<unsigned long long>
+	mlHero15qiCounters[2][ML15QI_COUNTER_COUNT];
+
+static void MLHeroReset15qi() {
+	for (u_int side = 0u; side < 2u; ++side)
+		for (u_int counter = 0u; counter < ML15QI_COUNTER_COUNT; ++counter)
+			mlHero15qiCounters[side][counter].store(0ull,
+					std::memory_order_relaxed);
+}
+
+static void MLHeroSummary15qi(FILE *f) {
+	for (u_int side = 0u; side < 2u; ++side) {
+		const unsigned long long candidates =
+			mlHero15qiCounters[side][ML15QI_MISMATCH_CANDIDATES].load(
+				std::memory_order_relaxed);
+		const unsigned long long applied =
+			mlHero15qiCounters[side][ML15QI_HELPER_APPLIED].load(
+				std::memory_order_relaxed);
+		const unsigned long long rejected =
+			mlHero15qiCounters[side][ML15QI_HELPER_REJECTED].load(
+				std::memory_order_relaxed);
+		const unsigned long long backface =
+			mlHero15qiCounters[side][ML15QI_BACKFACE_NO_COATING].load(
+				std::memory_order_relaxed);
+		const unsigned long long frontface =
+			mlHero15qiCounters[side][ML15QI_FRONTFACE_REFLECTION_FILTER].load(
+				std::memory_order_relaxed);
+		const unsigned long long transmission =
+			mlHero15qiCounters[side][ML15QI_TRANSMISSION_FILTER].load(
+				std::memory_order_relaxed);
+		fprintf(f,
+			"phase15qi GLOSSYCOATING_GLASS_SIDE_FIX_SUMMARY side=%s "
+			"mismatchCandidates=%llu helperApplied=%llu helperRejected=%llu "
+			"backfaceNoCoating=%llu frontfaceReflectionFilter=%llu "
+			"transmissionFilter=%llu candidateAccountingPass=%u "
+			"routeAccountingPass=%u coveragePass=%u nativeSideRuleMatched=1 "
+			"directionChanged=0 pdfChanged=0 misChanged=0 samplerChanged=0 "
+			"additionalRays=0 filmChanged=1 rendererPhysicsChanged=1\n",
+			side ? "LIGHT" : "EYE", candidates, applied, rejected,
+			backface, frontface, transmission,
+			(applied + rejected == candidates) ? 1u : 0u,
+			(backface + frontface + transmission == candidates) ? 1u : 0u,
+			(candidates == 0ull ||
+				(candidates == applied && rejected == 0ull)) ? 1u : 0u);
+	}
 }
 
 struct MLHeroGlossy2DLSPrepared15nd {
@@ -10707,6 +11474,13 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
 		SampleResult &eyeSampleResult, const float u0) const {
 	BiDirCPURenderEngine *engine = (BiDirCPURenderEngine *)renderEngine;
 	auto& scene = engine->renderConfig.GetScene();
+	const bool sdsCandidate15ra = MLBlackEnabled15ra() &&
+		lightVertex.mlBlackFiniteLightSource15ra &&
+		eyeVertex.mlBlackGlassTransmitHistory15ra &&
+		lightVertex.mlBlackGlassTransmitHistory15ra;
+	if (sdsCandidate15ra)
+		mlBlack15ra[MLB15RA_CV_SDS_CANDIDATE].fetch_add(1ull,
+			std::memory_order_relaxed);
 	if (mlHeroPrivateConnection15ni && mlHeroPrivateConnection15ni->active)
 		mlHeroPrivateConnection15ni->entered = true;
 
@@ -10719,6 +11493,9 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
 	float eyeBsdfPdfW, eyeBsdfRevPdfW;
 	BSDFEvent eyeEvent;
 	const Spectrum eyeBsdfEval = eyeVertex.bsdf.Evaluate(p2pDir, &eyeEvent, &eyeBsdfPdfW, &eyeBsdfRevPdfW);
+	if (sdsCandidate15ra && eyeBsdfEval.Black())
+		mlBlack15ra[MLB15RA_CV_SDS_EYE_REJECT].fetch_add(1ull,
+			std::memory_order_relaxed);
 
 	if (!eyeBsdfEval.Black()) {
 		if (mlHeroPrivateConnection15ni && mlHeroPrivateConnection15ni->active)
@@ -10727,6 +11504,9 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
 		float lightBsdfPdfW, lightBsdfRevPdfW;
 		BSDFEvent lightEvent;
 		const Spectrum lightBsdfEval = lightVertex.bsdf.Evaluate(-p2pDir, &lightEvent, &lightBsdfPdfW, &lightBsdfRevPdfW);
+		if (sdsCandidate15ra && lightBsdfEval.Black())
+			mlBlack15ra[MLB15RA_CV_SDS_LIGHT_REJECT].fetch_add(1ull,
+				std::memory_order_relaxed);
 
 		if (!lightBsdfEval.Black()) {
 			if (mlHeroPrivateConnection15ni && mlHeroPrivateConnection15ni->active)
@@ -10765,8 +11545,20 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
 				lightVertex.bsdf.hitPoint.interiorVolume :
 				lightVertex.bsdf.hitPoint.exteriorVolume
 			);
-			if (!scene.Intersect(device, LIGHT_RAY | INDIRECT_RAY | SHADOW_RAY, &volInfo, u0, &p2pRay, &p2pRayHit, &bsdfConn,
-					&connectionThroughput)) {
+			const bool connectionBlocked15ra = scene.Intersect(device,
+				LIGHT_RAY | INDIRECT_RAY | SHADOW_RAY, &volInfo, u0,
+				&p2pRay, &p2pRayHit, &bsdfConn, &connectionThroughput);
+			if (sdsCandidate15ra && connectionBlocked15ra) {
+				mlBlack15ra[MLB15RA_CV_SDS_BLOCKED].fetch_add(1ull,
+					std::memory_order_relaxed);
+				if (bsdfConn.GetMaterialType() == GLASS)
+					mlBlack15ra[MLB15RA_CV_SDS_BLOCKED_GLASS].fetch_add(
+						1ull, std::memory_order_relaxed);
+			}
+			if (!connectionBlocked15ra) {
+				if (sdsCandidate15ra)
+					mlBlack15ra[MLB15RA_CV_SDS_VISIBLE].fetch_add(1ull,
+						std::memory_order_relaxed);
 				// Nothing was hit, the light path vertex is visible
 				if (mlHeroPrivateConnection15ni && mlHeroPrivateConnection15ni->active)
 					mlHeroPrivateConnection15ni->visibleConnection = true;
@@ -11142,6 +11934,18 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
                     failureMask15fa |= ML15FA_NO_PACKET;
 // 15fa END diagnostic-only
 				bool mlHero15oUsedSpectral = false;
+				const bool eyeMatteCandidate15qe =
+					eyeVertex.bsdf.GetMaterialType() == MATTE &&
+					!MLHeroIsScalarSpectrum(eyeBsdfEval);
+				const bool lightMatteCandidate15qe =
+					lightVertex.bsdf.GetMaterialType() == MATTE &&
+					!MLHeroIsScalarSpectrum(lightBsdfEval);
+				if (eyeMatteCandidate15qe && MLHeroCurrentDiagnosticsEnabled15cq())
+					mlHero15qeCandidates[ML15QE_CONNECT_VERTICES_EYE].fetch_add(
+						1ull, std::memory_order_relaxed);
+				if (lightMatteCandidate15qe && MLHeroCurrentDiagnosticsEnabled15cq())
+					mlHero15qeCandidates[ML15QE_CONNECT_VERTICES_LIGHT].fetch_add(
+						1ull, std::memory_order_relaxed);
 // 15nf BEGIN visible fail-closed Glossy2 ConnectVertices fix
                 const bool eyeIsGlossy215nf =
                     eyeVertex.bsdf.GetMaterialType() == GLOSSY2;
@@ -11273,6 +12077,15 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
 							anyExplicitMetal2 = true;
 						}
 
+						const bool eyeMatteOK15qe = !eyeMatteCandidate15qe ||
+							MLHeroMatteEndpointValue15qe(eyeBsdfEval, waveLength,
+								engine->mlHeroMatteBasisCompensation,
+								ML15QE_CONNECT_VERTICES_EYE, &eyeLaneBsdf);
+						const bool lightMatteOK15qe = !lightMatteCandidate15qe ||
+							MLHeroMatteEndpointValue15qe(lightBsdfEval, waveLength,
+								engine->mlHeroMatteBasisCompensation,
+								ML15QE_CONNECT_VERTICES_LIGHT, &lightLaneBsdf);
+
 // 15nf BEGIN
                         bool eyeGlossyOK15nf = true;
                         bool lightGlossyOK15nf = true;
@@ -11376,7 +12189,8 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
 // 15fa BEGIN diagnostic-only
                         if (auditConnection15fa) checkedLanes15fa = lane + 1u;
 // 15fa END diagnostic-only
-                        if (!roughEndpointOK15et || !eyeOK15fe || !lightOK15fe ||
+						if (!eyeMatteOK15qe || !lightMatteOK15qe ||
+								!roughEndpointOK15et || !eyeOK15fe || !lightOK15fe ||
                                 !eyeGlossyOK15nf || !lightGlossyOK15nf ||
 								!eyeMixOK15nm || !lightMixOK15nm ||
                                 !MLHeroIsScalarSpectrum(eyeLaneBsdf) ||
@@ -11391,6 +12205,8 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
                                 if (!lightGlossyOK15nf) failureMask15fa |= ML15FA_LIGHT_ENDPOINT;
 								if (!eyeMixOK15nm) failureMask15fa |= ML15FA_EYE_ENDPOINT;
 								if (!lightMixOK15nm) failureMask15fa |= ML15FA_LIGHT_ENDPOINT;
+								if (!eyeMatteOK15qe) failureMask15fa |= ML15FA_EYE_ENDPOINT;
+								if (!lightMatteOK15qe) failureMask15fa |= ML15FA_LIGHT_ENDPOINT;
                                 if (!MLHeroIsScalarSpectrum(eyeLaneBsdf)) failureMask15fa |= ML15FA_EYE_ENDPOINT;
                                 if (!MLHeroIsScalarSpectrum(lightLaneBsdf)) failureMask15fa |= ML15FA_LIGHT_ENDPOINT;
                             }
@@ -11417,9 +12233,10 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
 // 15ne END diagnostic-only
 
 // 15fb BEGIN
-                    const bool legacyActivation15fb = anyExplicitMetal2 ||
+					const bool legacyActivation15fb = anyExplicitMetal2 ||
                         anyExplicitGlossy215nf || anyRoughEndpoint15et ||
-						anyExplicitMix15nm ||
+						anyExplicitMix15nm || eyeMatteCandidate15qe ||
+						lightMatteCandidate15qe ||
                         eyeVertex.mlHeroSpectralGlassHistory || lightVertex.mlHeroSpectralGlassHistory;
                     const bool neutralMattePermission15fb = !legacyActivation15fb &&
                         MLHeroNeutralMattePair15fb(eyeVertex, lightVertex, eyeBsdfEval, lightBsdfEval, connectionThroughput);
@@ -11735,6 +12552,22 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
 					}
 				}
 
+				if (eyeMatteCandidate15qe && MLHeroCurrentDiagnosticsEnabled15cq()) {
+					if (mlHero15oUsedSpectral)
+						mlHero15qeSpectralApplied[ML15QE_CONNECT_VERTICES_EYE].fetch_add(
+							1ull, std::memory_order_relaxed);
+					else
+						mlHero15qeRgbFallback[ML15QE_CONNECT_VERTICES_EYE].fetch_add(
+							1ull, std::memory_order_relaxed);
+				}
+				if (lightMatteCandidate15qe && MLHeroCurrentDiagnosticsEnabled15cq()) {
+					if (mlHero15oUsedSpectral)
+						mlHero15qeSpectralApplied[ML15QE_CONNECT_VERTICES_LIGHT].fetch_add(
+							1ull, std::memory_order_relaxed);
+					else
+						mlHero15qeRgbFallback[ML15QE_CONNECT_VERTICES_LIGHT].fetch_add(
+							1ull, std::memory_order_relaxed);
+				}
 				if (!mlHero15oUsedSpectral) {
 // 15nf BEGIN
                     if (chromaticGlossyConnection15nf)
@@ -11789,6 +12622,12 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
 void BiDirCPURenderThread::ConnectToEye(const float time,
 		const PathVertexVM &lightVertex, const float u0,
 		const Point &lensPoint, vector<SampleResult> &sampleResults) const {
+	const bool postGlass15ra = MLBlackEnabled15ra() &&
+		mlBlack15raConnectToEyePostGlass &&
+		lightVertex.mlBlackFiniteLightSource15ra;
+	if (postGlass15ra)
+		mlBlack15ra[MLB15RA_CTE_POST_GLASS_CALL].fetch_add(1ull,
+			std::memory_order_relaxed);
 	MLHeroPrivateConnectToEyeCapture15oz *capture15oz =
 		mlHeroPrivateConnectToEye15oz;
 	if (capture15oz && capture15oz->active) {
@@ -11798,6 +12637,9 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
 	}
 	// I don't connect camera invisible objects with the eye
 	if (lightVertex.bsdf.IsCameraInvisible()) {
+		if (postGlass15ra)
+			mlBlack15ra[MLB15RA_CTE_POST_GLASS_LOCAL_REJECT].fetch_add(
+				1ull, std::memory_order_relaxed);
 		if (capture15oz && capture15oz->active)
 			capture15oz->outcome = 1u;
 		return;
@@ -11840,6 +12682,9 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
 	}
 
 	if (!sampleSuccess) {
+		if (postGlass15ra)
+			mlBlack15ra[MLB15RA_CTE_POST_GLASS_LOCAL_REJECT].fetch_add(
+				1ull, std::memory_order_relaxed);
 		if (capture15oz && capture15oz->active)
 			capture15oz->outcome = 2u;
 		return;
@@ -11851,6 +12696,9 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
 	const Spectrum bsdfEval = lightVertex.bsdf.Evaluate(-eyeDir, &event, &bsdfPdfW, &bsdfRevPdfW);
 
 	if (bsdfEval.Black()) {
+		if (postGlass15ra)
+			mlBlack15ra[MLB15RA_CTE_POST_GLASS_LOCAL_REJECT].fetch_add(
+				1ull, std::memory_order_relaxed);
 		if (capture15oz && capture15oz->active)
 			capture15oz->outcome = 3u;
 		return;
@@ -11876,10 +12724,20 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
 			&connectionThroughput);
 
 	if (shadowIntersection) {
+		if (postGlass15ra) {
+			mlBlack15ra[MLB15RA_CTE_POST_GLASS_BLOCKED].fetch_add(1ull,
+				std::memory_order_relaxed);
+			if (bsdfConn.GetMaterialType() == GLASS)
+				mlBlack15ra[MLB15RA_CTE_POST_GLASS_BLOCKED_GLASS].fetch_add(
+					1ull, std::memory_order_relaxed);
+		}
 		if (capture15oz && capture15oz->active)
 			capture15oz->outcome = 4u;
 		return;
 	}
+	if (postGlass15ra)
+		mlBlack15ra[MLB15RA_CTE_POST_GLASS_VISIBLE].fetch_add(1ull,
+			std::memory_order_relaxed);
 
     const float rawCameraReverse15fn=bsdfRevPdfW;
     if (mlHeroState15fh.enabled) MLHeroRRAudit15fk(4,lightVertex.depth,lightVertex.bsdf.GetMaterialType(),event,bsdfEval,bsdfPdfW,bsdfRevPdfW,engine->rrImportanceCap,RenderEngine::RussianRouletteProb(bsdfEval,engine->rrImportanceCap),((engine->GetType() != slg::BIDIRCPU) && (lightVertex.depth >= engine->rrDepth)),((engine->GetType() != slg::BIDIRCPU) && (lightVertex.depth >= engine->rrDepth)),false);
@@ -11930,6 +12788,17 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
 	// spectral through the endpoint and reconstruct RGB only at the end.
 	Spectrum radiance;
 	bool mlHero15sUsedSpectral = false;
+	const bool mlHeroMatteCandidate15qe =
+		lightVertex.bsdf.GetMaterialType() == MATTE &&
+		!MLHeroIsScalarSpectrum(bsdfEval);
+	if (mlHeroMatteCandidate15qe && MLHeroCurrentDiagnosticsEnabled15cq())
+		mlHero15qeCandidates[ML15QE_CONNECT_TO_EYE].fetch_add(
+			1ull, std::memory_order_relaxed);
+	u_int mlHero15qdMask = 0u, mlHero15qdFailedLane = 8u;
+	u_int mlHero15qdCheckedLanes = 0u;
+	Spectrum mlHero15qdFailedEndpoint(0.f);
+	if (lightVertex.mlHeroLaneCount <= 1u)
+		mlHero15qdMask |= ML15QD_NO_PACKET;
 
 	if (lightVertex.mlHeroLaneCount > 1u) {
 		const u_int laneCount = lightVertex.mlHeroLaneCount;
@@ -11942,6 +12811,12 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
 		const bool lightTPScalar15oz = MLHeroAllLanesScalar(lightVertex);
 		const bool connectionScalar15oz =
 			MLHeroIsScalarSpectrum(connectionThroughput);
+		if (!lanePlan15oz.valid)
+			mlHero15qdMask |= ML15QD_LANE_PLAN;
+		if (!lightTPScalar15oz)
+			mlHero15qdMask |= ML15QD_PATH_TP;
+		if (!connectionScalar15oz)
+			mlHero15qdMask |= ML15QD_CONNECTION;
 		if (capture15oz && capture15oz->active) {
 			capture15oz->gateObserved = true;
 			capture15oz->splitContract = privateSplitChild15oz;
@@ -11965,6 +12840,7 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
 
 		for (u_int lane = lanePlan15oz.begin; lane < lanePlan15oz.end; ++lane) {
 			const float waveLength = lightVertex.mlHeroLaneWaveLength[lane];
+			++mlHero15qdCheckedLanes;
 
 			Spectrum laneBsdf = bsdfEval;
 			Spectrum explicitBsdf;
@@ -11973,6 +12849,10 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
 				laneBsdf = explicitBsdf;
 				explicitMetal2 = true;
 			}
+			const bool matteEndpointOK15qe = !mlHeroMatteCandidate15qe ||
+				MLHeroMatteEndpointValue15qe(bsdfEval, waveLength,
+					engine->mlHeroMatteBasisCompensation,
+					ML15QE_CONNECT_TO_EYE, &laneBsdf);
 
 			bool roughEndpointOK15et = true;
             if (lightVertex.bsdf.GetMaterialType() == ROUGHGLASS)
@@ -11982,7 +12862,19 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
             const bool cameraOK15fe = cameraReady15fe && (!cameraIsTranslucent15fe ||
                 MLHeroTranslucentValue15fe(cameraTranslucent15fe, waveLength, &laneBsdf));
 // 15fe END
-            if (!roughEndpointOK15et || !cameraOK15fe || !MLHeroIsScalarSpectrum(laneBsdf)) {
+			const bool endpointScalar15qd = MLHeroIsScalarSpectrum(laneBsdf);
+			if (!roughEndpointOK15et)
+				mlHero15qdMask |= ML15QD_ROUGH_HELPER;
+			if (!cameraOK15fe)
+				mlHero15qdMask |= ML15QD_TRANSLUCENT_HELPER;
+			if (!matteEndpointOK15qe)
+				mlHero15qdMask |= ML15QD_ENDPOINT;
+			if (!endpointScalar15qd)
+				mlHero15qdMask |= ML15QD_ENDPOINT;
+			if (!matteEndpointOK15qe || !roughEndpointOK15et ||
+					!cameraOK15fe || !endpointScalar15qd) {
+				mlHero15qdFailedLane = lane;
+				mlHero15qdFailedEndpoint = laneBsdf;
 				endpointUsable = false;
 				break;
 			}
@@ -12101,10 +12993,22 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
 		}
 	}
 
+	if (mlHeroMatteCandidate15qe && MLHeroCurrentDiagnosticsEnabled15cq()) {
+		if (mlHero15sUsedSpectral)
+			mlHero15qeSpectralApplied[ML15QE_CONNECT_TO_EYE].fetch_add(
+				1ull, std::memory_order_relaxed);
+		else
+			mlHero15qeRgbFallback[ML15QE_CONNECT_TO_EYE].fetch_add(
+				1ull, std::memory_order_relaxed);
+	}
 	if (!mlHero15sUsedSpectral) {
 		radiance = (misWeight * fluxToRadianceFactor) *
 			connectionThroughput * lightVertex.throughput * bsdfEval;
 	}
+	MLHeroRecordGate15qd(ML15QD_CONNECT_TO_EYE, mlHero15sUsedSpectral,
+		mlHero15qdMask, lightVertex, bsdfEval, connectionThroughput,
+		mlHero15qdFailedEndpoint, mlHero15qdFailedLane,
+		mlHero15qdCheckedLanes, ~0u, ~0u);
 	if (capture15oz && capture15oz->active) {
 		capture15oz->outcome = 5u;
 		capture15oz->reachedContribution = true;
@@ -12174,6 +13078,39 @@ void BiDirCPURenderThread::DirectLightSampling(const float time,
 					// Check if the light source is visible
 					const bool occluded = scene.Intersect(device, EYE_RAY | SHADOW_RAY, &volInfo, u4,
 							&shadowRay, &shadowRayHit, &shadowBsdf, &connectionThroughput);
+
+					// phase15ra: classify the native straight DLS visibility test. A
+					// normal Glass first hit proves that this estimator cannot bend the
+					// connection ray toward the selected finite light.
+					if (MLBlackEnabled15ra()) {
+						const bool environmental15ra = light->IsEnvironmental();
+						const u_int test15ra = environmental15ra ?
+							MLB15RA_DLS_ENV_TEST : MLB15RA_DLS_FINITE_TEST;
+						const u_int visible15ra = environmental15ra ?
+							MLB15RA_DLS_ENV_VISIBLE : MLB15RA_DLS_FINITE_VISIBLE;
+						const u_int occluded15ra = environmental15ra ?
+							MLB15RA_DLS_ENV_OCCLUDED : MLB15RA_DLS_FINITE_OCCLUDED;
+						const u_int glass15ra = environmental15ra ?
+							MLB15RA_DLS_ENV_BLOCKED_GLASS : MLB15RA_DLS_FINITE_BLOCKED_GLASS;
+						mlBlack15ra[test15ra].fetch_add(1ull, std::memory_order_relaxed);
+						mlBlack15ra[occluded ? occluded15ra : visible15ra].fetch_add(
+							1ull, std::memory_order_relaxed);
+						const bool blockedByGlass15ra = occluded &&
+							shadowBsdf.GetMaterialType() == GLASS;
+						if (blockedByGlass15ra)
+							mlBlack15ra[glass15ra].fetch_add(1ull,
+								std::memory_order_relaxed);
+						if (!environmental15ra && mlBlack15raEyePostGlass) {
+							mlBlack15ra[MLB15RA_DLS_FINITE_EYE_POST_GLASS_TEST].fetch_add(
+								1ull, std::memory_order_relaxed);
+							if (!occluded)
+								mlBlack15ra[MLB15RA_DLS_FINITE_EYE_POST_GLASS_VISIBLE].fetch_add(
+									1ull, std::memory_order_relaxed);
+							else if (blockedByGlass15ra)
+								mlBlack15ra[MLB15RA_DLS_FINITE_EYE_POST_GLASS_BLOCKED_GLASS].fetch_add(
+									1ull, std::memory_order_relaxed);
+						}
+					}
 
 					if (!occluded) {
 						// I'm ignoring volume emission because it is not sampled in
@@ -12279,6 +13216,17 @@ void BiDirCPURenderThread::DirectLightSampling(const float time,
 						// Unsupported/non-scalar cases fall back to original classic RGB.
 						Spectrum mlHeroDirectLightRadiance;
 						bool mlHero15qUsedSpectral = false;
+						const bool mlHeroMatteCandidate15qe =
+							eyeVertex.bsdf.GetMaterialType() == MATTE &&
+							!MLHeroIsScalarSpectrum(bsdfEval);
+						if (mlHeroMatteCandidate15qe && MLHeroCurrentDiagnosticsEnabled15cq())
+							mlHero15qeCandidates[ML15QE_DLS].fetch_add(
+								1ull, std::memory_order_relaxed);
+						u_int mlHero15qdMask = 0u, mlHero15qdFailedLane = 8u;
+						u_int mlHero15qdCheckedLanes = 0u;
+						Spectrum mlHero15qdFailedEndpoint(0.f);
+						if (eyeVertex.mlHeroLaneCount <= 1u)
+							mlHero15qdMask |= ML15QD_NO_PACKET;
 
 						if (eyeVertex.mlHeroLaneCount > 1u) {
 							const u_int laneCount = eyeVertex.mlHeroLaneCount;
@@ -12302,6 +13250,12 @@ void BiDirCPURenderThread::DirectLightSampling(const float time,
 								(float)lanePlan15nb.divisor;
 							const bool eyeTPScalar = MLHeroAllLanesScalar(eyeVertex);
 							const bool connectionScalar = MLHeroIsScalarSpectrum(connectionThroughput);
+							if (!lanePlan15nb.valid)
+								mlHero15qdMask |= ML15QD_LANE_PLAN;
+							if (!eyeTPScalar)
+								mlHero15qdMask |= ML15QD_PATH_TP;
+							if (!connectionScalar)
+								mlHero15qdMask |= ML15QD_CONNECTION;
 
 							bool endpointUsable = true;
 							bool roughEndpointOK15nc = true;
@@ -12342,6 +13296,7 @@ void BiDirCPURenderThread::DirectLightSampling(const float time,
 
 							for (u_int lane = laneBegin15nb; lane < laneEnd15nb; ++lane) {
 								const float waveLength = eyeVertex.mlHeroLaneWaveLength[lane];
+								++mlHero15qdCheckedLanes;
 
 								Spectrum laneBsdfEval = bsdfEval;
 								Spectrum explicitMetal2;
@@ -12381,6 +13336,11 @@ void BiDirCPURenderThread::DirectLightSampling(const float time,
 										MLHeroRecordMixLane15nm(ML15NL_DLS);
 									}
 								}
+								const bool matteEndpointOK15qe =
+									!mlHeroMatteCandidate15qe ||
+									MLHeroMatteEndpointValue15qe(bsdfEval, waveLength,
+										engine->mlHeroMatteBasisCompensation,
+										ML15QE_DLS, &laneBsdfEval);
 
 								bool roughEndpointOK15et = true;
                                 if (eyeVertex.bsdf.GetMaterialType() == ROUGHGLASS)
@@ -12396,10 +13356,24 @@ void BiDirCPURenderThread::DirectLightSampling(const float time,
 									roughEndpointOK15et;
 								translucentEndpointOK15nc = translucentEndpointOK15nc && directOK15fe;
 								bsdfValueScalar15nc = bsdfValueScalar15nc && scalar15nc;
-								if (!roughEndpointOK15et || !directOK15fe ||
+								if (!roughEndpointOK15et)
+									mlHero15qdMask |= ML15QD_ROUGH_HELPER;
+								if (!directOK15fe)
+									mlHero15qdMask |= ML15QD_TRANSLUCENT_HELPER;
+								if (!glossy2EndpointOK15nd)
+									mlHero15qdMask |= ML15QD_GLOSSY2_HELPER;
+								if (!mixEndpointOK15nm)
+									mlHero15qdMask |= ML15QD_MIX_HELPER;
+								if (!matteEndpointOK15qe)
+									mlHero15qdMask |= ML15QD_ENDPOINT;
+								if (!scalar15nc)
+									mlHero15qdMask |= ML15QD_ENDPOINT;
+								if (!matteEndpointOK15qe || !roughEndpointOK15et || !directOK15fe ||
 										!glossy2EndpointOK15nd || !mixEndpointOK15nm ||
 										!scalar15nc) {
 									failLane15nc = lane;
+									mlHero15qdFailedLane = lane;
+									mlHero15qdFailedEndpoint = laneBsdfEval;
 									endpointUsable = false;
 									break;
 								}
@@ -12581,12 +13555,25 @@ void BiDirCPURenderThread::DirectLightSampling(const float time,
 							}
 						}
 
+						if (mlHeroMatteCandidate15qe && MLHeroCurrentDiagnosticsEnabled15cq()) {
+							if (mlHero15qUsedSpectral)
+								mlHero15qeSpectralApplied[ML15QE_DLS].fetch_add(
+									1ull, std::memory_order_relaxed);
+							else
+								mlHero15qeRgbFallback[ML15QE_DLS].fetch_add(
+									1ull, std::memory_order_relaxed);
+						}
 						if (!mlHero15qUsedSpectral) {
 							mlHeroDirectLightRadiance = (misWeight * factor) *
 								eyeVertex.throughput *
 								connectionThroughput *
 								lightRadiance * bsdfEval;
 						}
+						MLHeroRecordGate15qd(ML15QD_DLS, mlHero15qUsedSpectral,
+							mlHero15qdMask, eyeVertex, bsdfEval, connectionThroughput,
+							mlHero15qdFailedEndpoint, mlHero15qdFailedLane,
+							mlHero15qdCheckedLanes, (u_int)light->GetType(),
+							light->GetID());
 
 						// 15nb records the exact value about to be added to the
 						// private SampleResult. Production calls never install this TLS
@@ -13487,6 +14474,10 @@ bool BiDirCPURenderThread::TraceLightPath(const float time,
 	PathVertexVM lightVertex;
     MLHeroParentPathEnd15ke endLight15ke(lightVertex, 1u);
 	lightVertex.lightID = light->GetID();
+	lightVertex.mlBlackFiniteLightSource15ra = !light->IsEnvironmental();
+	if (MLBlackEnabled15ra())
+		mlBlack15ra[light->IsEnvironmental() ? MLB15RA_LIGHT_ENV :
+			MLB15RA_LIGHT_FINITE].fetch_add(1ull, std::memory_order_relaxed);
 	
 	float lightEmitPdfW, lightDirectPdfW, cosThetaAtLight;
 	Ray lightRay;
@@ -13611,6 +14602,25 @@ bool BiDirCPURenderThread::TraceLightPath(const float time,
 
 			if (hit) {
 				// Something was hit
+				const bool postGlassArrival15ra =
+					lightVertex.mlBlackGlassTransmitHistory15ra;
+				const bool glassHit15ra = lightVertex.bsdf.GetMaterialType() == GLASS;
+				if (MLBlackEnabled15ra()) {
+					if (postGlassArrival15ra) {
+						mlBlack15ra[MLB15RA_LIGHT_POST_GLASS_HIT].fetch_add(
+							1ull, std::memory_order_relaxed);
+						if (!lightVertex.bsdf.IsDelta())
+							mlBlack15ra[MLB15RA_LIGHT_POST_GLASS_NONDELTA].fetch_add(
+								1ull, std::memory_order_relaxed);
+					}
+					if (glassHit15ra) {
+						mlBlack15ra[MLB15RA_LIGHT_GLASS_HIT].fetch_add(
+							1ull, std::memory_order_relaxed);
+						mlBlack15ra[lightVertex.bsdf.hitPoint.intoObject ?
+							MLB15RA_LIGHT_GLASS_INTO : MLB15RA_LIGHT_GLASS_OUT].fetch_add(
+								1ull, std::memory_order_relaxed);
+					}
+				}
 				
 				// Check if it is something with a not black shadow transparency
 				// and stop if it has. Direct light sampling will take care of
@@ -13672,12 +14682,18 @@ bool BiDirCPURenderThread::TraceLightPath(const float time,
 					sampler->GetSample2D(3u, &lensU0, &lensU1);
 					camera.SampleLens(time, lensU0, lensU1, &lensPoint);
 
+					mlBlack15raConnectToEyePostGlass = postGlassArrival15ra;
 					ConnectToEye(time, lightVertex, sampler->GetSample(sampleOffset + 1),
 							lensPoint, sampleResults);
+					mlBlack15raConnectToEyePostGlass = false;
 				}
 
-				if (lightVertex.depth >= engine->maxLightPathDepth)
+				if (lightVertex.depth >= engine->maxLightPathDepth) {
+					if (MLBlackEnabled15ra() && glassHit15ra)
+						mlBlack15ra[MLB15RA_LIGHT_GLASS_DEPTH_STOP].fetch_add(
+							1ull, std::memory_order_relaxed);
 					break;
+				}
 
 				//--------------------------------------------------------------
 				// Build the next vertex path ray
@@ -13687,6 +14703,23 @@ bool BiDirCPURenderThread::TraceLightPath(const float time,
 
 				const bool lightBounceAccepted15mb = Bounce(time, sampler,
 					sampleOffset + 2, &lightVertex, &lightRay);
+				if (MLBlackEnabled15ra() && glassHit15ra) {
+					mlBlack15ra[lightBounceAccepted15mb ?
+						MLB15RA_LIGHT_GLASS_BOUNCE_ACCEPTED :
+						MLB15RA_LIGHT_GLASS_BOUNCE_REJECTED].fetch_add(
+							1ull, std::memory_order_relaxed);
+					if (lightBounceAccepted15mb) {
+						if (lightVertex.bsdfEvent & TRANSMIT) {
+							mlBlack15ra[MLB15RA_LIGHT_GLASS_TRANSMIT].fetch_add(
+								1ull, std::memory_order_relaxed);
+							lightVertex.mlBlackGlassTransmitHistory15ra = true;
+						} else if (lightVertex.bsdfEvent & REFLECT)
+							mlBlack15ra[MLB15RA_LIGHT_GLASS_REFLECT].fetch_add(
+								1ull, std::memory_order_relaxed);
+					}
+					MLBlackGlassDetail15ra("LIGHT", lightVertex,
+						lightBounceAccepted15mb, lightRay);
+				}
 				DrainMLHeroShadowQueue15mb(time, sampler, &lightVertex, &lightRay,
 					nullptr, nullptr);
 				if (!lightBounceAccepted15mb)
@@ -13696,6 +14729,10 @@ bool BiDirCPURenderThread::TraceLightPath(const float time,
 				MLHeroLogLightScalarTrace(lightVertex, "after-bounce");
 			} else {
 				// Ray lost in space...
+				if (MLBlackEnabled15ra() &&
+						lightVertex.mlBlackGlassTransmitHistory15ra)
+					mlBlack15ra[MLB15RA_LIGHT_POST_GLASS_MISS].fetch_add(
+						1ull, std::memory_order_relaxed);
 				break;
 			}
 		}
@@ -13712,7 +14749,7 @@ static void MLHeroRRCandidate15fs(PathVertexVM *v, const Vector &direction,
         bool *etaValid, double *etaBeta) {
     *valid=false;*etaValid=false;*beta=0.;*etaBeta=0.;
     const bool transmit=(event & TRANSMIT)!=0;
-    if(v->bsdf.GetMaterialType()!=GLASS || !(event & SPECULAR)) {
+    if(!v->bsdf.IsMLHeroGlassFamily() || !(event & SPECULAR)) {
         // Other transmissive shaders need their own IOR convention audit.
         if(transmit)v->mlHeroRREtaValid15fs=false;
         return;
@@ -14009,6 +15046,87 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
 	// material operation. Preserve the native parent Sample() decision before
 	// any diagnostic evaluation or nested private Bounce() can overwrite it.
 	const bool nativeDispersionUsed15pdR2 = mlDispersionUsed;
+	// 15qf retained transition audit: inspect only metadata plus values already
+	// produced by the native GlossyCoating::Sample() call. In phase15qg the same
+	// counters prove that the formerly closed outer direct-Glass gate is open.
+	MaterialType glossyBaseType15qf = GLOSSYCOATING;
+	const bool glossyWrappedBaseGlass15qf =
+		MLHeroCurrentDiagnosticsEnabled15cq() &&
+		pathVertex->bsdf.GetMLHeroGlossyCoatingBaseTypeDiagnostic(
+			&glossyBaseType15qf) && glossyBaseType15qf == GLASS;
+	if (glossyWrappedBaseGlass15qf) {
+		const u_int side15qf = pathVertex->bsdf.hitPoint.fromLight ? 1u : 0u;
+		auto &counts15qf = mlHero15qfCounters[side15qf];
+		counts15qf[ML15QF_WRAPPED_BASE_GLASS].fetch_add(1ull,
+			std::memory_order_relaxed);
+		const bool accepted15qf = !bsdfSample.Black();
+		counts15qf[accepted15qf ? ML15QF_NATIVE_ACCEPTED : ML15QF_NATIVE_BLACK]
+			.fetch_add(1ull, std::memory_order_relaxed);
+		const bool reflect15qf = accepted15qf && (event & REFLECT);
+		const bool transmit15qf = accepted15qf && (event & TRANSMIT);
+		const bool specularTransmit15qf = transmit15qf && (event & SPECULAR);
+		if (reflect15qf)
+			counts15qf[ML15QF_REFLECT].fetch_add(1ull, std::memory_order_relaxed);
+		if (transmit15qf)
+			counts15qf[ML15QF_TRANSMIT].fetch_add(1ull, std::memory_order_relaxed);
+		if (specularTransmit15qf)
+			counts15qf[ML15QF_SPECULAR_TRANSMIT].fetch_add(1ull,
+				std::memory_order_relaxed);
+		if (nativeDispersionUsed15pdR2)
+			counts15qf[ML15QF_INNER_DISPERSION_USED].fetch_add(1ull,
+				std::memory_order_relaxed);
+		const bool outerGlassGate15qf = pathVertex->bsdf.HasMLHeroGlassDispersion();
+		if (outerGlassGate15qf)
+			counts15qf[ML15QF_OUTER_GLASS_GATE_TRUE].fetch_add(1ull,
+				std::memory_order_relaxed);
+		const bool livePacket15qf = specularTransmit15qf &&
+			!mlHero15buTerminatedAtBounceStart &&
+			pathVertex->mlHeroLaneCount >= 2u &&
+			pathVertex->mlHeroActiveWavelengthCount >= 2u;
+		if (livePacket15qf)
+			counts15qf[ML15QF_LIVE_PACKET_SPECULAR_TRANSMIT].fetch_add(1ull,
+				std::memory_order_relaxed);
+		const bool missedGate15qf = livePacket15qf &&
+			nativeDispersionUsed15pdR2 && !outerGlassGate15qf;
+		if (missedGate15qf)
+			counts15qf[ML15QF_MISSED_DISPERSIVE_COLLAPSE_GATE].fetch_add(1ull,
+				std::memory_order_relaxed);
+		const bool invalid15qf = accepted15qf &&
+			(!std::isfinite(bsdfPdfW) || bsdfPdfW <= 0.f ||
+			 bsdfSample.IsNaN() || bsdfSample.IsInf() || bsdfSample.IsNeg());
+		if (invalid15qf)
+			counts15qf[ML15QF_INVALID_SAMPLE_OR_PDF].fetch_add(1ull,
+				std::memory_order_relaxed);
+		if (specularTransmit15qf &&
+				mlHero15qfDetailTickets[side15qf].fetch_add(1ull,
+					std::memory_order_relaxed) < 32ull) {
+			std::lock_guard<std::recursive_mutex> lock15qf(mlHeroDebugLogMutex);
+			FILE *f15qf = MLHeroOpenAnyLog15gj("a");
+			if (f15qf) {
+				fprintf(f15qf,
+					"phase15qf GLOSSYCOATING_GLASS_GATE_DETAIL side=%s "
+					"materialID=%u depth=%u event=%u nativeAccepted=%u "
+					"innerDispersionUsed=%u outerGlassGate=%u "
+					"laneCount=%u activeCountBefore=%u "
+					"secondaryTerminatedBefore=%u livePacket=%u "
+					"missedDispersiveCollapseGate=%u pdfW=%.12g "
+					"sampleRGB=(%.9g,%.9g,%.9g) "
+					"nativeBSDFQueriesUnchanged=1 rendererPhysicsChanged=0\n",
+					side15qf ? "LIGHT" : "EYE",
+					pathVertex->bsdf.GetMaterialID(), pathVertex->depth,
+					(u_int)event, accepted15qf ? 1u : 0u,
+					nativeDispersionUsed15pdR2 ? 1u : 0u,
+					outerGlassGate15qf ? 1u : 0u,
+					pathVertex->mlHeroLaneCount,
+					pathVertex->mlHeroActiveWavelengthCount,
+					mlHero15buTerminatedAtBounceStart ? 1u : 0u,
+					livePacket15qf ? 1u : 0u, missedGate15qf ? 1u : 0u,
+					(double)bsdfPdfW, bsdfSample.c[0], bsdfSample.c[1],
+					bsdfSample.c[2]);
+				fclose(f15qf);
+			}
+		}
+	}
     slg::mlhero15lo::LastSample carPaintLast15lo;
     const bool hasCarPaintLast15lo = slg::mlhero15lo::Consume(&carPaintLast15lo);
     slg::mlhero15lq::LastSample velvetLast15lq;
@@ -16626,7 +17744,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
 	// history looking valid. The proven dispersive RoughGlass payload has
 	// already extended the history above and is the only non-ideal exception.
 	if (!pathVertex->bsdf.hitPoint.fromLight && (event & TRANSMIT) &&
-			pathVertex->bsdf.GetMaterialType() != GLASS &&
+			!pathVertex->bsdf.IsMLHeroGlassFamily() &&
 			!(pathVertex->bsdf.GetMaterialType() == ROUGHGLASS &&
 				roughPacketReady15pi))
 		pathVertex->mlHeroRoughRREtaValid15pi = false;
@@ -16652,7 +17770,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
 	if (pathVertex->depth >= engine->rrDepth && !defer15fv) {
         const float baseline15ft=RenderEngine::RussianRouletteProb(bsdfSample,engine->rrImportanceCap);
         const bool scope15ft=!pathVertex->bsdf.hitPoint.fromLight &&
-            pathVertex->bsdf.GetMaterialType()==GLASS && (event & SPECULAR);
+            pathVertex->bsdf.IsMLHeroGlassFamily() && (event & SPECULAR);
 		bool selected15ft=false;
 		float prob=MLHeroRRSelect15ft(baseline15ft,experiment15ft,scope15ft,
             valid15fs&&etaValid15fs,etaBeta15fs,engine->rrImportanceCap,&selected15ft);
@@ -16754,7 +17872,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
             pathVertex->depth,selected15ft,baseline15ft,prob,random15fs,killed15fs);
         if(audit15fs)MLHeroRRRecord15fs(pathVertex->bsdf.hitPoint.fromLight?1u:0u,
             pathVertex->depth,(event & SPECULAR)!=0,true,prob,random15fs,killed15fs,
-            pathVertex->bsdf.GetMaterialType()==GLASS && (event & SPECULAR),
+            pathVertex->bsdf.IsMLHeroGlassFamily() && (event & SPECULAR),
             valid15fs,beta15fs,etaValid15fs,etaBeta15fs,engine->rrImportanceCap);
         if(audit15fu && scope15fv)MLHeroMaterialLiveRecord15fv(
             static_cast<unsigned>(bucket15fu),pathVertex->depth,false,
@@ -16777,7 +17895,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
         MLHeroRRRecord15fs(pathVertex->bsdf.hitPoint.fromLight?1u:0u,
             pathVertex->depth,(event & SPECULAR)!=0,false,
             RenderEngine::RussianRouletteProb(bsdfSample,engine->rrImportanceCap),0.,false,
-            pathVertex->bsdf.GetMaterialType()==GLASS && (event & SPECULAR),
+            pathVertex->bsdf.IsMLHeroGlassFamily() && (event & SPECULAR),
             valid15fs,beta15fs,etaValid15fs,etaBeta15fs,engine->rrImportanceCap);
     }
 
@@ -17500,13 +18618,45 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
 		Spectrum lanePreGlassSpectrum15dm[8];
 
         const bool glassSpectralActive15ev =
-            pathVertex->bsdf.GetMaterialType() == GLASS && (event & SPECULAR);
+            pathVertex->bsdf.IsMLHeroGlassFamily() && (event & SPECULAR);
         const bool glassDispersiveTx15ev = glassSpectralActive15ev &&
             (event & TRANSMIT) && pathVertex->bsdf.HasMLHeroGlassDispersion();
+		const bool glossyGlassFix15qg =
+			pathVertex->bsdf.GetMaterialType() == GLOSSYCOATING &&
+			pathVertex->bsdf.IsMLHeroGlassFamily();
+		const bool glossyGlassLiveTx15qg = glossyGlassFix15qg &&
+			glassDispersiveTx15ev && !mlHero15buTerminatedAtBounceStart &&
+			pathVertex->mlHeroLaneCount >= 2u &&
+			pathVertex->mlHeroActiveWavelengthCount >= 2u;
+		const float outerFixedNg15qi = Dot(pathVertex->bsdf.hitPoint.fixedDir,
+			pathVertex->bsdf.hitPoint.geometryN);
+		const float outerSampledNg15qi = Dot(sampledDir,
+			pathVertex->bsdf.hitPoint.geometryN);
+		const float outerSideTest15qi = fabsf(outerFixedNg15qi) <
+			DEFAULT_EPSILON_STATIC ? 0.f :
+			outerSampledNg15qi / outerFixedNg15qi;
+		const bool outerReflect15qi =
+			outerSideTest15qi > DEFAULT_COS_EPSILON_STATIC;
+		const bool outerTransmit15qi =
+			outerSideTest15qi < -DEFAULT_COS_EPSILON_STATIC;
+		const bool glossyGlassSideMismatch15qi = glossyGlassLiveTx15qg &&
+			(((event & TRANSMIT) && outerReflect15qi) ||
+			 ((event & REFLECT) && outerTransmit15qi));
+		bool glossyGlassHelperReady15qg = true;
+		bool glossyGlassHelperEvaluated15qg = false;
         float glassFactor15ev[8] = {};
         const u_int glassSide15ev = pathVertex->bsdf.hitPoint.fromLight ? 1u : 0u;
         u_int glassRejected15ev = 0u;
         float glassHeroDelta15ev = 0.f;
+		if (MLHeroCurrentDiagnosticsEnabled15cq() && glossyGlassFix15qg &&
+				(event & SPECULAR)) {
+			mlHero15qgCounters[glassSide15ev][ML15QG_SPECULAR_EVENTS]
+				.fetch_add(1ull, std::memory_order_relaxed);
+			if (glossyGlassLiveTx15qg)
+				mlHero15qgCounters[glassSide15ev]
+					[ML15QG_DISPERSIVE_TRANSMIT_CANDIDATES]
+					.fetch_add(1ull, std::memory_order_relaxed);
+		}
         // 15gl-B stage 1: independent two-lane probe, intentionally READ ONLY.
         // Only the Splitting checkbox enables this diagnostic. Sampling, ray,
         // throughput, RR and all BIDIR MIS recurrences remain the existing path.
@@ -22174,12 +23324,85 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
                 if (pathVertex->mlHeroLaneThroughput[lane].Black()) continue;
                 Spectrum value;
                 float delta = 0.f;
+				u_int rejectReason15qh = MLHERO_GLASS_REJECT_NONE_15QH;
+				float rejectMetric15qh = 0.f;
+				const bool captureReject15qh =
+					MLHeroCurrentDiagnosticsEnabled15cq() && glossyGlassLiveTx15qg;
+				if (MLHeroCurrentDiagnosticsEnabled15cq() &&
+						glossyGlassSideMismatch15qi) {
+					mlHero15qiCounters[glassSide15ev][ML15QI_MISMATCH_CANDIDATES]
+						.fetch_add(1ull, std::memory_order_relaxed);
+					const u_int route15qi = outerReflect15qi ?
+						(outerFixedNg15qi > 0.f ?
+							ML15QI_FRONTFACE_REFLECTION_FILTER :
+							ML15QI_BACKFACE_NO_COATING) :
+						ML15QI_TRANSMISSION_FILTER;
+					mlHero15qiCounters[glassSide15ev][route15qi]
+						.fetch_add(1ull, std::memory_order_relaxed);
+				}
                 const bool ok = pathVertex->bsdf.EvaluateMLHeroGlassSampleAtWaveLength(
-                    sampledDir, event, bsdfPdfW, pathVertex->mlHeroLaneWaveLength[lane], &value, &delta);
+					sampledDir, event, bsdfPdfW,
+					pathVertex->mlHeroLaneWaveLength[lane], &value, &delta,
+					captureReject15qh ? &rejectReason15qh : nullptr,
+					captureReject15qh ? &rejectMetric15qh : nullptr);
                 mlHero15evCalls[glassSide15ev].fetch_add(1ull, std::memory_order_relaxed);
+				if (MLHeroCurrentDiagnosticsEnabled15cq() &&
+						glossyGlassSideMismatch15qi) {
+					const u_int counter15qi = ok ? ML15QI_HELPER_APPLIED :
+						ML15QI_HELPER_REJECTED;
+					mlHero15qiCounters[glassSide15ev][counter15qi]
+						.fetch_add(1ull, std::memory_order_relaxed);
+				}
+				if (glossyGlassLiveTx15qg)
+					glossyGlassHelperEvaluated15qg = true;
+				if (glossyGlassLiveTx15qg)
+					glossyGlassHelperReady15qg = glossyGlassHelperReady15qg && ok;
                 if (!ok) {
                     ++glassRejected15ev;
                     mlHero15evRejected[glassSide15ev].fetch_add(1ull, std::memory_order_relaxed);
+					if (captureReject15qh) {
+						const u_int boundedReason15qh = rejectReason15qh <
+							MLHERO_GLASS_REJECT_REASON_COUNT_15QH ? rejectReason15qh :
+							MLHERO_GLASS_REJECT_NONE_15QH;
+						mlHero15qhRejectReasons[glassSide15ev][boundedReason15qh]
+							.fetch_add(1ull, std::memory_order_relaxed);
+						if (mlHero15qhDetailTickets[glassSide15ev].fetch_add(1ull,
+								std::memory_order_relaxed) < 8ull) {
+							std::lock_guard<std::recursive_mutex> lock15qh(
+								mlHeroDebugLogMutex);
+							FILE *f15qh = MLHeroOpenAnyLog15gj("a");
+							if (f15qh) {
+								fprintf(f15qh,
+									"phase15qh GLOSSYCOATING_GLASS_REJECT_DETAIL "
+									"side=%s reason=%s reasonID=%u materialID=%u "
+									"depth=%u lane=%u event=%u wavelength=%.9g "
+									"pdfW=%.12g directionDelta=%.12g rejectMetric=%.12g "
+									"fixedNg=%.12g sampledNg=%.12g "
+									"fixedNs=%.12g sampledNs=%.12g "
+									"nativeDispersionUsed=%u packetStillLive=%u "
+									"diagnosticOnly=1 extraQueries=0 rendererPhysicsChanged=0\n",
+									glassSide15ev ? "LIGHT" : "EYE",
+									MLHeroRejectReasonName15qh(boundedReason15qh),
+									boundedReason15qh,
+									pathVertex->bsdf.GetMaterialID(), pathVertex->depth,
+									lane, (u_int)event,
+									pathVertex->mlHeroLaneWaveLength[lane],
+									(double)bsdfPdfW, (double)delta,
+									(double)rejectMetric15qh,
+									(double)Dot(pathVertex->bsdf.hitPoint.fixedDir,
+										pathVertex->bsdf.hitPoint.geometryN),
+									(double)Dot(sampledDir,
+										pathVertex->bsdf.hitPoint.geometryN),
+									(double)Dot(pathVertex->bsdf.hitPoint.fixedDir,
+										pathVertex->bsdf.hitPoint.shadeN),
+									(double)Dot(sampledDir,
+										pathVertex->bsdf.hitPoint.shadeN),
+									nativeDispersionUsed15pdR2 ? 1u : 0u,
+									pathVertex->mlHeroActiveWavelengthCount >= 2u ? 1u : 0u);
+								fclose(f15qh);
+							}
+						}
+					}
                 }
                 const u_int auditLane15me = shadowPreCollapse15me &&
                     shadowLaneValid15me ? shadowLane15me :
@@ -22187,7 +23410,27 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
                 if (lane == auditLane15me) glassHeroDelta15ev = delta;
                 glassFactor15ev[lane] = MLHeroGlassLaneColorSample15df(
                     ok ? value : bsdfSample, pathVertex->mlHeroLaneWaveLength[lane]);
+				if (glossyGlassLiveTx15qg &&
+						(!std::isfinite(glassFactor15ev[lane]) ||
+						glassFactor15ev[lane] < 0.f)) {
+					glossyGlassHelperReady15qg = false;
+					if (MLHeroCurrentDiagnosticsEnabled15cq())
+						mlHero15qgCounters[glassSide15ev][ML15QG_INVALID_FACTOR]
+							.fetch_add(1ull, std::memory_order_relaxed);
+				}
             }
+			if (MLHeroCurrentDiagnosticsEnabled15cq() && glossyGlassLiveTx15qg) {
+				if (!glossyGlassHelperEvaluated15qg)
+					mlHero15qhRejectReasons[glassSide15ev]
+						[MLHERO_GLASS_REJECT_NOT_EVALUATED_15QH]
+						.fetch_add(1ull, std::memory_order_relaxed);
+				const u_int counter15qg = glossyGlassHelperEvaluated15qg &&
+					glossyGlassHelperReady15qg &&
+					glassRejected15ev == 0u ? ML15QG_SPECTRAL_HELPER_APPLIED :
+					ML15QG_SPECTRAL_HELPER_REJECTED;
+				mlHero15qgCounters[glassSide15ev][counter15qg]
+					.fetch_add(1ull, std::memory_order_relaxed);
+			}
             pathVertex->mlHeroSpectralGlassHistory = true;
         }
 
@@ -22568,7 +23811,8 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
         // and never changes path throughput, event, PDF, direction or sampling.
         if (MLHeroCurrentDiagnosticsEnabled15cq()) {
             const MaterialType material15de = pathVertex->bsdf.GetMaterialType();
-            const bool glassFamily15de = (material15de == GLASS) || (material15de == ROUGHGLASS);
+            const bool glassFamily15de = pathVertex->bsdf.IsMLHeroGlassFamily() ||
+				(material15de == ROUGHGLASS);
             const int bucket15de = MLHero15deLaneBucket(pathVertex->mlHeroLaneCount);
             if (glassFamily15de && (bucket15de >= 0) && ((event & REFLECT) || (event & TRANSMIT))) {
                 const bool rough15de = (material15de == ROUGHGLASS);
@@ -22745,6 +23989,12 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
                     MLHeroCollapseGlass15ev(pathVertex));
             const u_int activeLane15lw = MLHeroActiveLane15lw(*pathVertex);
             if (firstCollapse) mlHero15evCollapses[glassSide15ev].fetch_add(1ull, std::memory_order_relaxed);
+			if (MLHeroCurrentDiagnosticsEnabled15cq() && glossyGlassLiveTx15qg) {
+				const u_int counter15qg = firstCollapse ? ML15QG_COLLAPSE_APPLIED :
+					ML15QG_COLLAPSE_MISSED;
+				mlHero15qgCounters[glassSide15ev][counter15qg]
+					.fetch_add(1ull, std::memory_order_relaxed);
+			}
             const unsigned long long ticket = mlHero15evEvents[glassSide15ev].fetch_add(1ull, std::memory_order_relaxed);
             if (MLHeroCurrentDiagnosticsEnabled15cq() && ticket < 64ull) {
                 std::lock_guard<std::recursive_mutex> lock(mlHeroDebugLogMutex);
@@ -31423,6 +32673,7 @@ void BiDirCPURenderEngine::PrepareMLHeroDiagnostics15kd() {
 	{ // 15kd: engine coordinator, before worker creation
 		{
 			std::lock_guard<std::recursive_mutex> mlHeroStatsResetLock15az(mlHeroDebugLogMutex);
+			MLBlackReset15ra();
             // 15gy: reset both splitting probe budgets for EVERY render start.
             // This is diagnostic-only; never touches sampler, MIS or film.
             mlHeroSplitTickets15gy[0].store(0ull, std::memory_order_relaxed);
@@ -33086,6 +34337,22 @@ void BiDirCPURenderEngine::PrepareMLHeroDiagnostics15kd() {
             mlHero15evCollapses[side].store(0ull, std::memory_order_relaxed);
         }
         mlHero15evConnections.store(0ull, std::memory_order_relaxed);
+		for (u_int estimator15qc = 0u; estimator15qc < 4u; ++estimator15qc)
+			for (u_int history15qc = 0u; history15qc < 2u; ++history15qc)
+				for (u_int route15qc = 0u; route15qc < 3u; ++route15qc) {
+					mlHero15qcRouteCount[estimator15qc][history15qc][route15qc].store(
+						0ull, std::memory_order_relaxed);
+					mlHero15qcRouteNonFinite[estimator15qc][history15qc][route15qc].store(
+						0ull, std::memory_order_relaxed);
+					mlHero15qcRouteR[estimator15qc][history15qc][route15qc].store(
+						0., std::memory_order_relaxed);
+					mlHero15qcRouteG[estimator15qc][history15qc][route15qc].store(
+						0., std::memory_order_relaxed);
+					mlHero15qcRouteB[estimator15qc][history15qc][route15qc].store(
+						0., std::memory_order_relaxed);
+					mlHero15qcRouteAbsY[estimator15qc][history15qc][route15qc].store(
+						0., std::memory_order_relaxed);
+				}
         mlHero15lwChecks.store(0ull, std::memory_order_relaxed);
         mlHero15lxAuditWorkers.store(0ull, std::memory_order_relaxed);
         mlHero15lxAuditEpoch.fetch_add(1ull, std::memory_order_relaxed);
@@ -33106,6 +34373,12 @@ void BiDirCPURenderEngine::PrepareMLHeroDiagnostics15kd() {
 // 15fe END
 // 15fa BEGIN diagnostic-only
         MLHeroReset15fa();
+        MLHeroReset15qd();
+		MLHeroReset15qe();
+		MLHeroReset15qf();
+		MLHeroReset15qg();
+		MLHeroReset15qh();
+		MLHeroReset15qi();
         MLHeroReset15nl();
 // 15fa END diagnostic-only
         MLHeroReset15ew();
@@ -33182,6 +34455,12 @@ void BiDirCPURenderEngine::PrepareMLHeroDiagnostics15kd() {
 // 15ff END
 // 15fa BEGIN diagnostic-only
             fprintf(f, "phase15fa CONNECTION_CONFIG diagnosticsOnly=1 rendererPhysicsChanged=1 scope=visible_ConnectVertices primary=first_observed_failure observedMask=overlapping detailLimitPerReason=%u oneExamplePerReasonMaterialPair=1 noExtraBSDFEvaluations=1 summaryAtThreadCompletion=1 PATH=UNCHANGED_15EV\n", MLHERO_15FA_DETAIL_LIMIT);
+            fprintf(f, "phase15qd BIDIR_GATE_CONFIG diagnosticsOnly=1 scope=DirectLightSampling_AND_ConnectToEye reasons=PACKET_LANEPLAN_PATHTP_CONNECTION_ROUGHGLASS_TRANSLUCENT_GLOSSY2_MIX_ENDPOINT primary=first_observed_failure observedMask=overlapping materialAndLightTypeCensus=1 detailLimitPerStageReason=%u valuesAlreadyComputed=1 noExtraBSDFQueries=1 noExtraSamplerDimensions=1 noAdditionalRays=1 filmChanged=0 rendererPhysicsChanged=0\n", MLHERO_15QD_DETAIL_LIMIT);
+			fprintf(f, "phase15qe MATTE_ENDPOINT_CONFIG enabled=1 scope=CPU_BIDIR_DirectLightSampling_ConnectToEye_ConnectVertices coloredMatteOnly=1 source=alreadyComputedNativeEndpoint exactFactorization=Kd_times_nonnegativeScalar RGBReflSPD=allocationFreeExactSmitsBasis basisCompensation=%u failClosed=RGB_FALLBACK nativeBSDFQueriesUnchanged=1 textureQueriesAdded=0 pdfChanged=0 misChanged=0 directionsChanged=0 samplerChanged=0 PATH_GPU_UNCHANGED=1 rendererPhysicsChanged=1\n", engine->mlHeroMatteBasisCompensation ? 1u : 0u);
+			fprintf(f, "phase15qf GLOSSYCOATING_GLASS_GATE_CONFIG diagnosticsOnly=1 scope=CPU_BIDIR_Bounce directWrapper=GLOSSYCOATING directBase=GLASS evidence=NATIVE_SAMPLE_EVENT_PLUS_NATIVE_mlDispersionUsed gateUnderTest=BSDF_HasMLHeroGlassDispersion packetState=PRE_BOUNCE detailLimitPerSide=32 nativeBSDFQueriesUnchanged=1 textureQueriesAdded=0 pdfChanged=0 misChanged=0 directionsChanged=0 samplerChanged=0 additionalRays=0 PATH_GPU_UNCHANGED=1 filmChanged=0 rendererPhysicsChanged=0\n");
+			fprintf(f, "phase15qg GLOSSYCOATING_GLASS_FIX_CONFIG enabled=1 scope=CPU_BIDIR_Bounce directWrapper=GLOSSYCOATING directBase=GLASS nestedWrappersExcluded=1 baseSamplePdf=outerPdf_divided_by_baseSelectionWeight wrappedMultiplier=baseMultiplier_times_coatingFilter_divided_by_baseSelectionWeight transmissionFilter=absorption_times_sqrt_oneMinusSchlick reflectionFilter=backface_one_or_absorption_times_oneMinusSchlick nativeDirectionUnchanged=1 nativePdfUnchanged=1 misChanged=0 samplerChanged=0 additionalRays=0 packetCollapse=DISPERSIVE_SPECULAR_TRANSMIT rrGlassFamilyEnabled=1 splittingScopeUnchanged=1 PATH_GPU_UNCHANGED=1 filmChanged=1 rendererPhysicsChanged=1\n");
+			fprintf(f, "phase15qh GLOSSYCOATING_GLASS_REJECT_CONFIG diagnosticsOnly=1 scope=phase15qg_live_dispersive_transmit_helper_rejections reasonClasses=INPUT_NOT_EVALUATED_WRAPPER_CONTRACT_OUTER_FIXED_GRAZING_BASE_SELECTION_WEIGHT_BASE_PDF_BASE_HELPER_BASE_HELPER_TIR_OUTER_GEOMETRY_GRAZING_WRAPPER_SIDE_EVENT_WRAPPER_MULTIPLIER_DIRECT_MATERIAL_DIRECT_HELPER_DIRECTION_NONFINITE_DIRECTION_TOLERANCE_ADJOINT_COS_FINAL_VALUE detailLimitPerSide=8 retainedValues=event_wavelength_pdf_directionDelta_rejectMetric_geometryAndShadingCos rejectMetricMeaning=reasonSpecific_sinT2_or_delta_or_cos_or_pdf_or_weight nativeSampleUnchanged=1 extraBSDFQueries=0 extraTextureQueries=0 extraSamplerDimensions=0 additionalRays=0 filmChanged=0 rendererPhysicsChanged=0\n");
+			fprintf(f, "phase15qi GLOSSYCOATING_GLASS_SIDE_FIX_CONFIG enabled=1 scope=CPU_BIDIR_live_dispersive_direct_GLOSSYCOATING_to_GLASS nativeRule=outer_filter_branch_selected_by_geometry_sideTest_independent_of_baseEvent resolvedCase=base_TRANSMIT_plus_outer_BACKFACE_REFLECTION wrapperFactor=ONE nativeDirectionUnchanged=1 nativePdfUnchanged=1 misChanged=0 samplerChanged=0 additionalRays=0 PATH_GPU_UNCHANGED=1 filmChanged=1 rendererPhysicsChanged=1\n");
 // 15fa END diagnostic-only
             fprintf(f, "ML HERO phase 15ez CLEANUP: spectralGlass=15ev spectralRoughGlass=15et legacyGlassWeighting=REMOVED legacyMode2Blend25=REMOVED legacyRgbOwnership=REMOVED spectralPhysicsChanged=0 rgbConnectionFallback=RETAINED mode1RgbDualCompensation=RETAINED historicalAuditCountersMayBeInactive=1\n");
 			fprintf(f, "ML HERO phase 15cs CONFIG: path.mlhero.glassmode=%d (legacy IDs; shared spectral Glass/RoughGlass transport in all modes; Mode1 retains RGB-connection compensation)\n", engine->mlHeroGlassMode);
@@ -34183,6 +35462,19 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
 				MLHeroMultiplyLaneThroughput(&eyeVertex, connectionThroughput);
 
 				// Something was hit
+				const bool eyeGlassHit15ra = eyeVertex.bsdf.GetMaterialType() == GLASS;
+				if (MLBlackEnabled15ra()) {
+					if (eyeVertex.mlBlackGlassTransmitHistory15ra) {
+						mlBlack15ra[MLB15RA_EYE_POST_GLASS_HIT].fetch_add(
+							1ull, std::memory_order_relaxed);
+						if (!eyeVertex.bsdf.IsDelta())
+							mlBlack15ra[MLB15RA_EYE_POST_GLASS_NONDELTA].fetch_add(
+								1ull, std::memory_order_relaxed);
+					}
+					if (eyeGlassHit15ra)
+						mlBlack15ra[MLB15RA_EYE_GLASS_HIT].fetch_add(1ull,
+							std::memory_order_relaxed);
+				}
 
 				if (albedoToDo && eyeVertex.bsdf.IsAlbedoEndPoint(engine->albedoSpecularSetting,
 						engine->albedoSpecularGlossinessThreshold)) {
@@ -34282,6 +35574,8 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
 				float directLightU0, directLightU1;
 				sampler->GetSample2D(sampleOffset + 2u,
 					&directLightU0, &directLightU1);
+				mlBlack15raEyePostGlass =
+					eyeVertex.mlBlackGlassTransmitHistory15ra;
 				DirectLightSampling(time,
 						sampler->GetSample(sampleOffset + 1),
 						directLightU0,
@@ -34289,6 +35583,7 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
 						sampler->GetSample(sampleOffset + 4),
 						sampler->GetSample(sampleOffset + 5),
 						eyeVertex, eyeSampleResult);
+				mlBlack15raEyePostGlass = false;
 
 				assert (MLHeroSampleResultValid15mn(eyeSampleResult,
 					engine->mlHeroEnabled &&
@@ -34315,6 +35610,23 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
 
 				const bool eyeBounceAccepted15mb = Bounce(time, sampler,
 					sampleOffset + 7, &eyeVertex, &eyeRay);
+				if (MLBlackEnabled15ra() && eyeGlassHit15ra) {
+					mlBlack15ra[eyeBounceAccepted15mb ?
+						MLB15RA_EYE_GLASS_BOUNCE_ACCEPTED :
+						MLB15RA_EYE_GLASS_BOUNCE_REJECTED].fetch_add(
+							1ull, std::memory_order_relaxed);
+					if (eyeBounceAccepted15mb) {
+						if (eyeVertex.bsdfEvent & TRANSMIT) {
+							mlBlack15ra[MLB15RA_EYE_GLASS_TRANSMIT].fetch_add(
+								1ull, std::memory_order_relaxed);
+							eyeVertex.mlBlackGlassTransmitHistory15ra = true;
+						} else if (eyeVertex.bsdfEvent & REFLECT)
+							mlBlack15ra[MLB15RA_EYE_GLASS_REFLECT].fetch_add(
+								1ull, std::memory_order_relaxed);
+					}
+					MLBlackGlassDetail15ra("EYE", eyeVertex,
+						eyeBounceAccepted15mb, eyeRay);
+				}
 				DrainMLHeroShadowQueue15mb(time, sampler, &eyeVertex, &eyeRay,
 					&eyeSampleResult, &lightPathVertices);
 				if (!eyeBounceAccepted15mb)
@@ -34422,6 +35734,40 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
 		FILE *f15cq = MLHeroOpenCurrentLog15cq("a");
 		if (f15cq) {
 			fprintf(f15cq, "------------------------------------------------------------\n");
+			auto c15ra = [](const u_int i) {
+				return mlBlack15ra[i].load(std::memory_order_relaxed);
+			};
+			fprintf(f15cq, "phase15ra CONFIG engine=BIDIRCPU scope=finite_light_normal_GLASS_SDS_diagnosis diagnosticOnly=1 samplerChanged=0 transportChanged=0 MISChanged=0 filmChanged=0 detailBudget=32 vertexMergingInBiDirCPU=0\n");
+			fprintf(f15cq, "phase15ra SOURCE_SUMMARY finiteSelected=%llu environmentalSelected=%llu\n",
+				c15ra(MLB15RA_LIGHT_FINITE), c15ra(MLB15RA_LIGHT_ENV));
+			fprintf(f15cq, "phase15ra LIGHT_PATH_SUMMARY glassHits=%llu intoObject=%llu outOfObject=%llu bounceAccepted=%llu bounceRejected=%llu depthStops=%llu transmit=%llu reflect=%llu postGlassHits=%llu postGlassNonDelta=%llu postGlassMisses=%llu\n",
+				c15ra(MLB15RA_LIGHT_GLASS_HIT), c15ra(MLB15RA_LIGHT_GLASS_INTO),
+				c15ra(MLB15RA_LIGHT_GLASS_OUT), c15ra(MLB15RA_LIGHT_GLASS_BOUNCE_ACCEPTED),
+				c15ra(MLB15RA_LIGHT_GLASS_BOUNCE_REJECTED), c15ra(MLB15RA_LIGHT_GLASS_DEPTH_STOP),
+				c15ra(MLB15RA_LIGHT_GLASS_TRANSMIT), c15ra(MLB15RA_LIGHT_GLASS_REFLECT),
+				c15ra(MLB15RA_LIGHT_POST_GLASS_HIT), c15ra(MLB15RA_LIGHT_POST_GLASS_NONDELTA),
+				c15ra(MLB15RA_LIGHT_POST_GLASS_MISS));
+			fprintf(f15cq, "phase15ra EYE_PATH_SUMMARY glassHits=%llu bounceAccepted=%llu bounceRejected=%llu transmit=%llu reflect=%llu postGlassHits=%llu postGlassNonDelta=%llu\n",
+				c15ra(MLB15RA_EYE_GLASS_HIT), c15ra(MLB15RA_EYE_GLASS_BOUNCE_ACCEPTED),
+				c15ra(MLB15RA_EYE_GLASS_BOUNCE_REJECTED), c15ra(MLB15RA_EYE_GLASS_TRANSMIT),
+				c15ra(MLB15RA_EYE_GLASS_REFLECT), c15ra(MLB15RA_EYE_POST_GLASS_HIT),
+				c15ra(MLB15RA_EYE_POST_GLASS_NONDELTA));
+			fprintf(f15cq, "phase15ra DLS_SUMMARY finiteTests=%llu finiteVisible=%llu finiteOccluded=%llu finiteBlockedByGlass=%llu environmentalTests=%llu environmentalVisible=%llu environmentalOccluded=%llu environmentalBlockedByGlass=%llu finiteEyePostGlassTests=%llu finiteEyePostGlassVisible=%llu finiteEyePostGlassBlockedByGlass=%llu\n",
+				c15ra(MLB15RA_DLS_FINITE_TEST), c15ra(MLB15RA_DLS_FINITE_VISIBLE),
+				c15ra(MLB15RA_DLS_FINITE_OCCLUDED), c15ra(MLB15RA_DLS_FINITE_BLOCKED_GLASS),
+				c15ra(MLB15RA_DLS_ENV_TEST), c15ra(MLB15RA_DLS_ENV_VISIBLE),
+				c15ra(MLB15RA_DLS_ENV_OCCLUDED), c15ra(MLB15RA_DLS_ENV_BLOCKED_GLASS),
+				c15ra(MLB15RA_DLS_FINITE_EYE_POST_GLASS_TEST),
+				c15ra(MLB15RA_DLS_FINITE_EYE_POST_GLASS_VISIBLE),
+				c15ra(MLB15RA_DLS_FINITE_EYE_POST_GLASS_BLOCKED_GLASS));
+			fprintf(f15cq, "phase15ra CONNECT_TO_EYE_SUMMARY postGlassCalls=%llu localRejects=%llu visible=%llu blocked=%llu blockedByGlass=%llu\n",
+				c15ra(MLB15RA_CTE_POST_GLASS_CALL), c15ra(MLB15RA_CTE_POST_GLASS_LOCAL_REJECT),
+				c15ra(MLB15RA_CTE_POST_GLASS_VISIBLE), c15ra(MLB15RA_CTE_POST_GLASS_BLOCKED),
+				c15ra(MLB15RA_CTE_POST_GLASS_BLOCKED_GLASS));
+			fprintf(f15cq, "phase15ra CONNECT_VERTICES_SDS_SUMMARY candidates=%llu eyeEndpointRejects=%llu lightEndpointRejects=%llu blocked=%llu blockedByGlass=%llu visible=%llu sharedDiffuseVertexMergingRequiredFor_L_S_D_S_C=1 BiDirCPUVertexMergingAvailable=0\n",
+				c15ra(MLB15RA_CV_SDS_CANDIDATE), c15ra(MLB15RA_CV_SDS_EYE_REJECT),
+				c15ra(MLB15RA_CV_SDS_LIGHT_REJECT), c15ra(MLB15RA_CV_SDS_BLOCKED),
+				c15ra(MLB15RA_CV_SDS_BLOCKED_GLASS), c15ra(MLB15RA_CV_SDS_VISIBLE));
             for (unsigned side15ke=0u; side15ke<2u; ++side15ke) {
                 fprintf(f15cq, "phase15ke PARENT_HISTORY_SUMMARY side=%s selectedPaths=%llu records=%llu endedPaths=%llu mixedMaterialPaths=%llu depthGaps=%llu typedFailures=%llu truncatedPaths=%llu writeFailures=%llu\n",
                     side15ke ? "LIGHT" : "EYE",
@@ -34550,6 +35896,12 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
 // 15fe END
 // 15fa BEGIN diagnostic-only
             MLHeroSummary15fa(f15cq);
+            MLHeroSummary15qd(f15cq);
+			MLHeroSummary15qe(f15cq);
+			MLHeroSummary15qf(f15cq);
+			MLHeroSummary15qg(f15cq);
+			MLHeroSummary15qh(f15cq);
+			MLHeroSummary15qi(f15cq);
             MLHeroSummary15nl(f15cq);
 // 15fa END diagnostic-only
 			fprintf(f15cq, "phase15cr columns: materialType candidate genericRGBReflSPD matteCompensated glossy2Split genericCompensated\n");
@@ -37313,6 +38665,75 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
                     mlHero15evCollapses[side].load(std::memory_order_relaxed));
             fprintf(f15cq, "phase15ev GLASS_CONNECTIONS applied=%llu scope=matched_scalar_supported_endpoints_with_glass_history dualCompensation=15eu_retained\n",
                 mlHero15evConnections.load(std::memory_order_relaxed));
+
+			// 15qc: concise production-route visibility in the normal current
+			// diagnostic. The older 15bj RGB/category ledger remains available in
+			// the legacy-heavy archive for deeper follow-up only.
+			const char *routeEstimator15qc[4] = {
+				"ConnectVertices", "DirectLightSampling",
+				"ConnectToEye", "DirectHitLight"
+			};
+			for (u_int estimator15qc = 0u; estimator15qc < 4u; ++estimator15qc) {
+				unsigned long long count15qc[2][3] = {};
+				unsigned long long nonFinite15qc = 0ull;
+				double routeR15qc[3] = {}, routeG15qc[3] = {};
+				double routeB15qc[3] = {}, routeAbsY15qc[3] = {};
+				for (u_int history15qc = 0u; history15qc < 2u; ++history15qc)
+					for (u_int route15qc = 0u; route15qc < 3u; ++route15qc) {
+						count15qc[history15qc][route15qc] =
+							mlHero15qcRouteCount[estimator15qc][history15qc][route15qc].load(
+								std::memory_order_relaxed);
+						nonFinite15qc +=
+							mlHero15qcRouteNonFinite[estimator15qc][history15qc][route15qc].load(
+								std::memory_order_relaxed);
+						routeR15qc[route15qc] +=
+							mlHero15qcRouteR[estimator15qc][history15qc][route15qc].load(
+								std::memory_order_relaxed);
+						routeG15qc[route15qc] +=
+							mlHero15qcRouteG[estimator15qc][history15qc][route15qc].load(
+								std::memory_order_relaxed);
+						routeB15qc[route15qc] +=
+							mlHero15qcRouteB[estimator15qc][history15qc][route15qc].load(
+								std::memory_order_relaxed);
+						routeAbsY15qc[route15qc] +=
+							mlHero15qcRouteAbsY[estimator15qc][history15qc][route15qc].load(
+								std::memory_order_relaxed);
+					}
+
+				const unsigned long long spectral15qc =
+					count15qc[0][0] + count15qc[1][0];
+				const unsigned long long fallback15qc =
+					count15qc[0][1] + count15qc[1][1];
+				const unsigned long long inconsistent15qc =
+					count15qc[0][2] + count15qc[1][2];
+				const unsigned long long total15qc =
+					spectral15qc + fallback15qc + inconsistent15qc;
+				const unsigned long long collapsed15qc =
+					count15qc[1][0] + count15qc[1][1] + count15qc[1][2];
+				const double spectralY15qc = .2126 * routeR15qc[0] +
+					.7152 * routeG15qc[0] + .0722 * routeB15qc[0];
+				const double fallbackY15qc = .2126 * routeR15qc[1] +
+					.7152 * routeG15qc[1] + .0722 * routeB15qc[1];
+				fprintf(f15cq,
+					"phase15qc BIDIR_DISPERSION_ROUTE_SUMMARY estimator=%s "
+					"total=%llu spectral=%llu rgbFallback=%llu inconsistent=%llu "
+					"collapsedHistoryTotal=%llu collapsedHistorySpectral=%llu "
+					"collapsedHistoryRGBFallback=%llu collapsedHistoryInconsistent=%llu "
+					"spectralRGB=(%.12g,%.12g,%.12g) fallbackRGB=(%.12g,%.12g,%.12g) "
+					"spectralY=%.12g fallbackY=%.12g spectralAbsY=%.12g fallbackAbsY=%.12g "
+					"nonfinite=%llu accountingPass=%u routeFlagsPass=%u "
+					"noExtraSamplerDimensions=1 noAdditionalRays=1 filmChanged=0 rendererPhysicsChanged=0\n",
+					routeEstimator15qc[estimator15qc], total15qc,
+					spectral15qc, fallback15qc, inconsistent15qc,
+					collapsed15qc,
+					count15qc[1][0], count15qc[1][1], count15qc[1][2],
+					routeR15qc[0], routeG15qc[0], routeB15qc[0],
+					routeR15qc[1], routeG15qc[1], routeB15qc[1],
+					spectralY15qc, fallbackY15qc,
+					routeAbsY15qc[0], routeAbsY15qc[1], nonFinite15qc,
+					(nonFinite15qc <= total15qc && collapsed15qc <= total15qc) ? 1u : 0u,
+					inconsistent15qc == 0ull ? 1u : 0u);
+			}
             fprintf(f15cq, "phase15lx ACTIVE_LANE_OWNERSHIP_SUMMARY sampledChecks=%llu auditWorkers=%llu invalid=%llu nonzeroOwnerChecks=%llu samplingPolicy=first64_then_powers_of_two_invalid_and_nonzero_always expectedNonzeroOwnerSource=private_child_only pass=%u privateSplitChildren=1 visibleSplitChildren=0 rendererPhysicsChanged=0\n",
                 mlHero15lwChecks.load(std::memory_order_relaxed),
                 mlHero15lxAuditWorkers.load(std::memory_order_relaxed),

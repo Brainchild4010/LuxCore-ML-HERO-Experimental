@@ -116,6 +116,7 @@ public:
 	// transport; it exposes IOR/Fresnel/eta and the wavelength-specific ideal
 	// multiplier/direction so BIDIR can validate the current HERO glass path.
     bool HasMLHeroDispersion(const HitPoint &hitPoint) const;
+	float GetMLHeroInteriorIorAtWavelength(const HitPoint &hitPoint, float wavelength) const;
 	bool EvaluateMLHeroDebugAtWaveLength(const HitPoint &hitPoint,
 			const luxrays::Vector &localFixedDir,
 			const luxrays::Vector &actualLocalSampledDir,

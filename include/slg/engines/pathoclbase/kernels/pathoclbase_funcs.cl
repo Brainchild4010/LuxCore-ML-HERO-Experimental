@@ -112,8 +112,9 @@ OPENCL_FORCE_INLINE void GenerateEyePath(
 	// Generate the came ray
 	const float timeSample = Sampler_GetSample(taskConfig, IDX_EYE_TIME SAMPLER_PARAM);
 
-	const float dofSampleX = Sampler_GetSample(taskConfig, IDX_DOF_X SAMPLER_PARAM);
-	const float dofSampleY = Sampler_GetSample(taskConfig, IDX_DOF_Y SAMPLER_PARAM);
+	float dofSampleX, dofSampleY;
+	Sampler_GetSample2D(taskConfig, IDX_DOF_X, &dofSampleX, &dofSampleY
+		SAMPLER_PARAM);
 
 #if defined(RENDER_ENGINE_TILEPATHOCL) || defined(RENDER_ENGINE_RTPATHOCL)
 	Camera_GenerateRay(camera, cameraBokehDistribution, cameraFilmWidth, cameraFilmHeight,
@@ -651,5 +652,14 @@ __kernel void Init(
 
 	__global GPUTaskStats *taskStat = &taskStats[gid];
 	taskStat->sampleCount = 0;
+	for (uint i = 0; i < 3; ++i) {
+		taskStat->rrVisited[i] = 0;
+		taskStat->rrSpecular[i] = 0;
+		taskStat->rrActive[i] = 0;
+		taskStat->rrKilled[i] = 0;
+		taskStat->rrProbabilitySum[i] = 0;
+		taskStat->rrInvalid[i] = 0;
+		taskStat->rrMaxDepth[i] = 0;
+	}
 }
 // vim: autoindent noexpandtab tabstop=4 shiftwidth=4

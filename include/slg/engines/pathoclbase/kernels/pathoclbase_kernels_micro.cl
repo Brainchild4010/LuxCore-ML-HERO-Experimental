@@ -754,10 +754,30 @@ __kernel void AdvancePaths_MK_DL_ILLUMINATE(
 
 	// It will set eventually to true if the light is visible
 	taskDirectLight->directLightResult = NOT_VISIBLE;
-
-	if (!BSDF_IsDelta(bsdf
-			MATERIALS_PARAM) &&
-			DirectLight_Illuminate(
+	bool directLightIlluminated = false;
+	if (!BSDF_IsDelta(bsdf MATERIALS_PARAM)) {
+		if (taskConfig->sampler.type == ZSOBOL) {
+			float directLightU0, directLightU1, directLightU2, directLightU3;
+			Sampler_GetSample2D(taskConfig, sampleOffset + IDX_DIRECTLIGHT_X,
+				&directLightU0, &directLightU1 SAMPLER_PARAM);
+			Sampler_GetSample2D(taskConfig, sampleOffset + IDX_DIRECTLIGHT_Z,
+				&directLightU2, &directLightU3 SAMPLER_PARAM);
+			directLightIlluminated = DirectLight_Illuminate(
+					bsdf,
+					&rays[gid],
+					worldCenterX, worldCenterY, worldCenterZ, worldRadius,
+					&task->tmpHitPoint,
+					rays[gid].time,
+					directLightU0,
+					directLightU1,
+					directLightU2,
+					directLightU3,
+					&taskDirectLight->illumInfo
+					LIGHTS_PARAM);
+		} else {
+			// Preserve the original scalar call path and evaluation behavior for
+			// RANDOM, SOBOL, METROPOLIS and TILEPATHSAMPLER.
+			directLightIlluminated = DirectLight_Illuminate(
 				bsdf,
 				&rays[gid],
 				worldCenterX, worldCenterY, worldCenterZ, worldRadius,
@@ -768,7 +788,11 @@ __kernel void AdvancePaths_MK_DL_ILLUMINATE(
 				Sampler_GetSample(taskConfig, sampleOffset + IDX_DIRECTLIGHT_Z SAMPLER_PARAM),
 				Sampler_GetSample(taskConfig, sampleOffset + IDX_DIRECTLIGHT_W SAMPLER_PARAM),
 				&taskDirectLight->illumInfo
-				LIGHTS_PARAM)) {
+				LIGHTS_PARAM);
+		}
+	}
+
+	if (directLightIlluminated) {
 		// I have now to evaluate the BSDF
 		taskState->state = MK_DL_SAMPLE_BSDF;
 	} else {
@@ -947,8 +971,9 @@ __kernel void AdvancePaths_MK_GENERATE_NEXT_VERTEX_RAY(
 			cosSampledDir = -1.f;
 			bsdfEvent = pathInfo->lastBSDFEvent;
 		} else {
-			const float mlBsdfU0 = Sampler_GetSample(taskConfig, sampleOffset + IDX_BSDF_X SAMPLER_PARAM);
-			const float mlBsdfU1 = Sampler_GetSample(taskConfig, sampleOffset + IDX_BSDF_Y SAMPLER_PARAM);
+			float mlBsdfU0, mlBsdfU1;
+			Sampler_GetSample2D(taskConfig, sampleOffset + IDX_BSDF_X,
+				&mlBsdfU0, &mlBsdfU1 SAMPLER_PARAM);
 
 #if defined(LUXRAYS_CUDA_DEVICE)
 			// --------------------------------------------------------------
@@ -1089,6 +1114,28 @@ __kernel void AdvancePaths_MK_GENERATE_NEXT_VERTEX_RAY(
 		1.f;
 	const bool rrContinuePath = !rrEnabled ||
 		!(rrProb < Sampler_GetSample(taskConfig, sampleOffset + IDX_RR SAMPLER_PARAM));
+
+	// Passive diagnostic: only the first 1024 task slots, saturating counters.
+	// Observe the existing decision, do not obtain additional random numbers.
+	if (gid < 1024u) {
+		const uint type = mats[bsdf->materialIndex].type;
+		const uint group = type == GLASS ? 0u : (type == ROUGHGLASS ? 1u : 2u);
+		__global GPUTaskStats *s = &taskStats[gid];
+		if (s->rrVisited[group] != 0xffffffffu) ++s->rrVisited[group];
+		if ((bsdfEvent & SPECULAR) && s->rrSpecular[group] != 0xffffffffu) ++s->rrSpecular[group];
+		if (pathInfo->depth.depth > s->rrMaxDepth[group]) s->rrMaxDepth[group] = pathInfo->depth.depth;
+		if (rrEnabled) {
+			if (s->rrActive[group] != 0xffffffffu) ++s->rrActive[group];
+			if (!rrContinuePath && s->rrKilled[group] != 0xffffffffu) ++s->rrKilled[group];
+			if (!(rrProb >= 0.f && rrProb <= 1.f)) {
+				if (s->rrInvalid[group] != 0xffffffffu) ++s->rrInvalid[group];
+			} else {
+				const uint q = (uint)(rrProb * 1024.f);
+				const uint old = s->rrProbabilitySum[group];
+				s->rrProbabilitySum[group] = old > 0xffffffffu - q ? 0xffffffffu : old + q;
+			}
+		}
+	}
 
 	// Max. path depth
 	const bool maxPathDepth = (pathInfo->depth.depth >= taskConfig->pathTracer.maxPathDepth.depth);

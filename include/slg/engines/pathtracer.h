@@ -44,6 +44,7 @@ namespace ocl {
 
 class PathTracer;
 class VarianceClamping;
+struct MNEE15rbNativeMeshPrefix;
 
 class PathTracerThreadState {
 public:
@@ -114,7 +115,10 @@ public:
 		const bool useBSDFEVal = true,
 		const luxrays::Spectrum *mlHeroLaneThroughput = nullptr,
 		const u_int mlHeroLaneCount = 0u,
-		const bool mlHeroPacketValid = false) const;
+		const bool mlHeroPacketValid = false,
+		const luxrays::Ray *mneePrimaryCameraRay = nullptr,
+		const bool mneeAfterDispersionSnapshot = false,
+		const bool mneeMeshFilmReceiver = false) const;
 
 	void RenderEyePath(
 		luxrays::IntersectionDevice *device,
@@ -157,6 +161,10 @@ public:
 // 15fh END
 	void LogMLHeroMatteTranslucent15fg(const u_int threadIndex) const;
 // 15fg END
+	// 15rb BEGIN passive MNEE foundation diagnostic
+	void ResetMNEEDiagnostic15rb() const;
+	void LogMNEEDiagnostic15rb(FilmConstRef film) const;
+	// 15rb END
 
 
 	static void InitEyeSampleResults(FilmConstRef film, std::vector<SampleResult> &sampleResults,
@@ -190,6 +198,11 @@ public:
 // 15fg BEGIN
 	bool mlHeroGenericReflectanceCompensation;
 	bool mlHeroDiagnostics15fg;
+	bool mlHeroMNEEAvailable15rb;
+	bool mlHeroMNEEDiagnostic15rb;
+	bool mlHeroMNEEMeshFilm15rb = false;
+	bool mlHeroMNEEEye15rb;
+	bool mlHeroMNEEHybridAudit15rb;
     bool mlHeroRRGlassEtaExperiment, mlHeroRRMaterialExperiment, mlHeroRRCPUPath15fz;
     bool mlHeroRRGlassLightTracingEnable;
     u_int mlHeroRRGlassLightTracingDepth;
@@ -219,11 +232,12 @@ private:
 
 	// RenderEyeSample methods
 
-	void DirectHitFiniteLight(SceneConstRef scene, const EyePathInfo &pathInfo,
+	void DirectHitFiniteLight(luxrays::IntersectionDevice *device, SceneConstRef scene, const EyePathInfo &pathInfo,
 			const luxrays::Spectrum &pathThrouput, const luxrays::Ray &ray,
 			const float distance, const BSDF &bsdf,
 			SampleResult *sampleResult, const luxrays::Spectrum *mlHeroLaneThroughput,
-			const u_int mlHeroLaneCount, const bool mlHeroPacketValid) const;
+			const u_int mlHeroLaneCount, const bool mlHeroPacketValid,
+			const MNEE15rbNativeMeshPrefix *nativeMeshPrefix) const;
 	void DirectHitInfiniteLight(SceneConstRef scene, const EyePathInfo &pathInfo,
 			const luxrays::Spectrum &pathThrouput, const luxrays::Ray &ray,
 			const BSDF *bsdf, SampleResult *sampleResult, const luxrays::Spectrum *mlHeroLaneThroughput,

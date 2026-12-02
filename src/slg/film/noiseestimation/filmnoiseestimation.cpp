@@ -16,16 +16,274 @@
  * limitations under the License.                                          *
  ***************************************************************************/
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <limits>
 
 #include <boost/serialization/shared_ptr.hpp>
 
 #include "slg/film/film.h"
 #include "slg/film/noiseestimation/filmnoiseestimation.h"
+#include "../../engines/mlherolog.h"
 
 using namespace std;
 using namespace luxrays;
 using namespace slg;
+
+namespace {
+
+// ML HERO phase 15qj: passive comparison of LuxCore's production adaptive
+// noise metric with two scale-independent colour-stability probes.  Nothing
+// in this block writes the NOISE channel or changes sampler decisions.
+constexpr float MLHERO_15QJ_SIGNAL_FLOOR = 1.f / 256.f;
+constexpr u_int MLHERO_15QJ_HISTOGRAM_BINS = 64u;
+constexpr u_int MLHERO_15QJ_DETAIL_LIMIT = 8u;
+
+struct MLHeroAdaptiveMetrics15qj {
+	float signal;
+	float relativeChannel;
+	float chroma;
+	float heroScore;
+	bool rgbFinite;
+	bool finite;
+	bool visible;
+};
+
+struct MLHeroAdaptiveDetail15qj {
+	u_int pixelIndex;
+	float priorityRatio;
+	float baseline;
+	MLHeroAdaptiveMetrics15qj metrics;
+};
+
+static MLHeroAdaptiveMetrics15qj MLHeroGetAdaptiveMetrics15qj(
+		const float refR, const float refG, const float refB,
+		const float imgR, const float imgG, const float imgB) {
+	MLHeroAdaptiveMetrics15qj result{};
+	result.rgbFinite = std::isfinite(refR) && std::isfinite(refG) &&
+		std::isfinite(refB) && std::isfinite(imgR) &&
+		std::isfinite(imgG) && std::isfinite(imgB);
+	result.finite = result.rgbFinite;
+	if (!result.rgbFinite)
+		return result;
+
+	const float refPR = Max(refR, 0.f);
+	const float refPG = Max(refG, 0.f);
+	const float refPB = Max(refB, 0.f);
+	const float imgPR = Max(imgR, 0.f);
+	const float imgPG = Max(imgG, 0.f);
+	const float imgPB = Max(imgB, 0.f);
+	const float refSum = refPR + refPG + refPB;
+	const float imgSum = imgPR + imgPG + imgPB;
+	result.signal = Max(refSum, imgSum) * (1.f / 3.f);
+	result.visible = result.signal >= MLHERO_15QJ_SIGNAL_FLOOR &&
+		refSum > 0.f && imgSum > 0.f;
+	if (!result.visible)
+		return result;
+
+	const float dr = fabsf(imgR - refR);
+	const float dg = fabsf(imgG - refG);
+	const float db = fabsf(imgB - refB);
+	const float scale = Max(MLHERO_15QJ_SIGNAL_FLOOR,
+		Max(Max(Max(fabsf(refR), fabsf(refG)), fabsf(refB)),
+			Max(Max(fabsf(imgR), fabsf(imgG)), fabsf(imgB))));
+	result.relativeChannel = Max(Max(dr, dg), db) / scale;
+
+	const float invRefSum = 1.f / refSum;
+	const float invImgSum = 1.f / imgSum;
+	result.chroma = Max(Max(
+		fabsf(refPR * invRefSum - imgPR * invImgSum),
+		fabsf(refPG * invRefSum - imgPG * invImgSum)),
+		fabsf(refPB * invRefSum - imgPB * invImgSum));
+
+	// Give visible chroma drift extra weight so a luminance-stable colour
+	// change remains visible in the passive candidate ranking.
+	result.heroScore = Max(result.relativeChannel, 2.f * result.chroma);
+	result.finite = std::isfinite(result.relativeChannel) &&
+		std::isfinite(result.chroma) && std::isfinite(result.heroScore);
+	return result;
+}
+
+static u_int MLHeroMetricBin15qj(const float value) {
+	if (!(value > 0.f) || !std::isfinite(value))
+		return 0u;
+	// Logarithmic coverage from 1e-6 through 1e2. Values outside the range
+	// land in the edge bins; this is a diagnostic ranking, not transport.
+	const float normalized = (log10f(value) + 6.f) * (1.f / 8.f);
+	return Min(MLHERO_15QJ_HISTOGRAM_BINS - 1u,
+		static_cast<u_int>(Max(0.f, floorf(normalized *
+			MLHERO_15QJ_HISTOGRAM_BINS))));
+}
+
+static u_int MLHeroQuantileBin15qj(
+		const std::array<unsigned long long, MLHERO_15QJ_HISTOGRAM_BINS> &hist,
+		const unsigned long long total, const double quantile) {
+	if (!total)
+		return 0u;
+	const unsigned long long target = static_cast<unsigned long long>(
+		ceil(quantile * static_cast<double>(total)));
+	unsigned long long cumulative = 0ull;
+	for (u_int i = 0u; i < MLHERO_15QJ_HISTOGRAM_BINS; ++i) {
+		cumulative += hist[i];
+		if (cumulative >= target)
+			return i;
+	}
+	return MLHERO_15QJ_HISTOGRAM_BINS - 1u;
+}
+
+static float MLHeroBinLowerBound15qj(const u_int bin) {
+	if (!bin)
+		return 0.f;
+	return powf(10.f, -6.f + 8.f * static_cast<float>(bin) /
+		MLHERO_15QJ_HISTOGRAM_BINS);
+}
+
+static void MLHeroLogAdaptiveNoise15qj(const Film &film,
+		const float *refPixels, const float *imgPixels,
+		const std::vector<float> &baselineErrors) {
+	std::lock_guard<std::mutex> lock(mlhero15gb::PathMutex());
+	if (mlhero15gb::ActivePath().empty())
+		return;
+
+	const u_int width = film.GetWidth();
+	const u_int height = film.GetHeight();
+	const u_int pixelsCount = width * height;
+	std::array<unsigned long long, MLHERO_15QJ_HISTOGRAM_BINS> baselineHist{};
+	std::array<unsigned long long, MLHERO_15QJ_HISTOGRAM_BINS> heroHist{};
+	unsigned long long finitePixels = 0ull;
+	unsigned long long visiblePixels = 0ull;
+	unsigned long long rankedPixels = 0ull;
+	unsigned long long darkExcluded = 0ull;
+	unsigned long long invalidRGB = 0ull;
+	unsigned long long invalidBaseline = 0ull;
+	unsigned long long invalidHero = 0ull;
+	unsigned long long relativeAbove[4] = {0ull, 0ull, 0ull, 0ull};
+	unsigned long long chromaAbove[4] = {0ull, 0ull, 0ull, 0ull};
+	double relativeSum = 0.0;
+	double chromaSum = 0.0;
+	float relativeMax = 0.f;
+	float chromaMax = 0.f;
+
+	for (u_int i = 0u; i < pixelsCount; ++i) {
+		const float *ref = refPixels + 3u * i;
+		const float *img = imgPixels + 3u * i;
+		const float baseline = baselineErrors[i];
+		if (!std::isfinite(baseline))
+			++invalidBaseline;
+		const MLHeroAdaptiveMetrics15qj metrics = MLHeroGetAdaptiveMetrics15qj(
+			ref[0], ref[1], ref[2], img[0], img[1], img[2]);
+		if (!metrics.rgbFinite) {
+			++invalidRGB;
+			continue;
+		}
+		if (!metrics.finite) {
+			++invalidHero;
+			continue;
+		}
+		++finitePixels;
+		if (!metrics.visible) {
+			++darkExcluded;
+			continue;
+		}
+		++visiblePixels;
+		if (!std::isfinite(baseline))
+			continue;
+		++rankedPixels;
+		baselineHist[MLHeroMetricBin15qj(baseline)]++;
+		heroHist[MLHeroMetricBin15qj(metrics.heroScore)]++;
+		relativeSum += metrics.relativeChannel;
+		chromaSum += metrics.chroma;
+		relativeMax = Max(relativeMax, metrics.relativeChannel);
+		chromaMax = Max(chromaMax, metrics.chroma);
+		if (metrics.relativeChannel > .05f) ++relativeAbove[0];
+		if (metrics.relativeChannel > .10f) ++relativeAbove[1];
+		if (metrics.relativeChannel > .25f) ++relativeAbove[2];
+		if (metrics.relativeChannel > .50f) ++relativeAbove[3];
+		if (metrics.chroma > .01f) ++chromaAbove[0];
+		if (metrics.chroma > .02f) ++chromaAbove[1];
+		if (metrics.chroma > .05f) ++chromaAbove[2];
+		if (metrics.chroma > .10f) ++chromaAbove[3];
+	}
+
+	const u_int baselineMedianBin = MLHeroQuantileBin15qj(
+		baselineHist, rankedPixels, .50);
+	const u_int heroP90Bin = MLHeroQuantileBin15qj(heroHist, rankedPixels, .90);
+	unsigned long long baselineLowHeroHigh = 0ull;
+	unsigned long long topDecileOverlap = 0ull;
+	const u_int baselineP90Bin = MLHeroQuantileBin15qj(
+		baselineHist, rankedPixels, .90);
+	std::array<MLHeroAdaptiveDetail15qj, MLHERO_15QJ_DETAIL_LIMIT> details{};
+	u_int detailCount = 0u;
+
+	for (u_int i = 0u; i < pixelsCount; ++i) {
+		const float *ref = refPixels + 3u * i;
+		const float *img = imgPixels + 3u * i;
+		const float baseline = baselineErrors[i];
+		const MLHeroAdaptiveMetrics15qj metrics = MLHeroGetAdaptiveMetrics15qj(
+			ref[0], ref[1], ref[2], img[0], img[1], img[2]);
+		if (!metrics.finite || !metrics.visible || !std::isfinite(baseline))
+			continue;
+		const u_int baselineBin = MLHeroMetricBin15qj(baseline);
+		const u_int heroBin = MLHeroMetricBin15qj(metrics.heroScore);
+		if (baselineBin >= baselineP90Bin && heroBin >= heroP90Bin)
+			++topDecileOverlap;
+		if (baselineBin > baselineMedianBin || heroBin < heroP90Bin)
+			continue;
+		++baselineLowHeroHigh;
+		const float ratio = metrics.heroScore / Max(baseline, 1e-6f);
+		MLHeroAdaptiveDetail15qj candidate{i, ratio, baseline, metrics};
+		u_int insertAt = detailCount;
+		for (u_int d = 0u; d < detailCount; ++d) {
+			if (ratio > details[d].priorityRatio) {
+				insertAt = d;
+				break;
+			}
+		}
+		if (insertAt < MLHERO_15QJ_DETAIL_LIMIT) {
+			const u_int last = Min(detailCount, MLHERO_15QJ_DETAIL_LIMIT - 1u);
+			for (u_int d = last; d > insertAt; --d)
+				details[d] = details[d - 1u];
+			details[insertAt] = candidate;
+			if (detailCount < MLHERO_15QJ_DETAIL_LIMIT)
+				++detailCount;
+		}
+	}
+
+	FILE *f = fopen(mlhero15gb::FilePath(), "a");
+	if (!f)
+		return;
+	fprintf(f, "phase15qj ADAPTIVE_SPECTRAL_NOISE_CONFIG mode=PASSIVE_POST_PIPELINE_FRAME_DELTA productionMetric=EXISTING_L1_RGB_DELTA_OVER_SQRT_CURRENT_RGB_SUM candidateMetric=MAX_RELATIVE_CHANNEL_AND_2X_CHROMA signalFloor=%.9g ranking=LOG_HISTOGRAM_64_BINS baselineMedian_vs_candidateP90 details=%u productionNoiseChannelChanged=0 adaptiveSamplerDecisionsChanged=0 convergenceHaltChanged=0 rendererPhysicsChanged=0 filmChanged=0\n",
+		MLHERO_15QJ_SIGNAL_FLOOR, MLHERO_15QJ_DETAIL_LIMIT);
+	fprintf(f, "phase15qj ADAPTIVE_SPECTRAL_NOISE_SUMMARY samples=%.17g pixels=%u finitePixels=%llu visiblePixels=%llu rankedPixels=%llu darkExcluded=%llu invalidRGB=%llu invalidBaseline=%llu invalidHero=%llu baselineMedianBin=%u baselineMedianLower=%.9g baselineP90Bin=%u baselineP90Lower=%.9g heroP90Bin=%u heroP90Lower=%.9g baselineLowHeroHigh=%llu topDecileOverlap=%llu relativeMean=%.9g relativeMax=%.9g relativeAbove_005_010_025_050=%llu,%llu,%llu,%llu chromaMean=%.9g chromaMax=%.9g chromaAbove_001_002_005_010=%llu,%llu,%llu,%llu accountingPass=%u passivePass=%u productionNoiseChannelChanged=0 adaptiveSamplerDecisionsChanged=0 convergenceHaltChanged=0 rendererPhysicsChanged=0 filmChanged=0\n",
+		film.GetTotalSampleCount(), pixelsCount, finitePixels, visiblePixels, rankedPixels,
+		darkExcluded, invalidRGB, invalidBaseline, invalidHero,
+		baselineMedianBin, MLHeroBinLowerBound15qj(baselineMedianBin),
+		baselineP90Bin, MLHeroBinLowerBound15qj(baselineP90Bin),
+		heroP90Bin, MLHeroBinLowerBound15qj(heroP90Bin),
+		baselineLowHeroHigh, topDecileOverlap,
+		rankedPixels ? relativeSum / rankedPixels : 0.0, relativeMax,
+		relativeAbove[0], relativeAbove[1], relativeAbove[2], relativeAbove[3],
+		rankedPixels ? chromaSum / rankedPixels : 0.0, chromaMax,
+		chromaAbove[0], chromaAbove[1], chromaAbove[2], chromaAbove[3],
+		(finitePixels + invalidRGB + invalidHero == pixelsCount) ? 1u : 0u, 1u);
+	for (u_int d = 0u; d < detailCount; ++d) {
+		const MLHeroAdaptiveDetail15qj &detail = details[d];
+		const u_int x = detail.pixelIndex % width;
+		const u_int y = detail.pixelIndex / width;
+		const float *ref = refPixels + 3u * detail.pixelIndex;
+		const float *img = imgPixels + 3u * detail.pixelIndex;
+		fprintf(f, "phase15qj ADAPTIVE_SPECTRAL_NOISE_DETAIL rank=%u pixel=%u x=%u y=%u baseline=%.9g heroScore=%.9g priorityRatio=%.9g relativeChannel=%.9g chroma=%.9g signal=%.9g refRGB=%.9g,%.9g,%.9g imgRGB=%.9g,%.9g,%.9g diagnosticOnly=1\n",
+			d, detail.pixelIndex, x, y, detail.baseline,
+			detail.metrics.heroScore, detail.priorityRatio,
+			detail.metrics.relativeChannel, detail.metrics.chroma,
+			detail.metrics.signal, ref[0], ref[1], ref[2],
+			img[0], img[1], img[2]);
+	}
+	fclose(f);
+}
+
+}
 
 //------------------------------------------------------------------------------
 // FilmNoiseEstimation
@@ -128,6 +386,8 @@ void FilmNoiseEstimation::Test() {
 		if (hasEnoughSamples) {
 			const float *ref = referenceImage->GetPixels();
 			const float *img = GetFilm().channel_IMAGEPIPELINEs[index]->GetPixels();
+			const float *const refStart15qj = ref;
+			const float *const imgStart15qj = img;
 
 			vector<float> pixelErrorVector(pixelsCount, 0);
 
@@ -150,6 +410,12 @@ void FilmNoiseEstimation::Test() {
 					((dr + dg + db) / sqrt(imgR + imgG + imgB)) : 0.f;
 				pixelErrorVector[i] = error;
 			}
+
+			// Passive only: compare the existing adaptive importance metric with
+			// scale-independent colour stability. The production error vector and
+			// NOISE channel remain byte-for-byte on the original path below.
+			MLHeroLogAdaptiveNoise15qj(GetFilm(), refStart15qj, imgStart15qj,
+				pixelErrorVector);
 
 			if (filterScale > 0) {
 				// Filter noise channel using a (filterScale+1)*(filterScale+1) window average. 

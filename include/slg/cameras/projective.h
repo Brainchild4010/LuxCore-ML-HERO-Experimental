@@ -33,6 +33,7 @@ public:
 
 	virtual luxrays::BBox GetBBox() const { return ComputeBBox(orig); }
 	virtual const luxrays::Vector GetDir() const { return dir; }
+	float GetLensRadius() const { return lensRadius; }
 	virtual const luxrays::Transform &GetRasterToCamera(const u_int index = 0) const {
 		return camTrans.rasterToCamera;
 	}

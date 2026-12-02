@@ -31,6 +31,7 @@
 #include "slg/slg.h"
 #include "slg/kernels/kernels.h"
 #include "slg/renderconfig.h"
+#include "slg/engines/mlhero_version.h"
 #include "slg/engines/pathoclbase/pathoclbase.h"
 #include "slg/samplers/sobol.h"
 #include "slg/samplers/zsobolindex.h"
@@ -465,11 +466,16 @@ void PathOCLBaseOCLRenderThread::InitSamplerSharedDataBuffer() {
 		zdiag->indexBits = sssd->zsobolIndexBits;
 
 		if (useZSobol)
-			SLG_LOG("phase15pr CUDA_ZSOBOL_PRODUCTION_CONFIG thread=" << threadIndex <<
+			SLG_LOG("phase" << ML_HERO_TEST_PHASE <<
+				" CUDA_ZSOBOL_PRODUCTION_CONFIG thread=" << threadIndex <<
 				" active=1 sampler=ZSOBOL samplesPerPixelDomain=" <<
 				sssd->zsobolSamplesPerPixel << " indexBits=" <<
 				sssd->zsobolIndexBits <<
 				" generatorDimensions=2 startPass=0 sobolFallbackAvailable=1" <<
+				" mortonCache=1 shared2DPairIndex=1" <<
+				" sharedPairs=SCREEN_DOF_BSDF_DIRECTLIGHT_XY_DIRECTLIGHT_ZW" <<
+				" scalarSequencePreserved=1 cpuMortonCache=1" <<
+				" cpuDeepParityDiagnosticActive=0" <<
 				" noExtraSamplerDimensions=1 noAdditionalRays=1");
 
 		// Write the data

@@ -35,9 +35,10 @@ inline void MLHeroPathRRRecord15fz(unsigned kind,bool selected,float baseline,fl
     auto &v=mlHeroPathRRStats15fz.bins[kind];++v.active;v.selected+=selected;v.killed+=killed;
     v.different+=((baseline<random)!=killed);v.baselineQSum+=baseline;v.liveQSum+=live;
 }
-inline void MLHeroPathRRWrite15fz(FILE *f,unsigned thread,bool cpuPath,bool glass,bool material) {
+inline void MLHeroPathRRWrite15fz(FILE *f,unsigned thread,bool cpuPath,bool glass,bool material,
+        bool hybridEyeGlass) {
     const char *names[4]={"GLASS","MATTE","METAL2","GLOSSY2"};
-    fprintf(f,"phase15fz PATH_RR_CONFIG engine=PATHCPU thread=%u cpuPathScope=%u glassEnabled=%u materialEnabled=%u minimumSurvivalCap=1 currentRRExcluded=1 previousRRRetained=1 glassStartDepth=total materialStartDepth=diffusePlusGlossy postMaterialCandidate=1 etaHistory=idealGlassOnly collapseNormalization=PATH_ACTIVE_COUNT_NO_XN compensation=classic_packet_continuation_once rawPdfMIS=unchanged hybridDisabled=1 GPU_UNCHANGED=1 diagnosticsIndependentPhysics=1 legacyBounceLogsPreDeferredRR=1\n",thread,cpuPath?1u:0u,glass?1u:0u,material?1u:0u);
+    fprintf(f,"phase15fz PATH_RR_CONFIG engine=PATHCPU thread=%u cpuPathScope=%u glassEnabled=%u materialEnabled=%u hybridEyeGlassEnabled=%u minimumSurvivalCap=1 currentRRExcluded=1 previousRRRetained=1 glassStartDepth=total materialStartDepth=diffusePlusGlossy postMaterialCandidate=1 etaHistory=idealGlassOnly collapseNormalization=PATH_ACTIVE_COUNT_NO_XN compensation=classic_packet_continuation_once rawPdfMIS=unchanged hybridMaterialDisabled=1 hybridRoughGlassDisabled=1 GPU_UNCHANGED=1 diagnosticsIndependentPhysics=1 legacyBounceLogsPreDeferredRR=1\n",thread,cpuPath?1u:0u,glass?1u:0u,material?1u:0u,hybridEyeGlass?1u:0u);
     for(unsigned k=0;k<4u;++k){const auto &v=mlHeroPathRRStats15fz.bins[k];
         fprintf(f,"phase15fz PATH_RR_LIVE thread=%u material=%s active=%llu selected=%llu killed=%llu decisionDifferent=%llu baselineQSum=%.17g liveQSum=%.17g\n",thread,names[k],v.active,v.selected,v.killed,v.different,v.baselineQSum,v.liveQSum);}
 }

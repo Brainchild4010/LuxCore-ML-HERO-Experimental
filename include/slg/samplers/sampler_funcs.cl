@@ -42,6 +42,22 @@ OPENCL_FORCE_INLINE float Sampler_GetSample(
 	}
 }
 
+OPENCL_FORCE_INLINE void Sampler_GetSample2D(
+		__constant const GPUTaskConfiguration* restrict taskConfig,
+		const uint index, float *u0, float *u1
+		SAMPLER_PARAM_DECL) {
+	switch (taskConfig->sampler.type) {
+		case SOBOL:
+		case ZSOBOL:
+			SobolSampler_GetSample2D(taskConfig, index, u0, u1 SAMPLER_PARAM);
+			return;
+		default:
+			*u0 = Sampler_GetSample(taskConfig, index SAMPLER_PARAM);
+			*u1 = Sampler_GetSample(taskConfig, index + 1u SAMPLER_PARAM);
+			return;
+	}
+}
+
 // Cuda reports large argument size, so overrides noinline attribute anyway
 OPENCL_FORCE_INLINE void Sampler_SplatSample(
 		__constant const GPUTaskConfiguration* restrict taskConfig

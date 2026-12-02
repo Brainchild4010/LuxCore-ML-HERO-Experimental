@@ -42,6 +42,11 @@ typedef struct PathVertexVM {
 	BSDF bsdf;
 	BSDFEvent bsdfEvent;
 	luxrays::Spectrum throughput;
+	// phase15ra: passive finite-light/glass transport classification. These
+	// bits are copied with BIDIR vertices but are never read by sampling, MIS
+	// or radiance accumulation.
+	bool mlBlackFiniteLightSource15ra = false;
+	bool mlBlackGlassTransmitHistory15ra = false;
     // 15ke: native parent bounce linkage only; never consumed by transport.
     slg::mlhero15ke::State mlHeroParentHistory15ke;
     slg::mlhero15kq::State mlHeroPathFactors15kq;

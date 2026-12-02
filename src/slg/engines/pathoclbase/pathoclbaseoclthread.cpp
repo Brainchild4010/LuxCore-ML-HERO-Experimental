@@ -36,6 +36,7 @@
 #include "slg/kernels/kernels.h"
 #include "slg/renderconfig.h"
 #include "slg/engines/pathoclbase/pathoclbase.h"
+#include "slg/engines/mlhero_version.h"
 #include "slg/samplers/sobol.h"
 #include "slg/samplers/zsobolindex.h"
 #include "slg/samplers/zsobolsequence.h"
@@ -179,6 +180,33 @@ void PathOCLBaseOCLRenderThread::Interrupt() {
 void PathOCLBaseOCLRenderThread::Stop() {
 	StopRenderThread();
 	LogGPUZSobolDiagnostics();
+	// Read the same task statistics buffer that the kernel updates. Only the
+	// first 1024 slots contain RR measurements; other slots remain zero.
+	if (taskStatsBuff && gpuTaskStats && renderEngine->taskCount) {
+		const u_int count = min(renderEngine->taskCount, 1024u);
+		intersectionDevice->EnqueueReadBuffer(taskStatsBuff, true,
+			sizeof(slg::ocl::pathoclbase::GPUTaskStats) * count, gpuTaskStats);
+		const char *groups[] = {"GLASS", "ROUGHGLASS", "OTHER"};
+		for (u_int g = 0; g < 3; ++g) {
+			uint64_t visited = 0, specular = 0, active = 0, killed = 0;
+			uint64_t probSum = 0, invalid = 0, saturated = 0;
+			u_int maxDepth = 0;
+			for (u_int i = 0; i < count; ++i) {
+				const auto &s = gpuTaskStats[i];
+				visited += s.rrVisited[g]; specular += s.rrSpecular[g];
+				active += s.rrActive[g]; killed += s.rrKilled[g];
+				probSum += s.rrProbabilitySum[g]; invalid += s.rrInvalid[g];
+				maxDepth = max(maxDepth, s.rrMaxDepth[g]);
+				if (s.rrVisited[g] == 0xffffffffu || s.rrActive[g] == 0xffffffffu ||
+						s.rrProbabilitySum[g] == 0xffffffffu) ++saturated;
+			}
+			SLG_LOG("ML_HERO_GPU_RR_DIAG thread=" << threadIndex << " material=" << groups[g] <<
+				" sampledTaskSlots=" << count << " visited=" << visited << " specular=" << specular <<
+				" rrActive=" << active << " rrKilled=" << killed << " invalidProbability=" << invalid <<
+				" qSum1024=" << probSum << " saturatedSlots=" << saturated << " maxTotalDepth=" << maxDepth <<
+				" probabilityQuantization=1/1024 passive=1 extraRandom=0");
+		}
+	}
 
 	// Transfer the films
 	TransferThreadFilms(intersectionDevice);
@@ -288,6 +316,7 @@ void PathOCLBaseOCLRenderThread::LogGPUZSobolDiagnostics() {
 	u_int checkpointPairCases[6] = {0u, 0u, 0u, 0u, 0u, 0u};
 	u_int caseCount = 0u;
 	u_int observedMaxDimension = 0u, observedMaxPass = 0u;
+	u_int rrCaseCount = 0u, rrDimensionMin = ~0u, rrDimensionMax = 0u;
 
 	try {
 		ZSobolIndex index(diag->samplesPerPixel, diag->filmWidth,
@@ -304,6 +333,11 @@ void PathOCLBaseOCLRenderThread::LogGPUZSobolDiagnostics() {
 			++caseCount;
 			const slg::ocl::GPUZSobolDiagnosticCase &record = diag->cases[i];
 			const bool is2D = (record.flags & 1u) != 0u;
+			if ((i % 9u) == 8u) {
+				++rrCaseCount;
+				rrDimensionMin = Min(rrDimensionMin, record.dimension);
+				rrDimensionMax = Max(rrDimensionMax, record.dimension);
+			}
 			observedMaxDimension = Max(observedMaxDimension,
 				record.dimension + (is2D ? 1u : 0u));
 			observedMaxPass = Max(observedMaxPass, record.pass);
@@ -364,10 +398,11 @@ void PathOCLBaseOCLRenderThread::LogGPUZSobolDiagnostics() {
 			fullCheckpointMask |= 1u << checkpoint;
 	}
 
-	SLG_LOG("phase15pq CUDA_ZSOBOL_DIAGNOSTIC_SUMMARY thread=" << threadIndex <<
+	SLG_LOG("phase" << ML_HERO_TEST_PHASE <<
+		" CUDA_ZSOBOL_DIAGNOSTIC_SUMMARY thread=" << threadIndex <<
 		" mode=PASSIVE_ATOMIC_CHECKPOINT_CPU_REPLAY productionSampler=SOBOL" <<
 		" diagnosticPhase=PASS_CHECKPOINTS" <<
-		" diagnosticRevision=3" <<
+		" diagnosticRevision=4" <<
 		" capturedCases=" << caseCount <<
 		" claimedCases=" << diag->writeIndex <<
 		" expectedCases=54" <<
@@ -384,6 +419,10 @@ void PathOCLBaseOCLRenderThread::LogGPUZSobolDiagnostics() {
 		" hostInvalidCases=" << hostInvalidCases <<
 		" maxLogicalDimension=" << observedMaxDimension <<
 		" maxPass=" << observedMaxPass <<
+		" rrCases=" << rrCaseCount <<
+		" rrDimensionMin=" << (rrCaseCount ? rrDimensionMin : 0u) <<
+		" rrDimensionMax=" << (rrCaseCount ? rrDimensionMax : 0u) <<
+		" rrCoverageMode=FIRST_REQUESTED_RR_SLOT" <<
 		" checkpointMask=" << checkpointMask <<
 		" fullCheckpointMask=" << fullCheckpointMask <<
 		" pass32Cases=" << checkpointCases[0] <<
@@ -407,6 +446,7 @@ void PathOCLBaseOCLRenderThread::LogGPUZSobolDiagnostics() {
 		" checkpointCoveragePass=" << (checkpointMask == 63u ? 1 : 0) <<
 		" fullCheckpointCoveragePass=" << (fullCheckpointMask == 63u ? 1 : 0) <<
 		" completeCaseCoveragePass=" << (caseCount == 54u ? 1 : 0) <<
+		" rrCoveragePass=" << (rrCaseCount == 6u ? 1 : 0) <<
 		" atomicClaimConsistencyPass=" << (diag->writeIndex == caseCount ? 1 : 0) <<
 		" capturedTypeConsistencyPass=" <<
 			(diag->captured1D + diag->captured2D == caseCount ? 1 : 0) <<

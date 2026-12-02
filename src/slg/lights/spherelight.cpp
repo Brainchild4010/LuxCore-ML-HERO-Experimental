@@ -17,6 +17,7 @@
  ***************************************************************************/
 
 #include <math.h>
+#include <algorithm>
 
 #include "luxrays/core/epsilon.h"
 #include "slg/bsdf/bsdf.h"
@@ -79,12 +80,16 @@ Spectrum SphereLight::Emit(SceneConstRef scene,
 	// Build a local coordinate system
 	Frame localFrame(normal);
 
-	// The direction expressed relative to local coordinate system
-	Vector localDirOut = CosineSampleHemisphere(u2, u3, &emissionPdfW);
-	// Cannot really not emit the particle, so just bias it to the correct angle
-	localDirOut.z = Max(localDirOut.z, DEFAULT_COS_EPSILON_STATIC);
-
-	emissionPdfW *= invArea;
+	// The concentric disk radius is 1 - 2 * edgeDistance. Recover the
+	// cosine from the original samples before the disk coordinates round.
+	Vector localDirOut;
+	ConcentricSampleDisk(u2, u3, &localDirOut.x, &localDirOut.y);
+	const double directionU = u2;
+	const double directionV = u3;
+	const double edgeDistance = std::min(std::min(directionU, 1. - directionU),
+		std::min(directionV, 1. - directionV));
+	localDirOut.z = static_cast<float>(2. * sqrt(edgeDistance * (1. - edgeDistance)));
+	emissionPdfW = (localDirOut.z * INV_PI) * invArea;
 
 	// The direction expressed relative to global coordinate system
 	const Vector rayDir = localFrame.ToWorld(localDirOut);
@@ -97,7 +102,7 @@ Spectrum SphereLight::Emit(SceneConstRef scene,
 
 	ray.Update(rayOrig, rayDir, time);
 
-	return emittedFactor * invArea * CosTheta(localDirOut) * INV_PI;
+	return emittedFactor * emissionPdfW;
 }
 
 Spectrum SphereLight::Illuminate(SceneConstRef scene, const BSDF &bsdf,

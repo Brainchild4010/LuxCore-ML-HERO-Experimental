@@ -19,6 +19,8 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 #include "slg/engines/mlhero_version.h"
 #include "slg/engines/mlhero_unit_reflectance15fx.h"
 #include "slg/engines/mlhero_path_rr15fz.h"
@@ -40,8 +42,11 @@
 #include "luxrays/core/color/spds/data/xyzbasis.h"
 #include "luxrays/core/color/spds/data/rgbD65_MLHERO_380_780.h"
 #include "slg/lights/light.h"
+#include "slg/lights/spherelight.h"
+#include "slg/materials/matte.h"
 #include "slg/usings.h"
 #include "slg/engines/pathtracer.h"
+#include "slg/engines/mnee/mnee_diagnostic15rb.h"
 #include "slg/engines/caches/photongi/photongicache.h"
 #include "slg/samplers/metropolis.h"
 #include "slg/utils/varianceclamping.h"
@@ -168,47 +173,48 @@ static void MLHeroPathResetTranslucent15fg() {
 }
 // 15fg END
 
-static void MLHeroPathResetContinuationDiagnostics15ev();
+static void MLHeroPathResetContinuationDiagnostics15ev(const bool heavy);
 static void MLHeroPathLogIllumBasis15ev(FILE *f);
 
 static void MLHeroPathResetDiagnostics15ev(const bool enabled, const int samplingMode,
         const int wavelengthCount, const bool quarterCycling, const bool compensation15fg,
         const bool diagnostics15fg, const bool lightTracing15fg) {
+    const bool heavy = mlHeroPathHeavyDiagnostics15gf.load(std::memory_order_relaxed);
     mlHeroPathRoughConsistencyDetails15gf.store(0u, std::memory_order_relaxed);
     mlHeroPathRoughConsistencyChecks15gf.store(0ull, std::memory_order_relaxed);
-    mlHeroRoughBounceBudget15ev.store(64ull, std::memory_order_relaxed);
-    mlHeroRoughDLSBudget15ev.store(64ull, std::memory_order_relaxed);
+    mlHeroRoughBounceBudget15ev.store(heavy ? 64ull : 0ull, std::memory_order_relaxed);
+    mlHeroRoughDLSBudget15ev.store(heavy ? 64ull : 0ull, std::memory_order_relaxed);
     mlHeroPathEyeSamples15ev.store(0ull, std::memory_order_relaxed);
     mlHeroPathPacketSamples15ev.store(0ull, std::memory_order_relaxed);
     mlHeroPathQuarterSamples15ev.store(0ull, std::memory_order_relaxed);
-    mlHeroPathLogDetailBudget15ev.store(16ull, std::memory_order_relaxed);
+    mlHeroPathLogDetailBudget15ev.store(heavy ? 16ull : 0ull, std::memory_order_relaxed);
     mlHeroPathCompanionBounceCount15ev.store(0ull, std::memory_order_relaxed);
     mlHeroPathScalarBounceCount15ev.store(0ull, std::memory_order_relaxed);
     mlHeroPathSpectralReflectBounceCount15ev.store(0ull, std::memory_order_relaxed);
     mlHeroPathUnsupportedBounceCount15ev.store(0ull, std::memory_order_relaxed);
     mlHeroPathConnectionFallbackCount15ev.store(0ull, std::memory_order_relaxed);
-    mlHeroPathBounceLogBudget15ev.store(48ull, std::memory_order_relaxed);
-    mlHeroPathEndpointBudget15ev.store(96ull, std::memory_order_relaxed);
+    mlHeroPathBounceLogBudget15ev.store(heavy ? 48ull : 0ull, std::memory_order_relaxed);
+    mlHeroPathEndpointBudget15ev.store(heavy ? 96ull : 0ull, std::memory_order_relaxed);
     mlHeroPathEndpointDLS15ev.store(0ull, std::memory_order_relaxed);
     mlHeroPathEndpointFinite15ev.store(0ull, std::memory_order_relaxed);
     mlHeroPathEndpointInfinite15ev.store(0ull, std::memory_order_relaxed);
     mlHeroPathEndpointUnsupported15ev.store(0ull, std::memory_order_relaxed);
-    mlHeroPathMaterialAuditBudget15ev.store(160ull, std::memory_order_relaxed);
-    mlHeroPathGlossy2AuditBudget15ev.store(96ull, std::memory_order_relaxed);
-    mlHeroPathGlossy2TransportBudget15ev.store(96ull, std::memory_order_relaxed);
-    mlHeroPathMetal2BounceBudget15ev.store(64ull, std::memory_order_relaxed);
-    mlHeroPathMetal2DLSBudget15ev.store(64ull, std::memory_order_relaxed);
-    mlHeroPathGlassReflectBudget15ev.store(32ull, std::memory_order_relaxed);
-    mlHeroPathGlassTransmitBudget15ev.store(32ull, std::memory_order_relaxed);
+    mlHeroPathMaterialAuditBudget15ev.store(heavy ? 160ull : 0ull, std::memory_order_relaxed);
+    mlHeroPathGlossy2AuditBudget15ev.store(heavy ? 96ull : 0ull, std::memory_order_relaxed);
+    mlHeroPathGlossy2TransportBudget15ev.store(heavy ? 96ull : 0ull, std::memory_order_relaxed);
+    mlHeroPathMetal2BounceBudget15ev.store(heavy ? 64ull : 0ull, std::memory_order_relaxed);
+    mlHeroPathMetal2DLSBudget15ev.store(heavy ? 64ull : 0ull, std::memory_order_relaxed);
+    mlHeroPathGlassReflectBudget15ev.store(heavy ? 32ull : 0ull, std::memory_order_relaxed);
+    mlHeroPathGlassTransmitBudget15ev.store(heavy ? 32ull : 0ull, std::memory_order_relaxed);
     mlHeroPathGlassOrdinal15ev.store(0ull, std::memory_order_relaxed);
-    MLHeroPathResetContinuationDiagnostics15ev();
+    MLHeroPathResetContinuationDiagnostics15ev(heavy);
 // 15fg BEGIN
     MLHeroPathResetTranslucent15fg();
 // 15fg END
 
 
-    mlHeroPathLogEnabled15gj.store(diagnostics15fg, std::memory_order_relaxed);
-    if (!diagnostics15fg) return;
+    mlHeroPathLogEnabled15gj.store(diagnostics15fg || heavy, std::memory_order_relaxed);
+    if (!diagnostics15fg && !heavy) return;
     std::lock_guard<std::mutex> lock(mlHeroPathDebugMutex15ev);
     if (!slg::mlhero15gb::Begin("PATH", enabled, ML_HERO_BUILD, ML_HERO_TEST_PHASE)) return;
     FILE *f = MLHeroPathOpenLog15gj("w");
@@ -219,18 +225,22 @@ static void MLHeroPathResetDiagnostics15ev(const bool enabled, const int samplin
             ML_HERO_BUILD, ML_HERO_TEST_PHASE, ML_HERO_FEATURE);
     fprintf(f, "ML HERO phase 15ev CONFIG: engine=PATHCPU heroEnabled=%d samplingMode=%d wavelengthCount=%d quarterCycling=%d\n",
             enabled ? 1 : 0, samplingMode, wavelengthCount, quarterCycling ? 1 : 0);
-    fprintf(f, "ML HERO phase 15ev BASELINE: HERO_1_0_lane0_render=1 packetStart=1 companionTransport=PARALLEL_DIAGNOSTIC endpointSpectralAudit=1 endpointCIEReconstruction=ACTIVE legacyWhiteNormalization=DIAGNOSTIC matteSpectralTransport=ACTIVE glossy2SpectralTransport=ACTIVE metal2SpectralTransport=ACTIVE packetReconstruction=VALIDATED_PATHS dispersionPacket=HERO_LANE0_FALLBACK spectralContinuation=ACTIVE collapse=TX_ONLY reconstruction=CIE_ACTIVE_COUNT\n");
+    fprintf(f, "ML HERO PATH DIAGNOSTICS: current=%u heavy=%u\n",
+        diagnostics15fg ? 1u : 0u, heavy ? 1u : 0u);
+    fprintf(f, "ML HERO phase 15ev BASELINE: HERO_1_0_lane0_render=1 packetStart=1 companionTransport=PARALLEL_DIAGNOSTIC endpointSpectralAudit=%u endpointCIEReconstruction=ACTIVE legacyWhiteNormalization=DIAGNOSTIC matteSpectralTransport=ACTIVE glossy2SpectralTransport=ACTIVE metal2SpectralTransport=ACTIVE packetReconstruction=VALIDATED_PATHS dispersionPacket=HERO_LANE0_FALLBACK spectralContinuation=ACTIVE collapse=TX_ONLY reconstruction=CIE_ACTIVE_COUNT\n", heavy ? 1u : 0u);
     fprintf(f, "ML HERO phase 15ev NOTE: Scalar Matte BSDF values stay wavelength-independent; chromatic Matte and supported Glossy2 Kd use CLAMP-basis compensation; Glossy2 coating/support stay scalar; unsupported layered cases fall back to HERO-1.0 lane0; CIE radiometric endpoint reconstruction remains active\n");
-    fprintf(f, "ML HERO phase 15ev AUDIT: Glossy2 decomposition labels COATED/DIFFUSE_FALLBACK; independent GLOSSY2_TRANSPORT budget logs packet validity, actual per-lane helper results, applied factors including RR, and throughput before/after; GLOSSY2=7 METAL2=8; independent METAL2_BOUNCE/DLS budgets=64 each; full lane validation before update; GLASS diagnostic only: 32 REFLECT + 32 TRANSMIT samples with per-lane physics and actual transport status\n");
+    if (heavy)
+        fprintf(f, "ML HERO phase 15ev AUDIT: Glossy2 decomposition labels COATED/DIFFUSE_FALLBACK; independent GLOSSY2_TRANSPORT budget logs packet validity, actual per-lane helper results, applied factors including RR, and throughput before/after; GLOSSY2=7 METAL2=8; independent METAL2_BOUNCE/DLS budgets=64 each; full lane validation before update; GLASS diagnostic only: 32 REFLECT + 32 TRANSMIT samples with per-lane physics and actual transport status\n");
     fprintf(f, "ML HERO phase 15ev FIX: packetFallbackFlag=SEPARATE_FROM_LEGACY_SPECTRAL_FLAG Metal2=KEEP_SUPPORTED_PACKET RoughGlass=SPECTRAL_CONTINUATION_TX_COLLAPSE GenericSingleWavelength=KEEP_EXISTING_FALLBACK lightTable=MLHERO_380_780_MATCH_BIDIR\n");
     fprintf(f, "ML HERO phase 15ev LIGHT_TABLE: active=MLHERO_380_780 startNm=380 endNm=780 bins=41 mixing=MATCH_BIDIR lambdaClamp720=REMOVED legacyRGBIllumSPD=DIAGNOSTIC_ONLY reflectiveBasis=UNCHANGED\n");
     if (enabled)
-        fprintf(f, "ML HERO phase 15ev ROUGHGLASS_CONFIG: spectralContinuation=ACTIVE start=BEFORE_DLS color=MATCH_BIDIR_15DF dispersionCollapse=TRANSMIT_ONLY nonDispersive=PACKET samplePdfOwner=HERO_SHARED rr=ONCE reconstruction=ACTIVE_COUNT noExtraN=1 diagnosticsBudgets=64_BOUNCE_64_DLS\n");
+        fprintf(f, "ML HERO phase 15ev ROUGHGLASS_CONFIG: spectralContinuation=ACTIVE start=BEFORE_DLS color=MATCH_BIDIR_15DF dispersionCollapse=TRANSMIT_ONLY nonDispersive=PACKET samplePdfOwner=HERO_SHARED rr=ONCE reconstruction=ACTIVE_COUNT noExtraN=1 diagnosticsBudgets=%s\n", heavy ? "64_BOUNCE_64_DLS" : "OFF");
         fprintf(f, "ML HERO phase 15ev GLASS_CONFIG: start=BEFORE_DLS includesNonDispersive=1 color=MATCH_BIDIR_SPECTRAL sharedPdf=ACTUAL_HERO_SAMPLE rr=ONCE collapse=DISPERSIVE_TX_ONLY activeAverage=1/activeCount extraN=0 nativePacketAudit=LEGACY_PARALLEL_TO_ACTIVE_CONTINUATION\n");
 // 15fg BEGIN
     fprintf(f, "phase15fg TRANSLUCENT_CONFIG heroEnabled=%u configuredWavelengths=%d compensation=%u diagnostics=%u basis=MATCH_BIDIR15ff_HERO_WHITE stages=packetBounce,packetDLS,continuationBounce,continuationDLS R_lambda_T_lambda_times_1minusR_lambda=1 rr=ONCE helper=BSDF15fe explicitWrapper=1 unitClamp=0_1 grayBypass=EXACT proposalPDF_MIS_UNCHANGED=1 noRGBFit=1 singleConfiguredLane=LEGACY lightTracingEnabled=%u lightTracingTransport=UNCHANGED_LEGACY BIDIR=UNCHANGED15ff GPU_KERNELS=UNCHANGED\n", enabled ? 1u : 0u, wavelengthCount, compensation15fg ? 1u : 0u, diagnostics15fg ? 1u : 0u, lightTracing15fg ? 1u : 0u);
 // 15fg END
-    MLHeroPathLogIllumBasis15ev(f);
+    if (heavy)
+        MLHeroPathLogIllumBasis15ev(f);
     fprintf(f, "------------------------------------------------------------\n");
     fclose(f);
 }
@@ -906,6 +916,14 @@ static void MLHeroPathLogIllumBasis15ev(FILE *f) {
 }
 
 
+static Spectrum MLHeroPathXYZD65ToFilmRGB(const float x, const float y, const float z) {
+    // Linear Rec.709/D65 scene RGB, matching Blender's default OCIO role.
+    // Keep signed channels until the per-pixel accumulation is complete.
+    return Spectrum( 3.2409699f * x - 1.5373832f * y - 0.4986108f * z,
+                    -0.9692436f * x + 1.8759675f * y + 0.0415551f * z,
+                     0.0556301f * x - 0.2039770f * y + 1.0569715f * z);
+}
+
 // Matching LuxCore SPD::ToXYZ semantics for a uniform HERO Monte Carlo estimate
 // over [380,780] nm: (1/N) sum SPD(lambda) * RGB(683 * 400 * CIE_XYZ(lambda)).
 static Spectrum MLHeroPathCIEEstimatorColor15ev(const float lambda, const float sampleWeight) {
@@ -921,9 +939,7 @@ static Spectrum MLHeroPathCIEEstimatorColor15ev(const float lambda, const float 
     const float y = Lerp(t, CIE_Y[i0], CIE_Y[i1]);
     const float z = Lerp(t, CIE_Z[i0], CIE_Z[i1]);
 
-    const XYZColor xyz = XYZColor(x, y, z) * (683.f * 400.f);
-    const RGBColor rgb = ColorSystem::DefaultColorSystem.ToRGB(xyz);
-    return Spectrum(rgb.c[0], rgb.c[1], rgb.c[2]) * sampleWeight;
+    return MLHeroPathXYZD65ToFilmRGB(x, y, z) * (683.f * 400.f * sampleWeight);
 }
 
 static Spectrum MLHeroPathReconstructEndpoint15ev(const u_int laneCount,
@@ -983,11 +999,11 @@ static std::atomic<unsigned long long> mlHeroContinuationPathBudget15ev(64ull);
 static std::atomic<unsigned long long> mlHeroContinuationOrdinal15ev(0ull);
 static std::atomic<unsigned long long> mlHeroContinuationRowBudget15ev(512ull);
 
-static void MLHeroPathResetContinuationDiagnostics15ev() {
-    mlHeroGlassDetailBudget15ev.store(64ull, std::memory_order_relaxed);
-    mlHeroContinuationPathBudget15ev.store(64ull, std::memory_order_relaxed);
+static void MLHeroPathResetContinuationDiagnostics15ev(const bool heavy) {
+    mlHeroGlassDetailBudget15ev.store(heavy ? 64ull : 0ull, std::memory_order_relaxed);
+    mlHeroContinuationPathBudget15ev.store(heavy ? 64ull : 0ull, std::memory_order_relaxed);
     mlHeroContinuationOrdinal15ev.store(0ull, std::memory_order_relaxed);
-    mlHeroContinuationRowBudget15ev.store(512ull, std::memory_order_relaxed);
+    mlHeroContinuationRowBudget15ev.store(heavy ? 512ull : 0ull, std::memory_order_relaxed);
 }
 
 static bool MLHeroPathContinuationClaim15ev(std::atomic<unsigned long long> &counter) {
@@ -1403,6 +1419,10 @@ const Film::FilmChannels PathTracer::lightSampleResultsChannels({
 
 PathTracer::PathTracer() : pixelFilterDistribution(nullptr),
 		photonGICache(nullptr), mlHeroEnabled(false), mlHeroRoughGlassFresnelImportanceConfig(false), mlHeroSamplingMode(1), mlHeroWavelengthCount(1), mlHeroQuarterCycling(true), mlHeroGenericReflectanceCompensation(true), mlHeroDiagnostics15fg(false), mlHeroRRGlassEtaExperiment(false), mlHeroRRMaterialExperiment(false), mlHeroRRCPUPath15fz(false) {
+	mlHeroMNEEAvailable15rb = false;
+	mlHeroMNEEDiagnostic15rb = false;
+	mlHeroMNEEEye15rb = true;
+	mlHeroMNEEHybridAudit15rb = false;
 }
 
 PathTracer::~PathTracer() {
@@ -1412,7 +1432,8 @@ PathTracer::~PathTracer() {
 // 15fg BEGIN
 // 15fh BEGIN diagnostic-only
 void PathTracer::ResetMLHeroEstimator15fh() const {
-    MLHeroReset15fh(mlHeroEnabled && mlHeroWavelengthCount>1 && mlHeroDiagnostics15fg);
+    const bool heavy = mlHeroPathHeavyDiagnostics15gf.load(std::memory_order_relaxed);
+    MLHeroReset15fh(mlHeroEnabled && mlHeroWavelengthCount > 1 && (mlHeroDiagnostics15fg || heavy));
     mlHeroPathRRStats15fz=MLHeroPathRRStats15fz();
     mlHeroEyeHybrid15pv=MLHeroEyeHybridStats15pv();
     mlHeroHybridMIS15pw=MLHeroHybridMIS15pw();
@@ -1420,19 +1441,26 @@ void PathTracer::ResetMLHeroEstimator15fh() const {
 }
 // 15fh END
 void PathTracer::LogMLHeroMatteTranslucent15fg(const u_int threadIndex) const {
-    if(!mlHeroDiagnostics15fg || !mlHeroEnabled) return;
+    const bool heavy = mlHeroPathHeavyDiagnostics15gf.load(std::memory_order_relaxed);
+    if ((!mlHeroDiagnostics15fg && !heavy) || !mlHeroEnabled) return;
     std::lock_guard<std::mutex> lock(mlHeroPathDebugMutex15ev);
-    FILE*f=MLHeroPathOpenLog15gj("a"); if(!f)return;
+    FILE *f = MLHeroPathOpenLog15gj("a");
+    if (!f) return;
+    if (!heavy) {
+        MLHeroWrite15fh(f, "PATHCPU", threadIndex, false);
+        fclose(f);
+        return;
+    }
     for(u_int i=0u;i<8u;++i)
         fprintf(f,"phase15fg TRANSLUCENT_SUMMARY thread=%u stage=%u transmit=%u preparations=%llu helperRejected=%llu applied=%llu globalCumulativeSnapshot=1 doNotSumSnapshots=1 stageNames=packetBounce,packetDLS,continuationBounce,continuationDLS\n",threadIndex,i/2u,i%2u,mlHero15fgPrepared[i].load(),mlHero15fgRejected[i].load(),mlHero15fgApplied[i].load());
     fprintf(f,"phase15fg TRANSPORT_AUDIT thread=%u eyeResults=%llu eyeNonfinite=%llu appliedNonfinite=%llu nonNeutralOrInvalidAppliedLanes=%llu globalCumulativeSnapshot=1 doNotSumSnapshots=1 onlyNewMaterialStages=1\n",threadIndex,mlHero15fgEyeResults.load(),mlHero15fgEyeNonfinite.load(),mlHero15fgAppliedNonfinite.load(),mlHero15fgRgbLanes.load());
     // 15fh BEGIN diagnostic-only
 fprintf(f,"phase15fi DEPTH_CONFIG engine=PATHCPU thread=%u total=%u diffuse=%u glossy=%u specular=%u rrStart=%u rrLimit=%.9g rrCounter=diffusePlusGlossy rrAfterSampledBounce=1 rrSkipSpecularBaseline=1 glassOverrideSee15fzConfig=1 lastVertexTest=nextPossibleEvent lastVertexDLS=firstVertexOnly rendererPhysicsChanged=1\n",threadIndex,maxPathDepth.depth,maxPathDepth.diffuseDepth,maxPathDepth.glossyDepth,maxPathDepth.specularDepth,rrDepth,rrImportanceCap);
 fprintf(f,"phase15fm PATH_MIS_CONFIG engine=PATHCPU thread=%u rendererPhysicsChanged=1 nativeBSDFEvalDlsPDF=RAW_DIRECTIONAL rrCompensation=THROUGHPUT_ONLY hybridEnabled=%u hybridRawExperiment=%u bakeBaselineRetained=1 unchangedTransparencyFactor=1 BIDIR_UNCHANGED=1\n",threadIndex,hybridBackForwardEnable?1u:0u,mlHeroHybridMISRawExperiment15px?1u:0u);
-fprintf(f,"phase15px PATH_HYBRID_MIS_EXPERIMENT_CONFIG engine=PATHCPU thread=%u configured=%u effective=%u hybrid=%u mode=%s scoped=PATHCPU_HYBRID_EYE_DLS extraSamplerDimensions=0 lightTracingTransportUnchanged=1 eyeSpectralGlassRRStillDisabledInHybrid=1 diagnosticIndependent=1\n",threadIndex,mlHeroHybridMISRawExperiment15px?1u:0u,(mlHeroHybridMISRawExperiment15px&&hybridBackForwardEnable&&mlHeroRRCPUPath15fz)?1u:0u,hybridBackForwardEnable?1u:0u,(mlHeroHybridMISRawExperiment15px&&hybridBackForwardEnable&&mlHeroRRCPUPath15fz)?"RAW_DIRECTIONAL":"BASELINE");
+fprintf(f,"phase15px PATH_HYBRID_MIS_EXPERIMENT_CONFIG engine=PATHCPU thread=%u configured=%u effective=%u hybrid=%u mode=%s scoped=PATHCPU_HYBRID_EYE_DLS extraSamplerDimensions=0 lightTracingTransportUnchanged=1 hybridEyeGlassRR=%u diagnosticIndependent=1\n",threadIndex,mlHeroHybridMISRawExperiment15px?1u:0u,(mlHeroHybridMISRawExperiment15px&&hybridBackForwardEnable&&mlHeroRRCPUPath15fz)?1u:0u,hybridBackForwardEnable?1u:0u,(mlHeroHybridMISRawExperiment15px&&hybridBackForwardEnable&&mlHeroRRCPUPath15fz)?"RAW_DIRECTIONAL":"BASELINE",(mlHeroRRGlassEtaExperiment&&hybridBackForwardEnable)?1u:0u);
 MLHeroWrite15fh(f,"PATHCPU",threadIndex);
-    MLHeroPathRRWrite15fz(f,threadIndex,mlHeroRRCPUPath15fz,mlHeroRRGlassEtaExperiment,mlHeroRRMaterialExperiment);
-    MLHeroEyeHybridWrite15pv(f,threadIndex,hybridBackForwardEnable,rrDepth,rrImportanceCap);
+    MLHeroPathRRWrite15fz(f,threadIndex,mlHeroRRCPUPath15fz,mlHeroRRGlassEtaExperiment,mlHeroRRMaterialExperiment,hybridBackForwardEnable&&mlHeroRRGlassEtaExperiment);
+    MLHeroEyeHybridWrite15pv(f,threadIndex,hybridBackForwardEnable,mlHeroRRGlassEtaExperiment,rrDepth,rrImportanceCap);
     MLHeroMISWrite15pw(f,threadIndex,hybridBackForwardEnable);
     MLHeroPathLightRRWrite15pt(f,"PATHCPU",threadIndex,hybridBackForwardEnable,
         mlHeroRRGlassEtaExperiment,mlHeroRRMaterialExperiment);
@@ -1443,6 +1471,2975 @@ MLHeroWrite15fh(f,"PATHCPU",threadIndex);
     fclose(f);
 }
 // 15fg END
+
+// 15rb BEGIN active MNEE prototype and diagnostics
+struct slg::MNEE15rbNativeMeshPrefix {
+	struct GlassBounce {
+		Ray ray;
+		RayHit hit;
+		Normal geometryNormal;
+		float passThrough, eventMass, rr;
+	};
+	std::array<GlassBounce, 2> glass;
+	Ray receiverRay;
+	RayHit receiverHit;
+	Point receiver;
+	Normal receiverSamplingNormal;
+	unsigned receiverDepth = 0u;
+	float receiverPassThrough = 0.f, receiverPdfW = 0.f, receiverRR = 0.f;
+	bool valid = false, rrInactive = false, filmEligible = false;
+};
+
+namespace {
+
+enum MNEE15rbEstimatorQuantity : unsigned {
+	MNEE15RB_EST_DIRECT_PDF_W,
+	MNEE15RB_EST_DIRECT_PDF_A,
+	MNEE15RB_EST_LIGHT_PICK_PDF,
+	MNEE15RB_EST_LIGHT_PDF_A,
+	MNEE15RB_EST_RECEIVER_PDF_W,
+	MNEE15RB_EST_RAW_GEOMETRY,
+	MNEE15RB_EST_ESTIMATOR_FACTOR,
+	MNEE15RB_EST_MNEE_EQUIVALENT_PDF_W,
+	MNEE15RB_EST_MNEE_OVER_RECEIVER_RATIO,
+	MNEE15RB_EST_PROVISIONAL_POWER_MIS_WEIGHT,
+	MNEE15RB_EST_RECEIVER_EVAL_Y,
+	MNEE15RB_EST_GLASS_TRANSMISSION_Y,
+	MNEE15RB_EST_LIGHT_RADIANCE_Y,
+	MNEE15RB_EST_INCOMING_RADIANCE_Y,
+	MNEE15RB_EST_QUANTITY_COUNT
+};
+
+enum MNEE15rbRadianceClass : unsigned {
+	MNEE15RB_RADIANCE_LT_1,
+	MNEE15RB_RADIANCE_LT_1E3,
+	MNEE15RB_RADIANCE_GE_1E3,
+	MNEE15RB_RADIANCE_CLASS_COUNT
+};
+
+enum MNEE15rbRatioClass : unsigned {
+	MNEE15RB_RATIO_LT_1,
+	MNEE15RB_RATIO_LT_1E3,
+	MNEE15RB_RATIO_GE_1E3,
+	MNEE15RB_RATIO_CLASS_COUNT
+};
+
+enum MNEE15rbMISWeightBin : unsigned {
+	MNEE15RB_MIS_LT_05,
+	MNEE15RB_MIS_LT_09,
+	MNEE15RB_MIS_LT_099,
+	MNEE15RB_MIS_LT_0999,
+	MNEE15RB_MIS_LT_09999,
+	MNEE15RB_MIS_LT_099999,
+	MNEE15RB_MIS_LT_0999999,
+	MNEE15RB_MIS_GE_0999999,
+	MNEE15RB_MIS_BIN_COUNT
+};
+
+enum MNEE15rbGlassBin : unsigned {
+	MNEE15RB_GLASS_LT_1, MNEE15RB_GLASS_LT_2, MNEE15RB_GLASS_LT_4,
+	MNEE15RB_GLASS_LT_16, MNEE15RB_GLASS_LT_64, MNEE15RB_GLASS_LT_256,
+	MNEE15RB_GLASS_GE_256, MNEE15RB_GLASS_BIN_COUNT
+};
+
+static const char *const mnee15rbEstimatorQuantityNames[MNEE15RB_EST_QUANTITY_COUNT] = {
+	"directPdfW", "directPdfA", "lightPickPdf", "lightPdfA",
+	"receiverPdfW", "rawGeometry", "estimatorFactor",
+	"mneeEquivalentPdfW", "mneeOverReceiverPdfRatio",
+	"provisionalPowerMISWeight", "receiverEvalY", "glassTransmissionY",
+	"lightRadianceY", "incomingRadianceY"
+};
+
+static constexpr float MNEE15RB_OUTLIER_MIN_Y = 1.f;
+static constexpr double MNEE15RB_ESTIMATOR_REL_TOLERANCE = 1.e-6;
+
+struct MNEE15rbSphereReference {
+	const char *status = "invalid";
+	double radius = 0.;
+	double directionLength = 0.;
+	double limbMarginOverRadius = 0.;
+	double seedRadialErrorOverRadius = 0.;
+	double referenceT = 0.;
+	double deltaT = 0.;
+	double referenceCos = 0.;
+	double referenceDirectPdfA = 0.;
+	double referenceLightPdfA = 0.;
+	float originalLightPdfA = 0.f;
+	float originalLightCos = 0.f;
+	Vector normal;
+	bool nearHit = false;
+};
+
+static MNEE15rbSphereReference CheckMNEE15rbSphereEndpoint(const Ray &ray,
+		const Point &center, const double radius, const float directPdfW,
+		const float lightPickPdf) {
+	MNEE15rbSphereReference check;
+	check.radius = radius;
+	const double dx = ray.d.x, dy = ray.d.y, dz = ray.d.z;
+	const double length = std::sqrt(dx * dx + dy * dy + dz * dz);
+	check.directionLength = length;
+	if (!(radius > 0.) || !std::isfinite(radius) || !(length > 0.) || !std::isfinite(length))
+		return check;
+
+	const double cx = static_cast<double>(center.x) - ray.o.x;
+	const double cy = static_cast<double>(center.y) - ray.o.y;
+	const double cz = static_cast<double>(center.z) - ray.o.z;
+	const double projection = (cx * dx + cy * dy + cz * dz) / length;
+	// The cross product avoids subtracting squared distances at the silhouette.
+	const double px = cy * dz - cz * dy;
+	const double py = cz * dx - cx * dz;
+	const double pz = cx * dy - cy * dx;
+	const double perpendicular = std::sqrt(px * px + py * py + pz * pz) / length;
+	const double seedX = ray.maxt * dx - cx;
+	const double seedY = ray.maxt * dy - cy;
+	const double seedZ = ray.maxt * dz - cz;
+	const double seedRadius = std::sqrt(seedX * seedX + seedY * seedY + seedZ * seedZ);
+	if (!std::isfinite(projection) || !std::isfinite(perpendicular) || !std::isfinite(seedRadius))
+		return check;
+	check.seedRadialErrorOverRadius = (seedRadius - radius) / radius;
+	check.limbMarginOverRadius = (radius - perpendicular) / radius;
+	if (perpendicular > radius) {
+		check.status = "ray_miss";
+		return check;
+	}
+
+	const double halfChord = std::sqrt((radius - perpendicular) * (radius + perpendicular));
+	double distance = projection - halfChord;
+	// Avoid cancellation when the near root is close to the ray origin.
+	const double farDistance = projection + halfChord;
+	if (projection > 0. && distance < .5 * projection) {
+		const double centerDistance = std::sqrt(cx * cx + cy * cy + cz * cz);
+		distance = (centerDistance - radius) * (centerDistance + radius) / farDistance;
+	}
+	// The seed ray's maxt is the endpoint under test, so it cannot be a bound here.
+	check.status = "near_hit";
+	check.nearHit = true;
+	if (distance <= ray.mint * length) {
+		distance = farDistance;
+		check.status = "far_hit";
+		check.nearHit = false;
+	}
+	if (distance <= ray.mint * length || !std::isfinite(distance)) {
+		check.status = "no_forward_hit";
+		check.nearHit = false;
+		return check;
+	}
+	check.referenceT = distance / length;
+	check.deltaT = check.referenceT - ray.maxt;
+	check.referenceCos = halfChord / radius;
+	check.normal = Vector(static_cast<float>((check.referenceT * dx - cx) / radius),
+		static_cast<float>((check.referenceT * dy - cy) / radius),
+		static_cast<float>((check.referenceT * dz - cz) / radius));
+	// Reuse the sampled solid-angle and light-pick PDFs to isolate the
+	// geometry of the solid-angle to area conversion.
+	check.referenceDirectPdfA = (static_cast<double>(directPdfW) *
+		check.referenceCos) / (distance * distance);
+	check.referenceLightPdfA = check.referenceDirectPdfA * lightPickPdf;
+	return check;
+}
+
+struct MNEE15rbSphereEndpointCounters {
+	std::atomic<unsigned long long> corrected{0};
+	std::atomic<unsigned long long> rejected{0};
+	std::atomic<unsigned long long> pointApproximation{0};
+	std::atomic<unsigned long long> pdfRaised1000x{0};
+};
+
+static MNEE15rbSphereEndpointCounters mnee15rbSphereEndpointCounters;
+
+enum class MNEE15rbLTSupport : unsigned {
+	CameraPrefix,
+	DepthLimit,
+	Receiver,
+	Emitter,
+	Candidate,
+	Count
+};
+
+static constexpr const char *mnee15rbLTSupportNames[] = {
+	"cameraPrefix", "depthLimit", "receiver", "emitter", "candidate"
+};
+
+struct MNEE15rbCoverageCounters {
+	std::array<std::atomic<unsigned long long>,
+		static_cast<unsigned>(MNEE15rbLTSupport::Count)> ltSupport{};
+	std::atomic<unsigned long long> eyePrimary{0};
+	std::atomic<unsigned long long> eyeNearlySpecularPrefix{0};
+	std::atomic<unsigned long long> eyeOtherPrefix{0};
+	std::atomic<unsigned long long> lightReceiverAttempts{0};
+	std::atomic<unsigned long long> hybridEyeCandidates{0};
+	std::atomic<unsigned long long> lightCameraConnections{0};
+};
+
+static std::array<MNEE15rbCoverageCounters, mnee15rb::MAX_VERTICES> mnee15rbCoverage;
+
+static void RecordMNEE15rbEyeCoverage(const unsigned vertexCount, const EyePathInfo &pathInfo) {
+	if (vertexCount == 0 || vertexCount > mnee15rb::MAX_VERTICES)
+		return;
+	auto &counts = mnee15rbCoverage[vertexCount - 1];
+	if (pathInfo.depth.depth == 0)
+		counts.eyePrimary.fetch_add(1ull, std::memory_order_relaxed);
+	else if (pathInfo.IsSpecularPath())
+		counts.eyeNearlySpecularPrefix.fetch_add(1ull, std::memory_order_relaxed);
+	else
+		counts.eyeOtherPrefix.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+static void RecordMNEE15rbLTSupport(const mnee15rb::ActiveResult &result,
+		const EyePathInfo &pathInfo, const BSDF &receiver, const unsigned maxDepth) {
+	const unsigned vertexCount = result.vertexCount;
+	if (vertexCount == 0 || vertexCount > mnee15rb::MAX_VERTICES)
+		return;
+
+	// The existing MNEE solution audit supplies the valid glass chain.
+	// These tests screen for support of a direct camera connection.
+	// They do not replay adjoint BSDF sampling or estimate a path PDF.
+	MNEE15rbLTSupport outcome = MNEE15rbLTSupport::Candidate;
+	if (pathInfo.depth.depth != 0)
+		outcome = MNEE15rbLTSupport::CameraPrefix;
+	else if (vertexCount >= maxDepth)
+		outcome = MNEE15rbLTSupport::DepthLimit;
+	else if (receiver.IsVolume() || receiver.IsDelta() ||
+			!(result.receiverEvent & REFLECT) || (result.receiverEvent & TRANSMIT))
+		outcome = MNEE15rbLTSupport::Receiver;
+	else if (!std::isfinite(result.solvedEmissionCos) || !(result.solvedEmissionCos > 0.f))
+		outcome = MNEE15rbLTSupport::Emitter;
+
+	auto &counts = mnee15rbCoverage[vertexCount - 1];
+	counts.ltSupport[static_cast<unsigned>(outcome)].fetch_add(1ull, std::memory_order_relaxed);
+}
+
+static void RecordMNEE15rbLightCoverage(const unsigned glassTransmissions, const BSDF &receiver,
+		const bool connected) {
+	if (glassTransmissions == 0 || glassTransmissions > mnee15rb::MAX_VERTICES ||
+			receiver.IsVolume() || receiver.IsDelta())
+		return;
+	const BSDFEvent events = receiver.GetEventTypes();
+	if (!(events & REFLECT) || (events & TRANSMIT))
+		return;
+	auto &counts = mnee15rbCoverage[glassTransmissions - 1];
+	counts.lightReceiverAttempts.fetch_add(1ull, std::memory_order_relaxed);
+	if (connected)
+		counts.lightCameraConnections.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+struct MNEE15rbOutlier {
+	float radianceY = 0.f;
+	float rawGeometry = 0.f;
+	float lightPdfA = 0.f;
+	float estimatorFactor = 0.f;
+	float dx1DxLight = 0.f;
+	float dhDx = 0.f;
+	float receiverEvalY = 0.f;
+	float glassTransmissionY = 0.f;
+	float lightRadianceY = 0.f;
+	double relativeError = 0.;
+	float directPdfW = 0.f;
+	float directPdfA = 0.f;
+	float lightPickPdf = 0.f;
+	float lightCos = 0.f;
+	float lightDistance = 0.f;
+	MNEE15rbSphereReference sphere;
+};
+
+struct MNEE15rbEstimatorAudit {
+	std::atomic<unsigned long long> contributed{0};
+	std::atomic<unsigned long long> receiverCompetitorPositive{0};
+	std::array<std::array<std::atomic<unsigned long long>,
+		mnee15rb::VALUE_BIN_COUNT>, MNEE15RB_EST_QUANTITY_COUNT> values{};
+	std::array<std::atomic<unsigned long long>,
+		MNEE15RB_EST_QUANTITY_COUNT> nonFinite{};
+	std::array<std::atomic<unsigned long long>,
+		MNEE15RB_RADIANCE_CLASS_COUNT * MNEE15RB_RATIO_CLASS_COUNT>
+		radianceRatioCorrelation{};
+	std::array<std::atomic<unsigned long long>,
+		MNEE15RB_MIS_BIN_COUNT> fineMISWeights{};
+	std::array<std::atomic<unsigned long long>,
+		MNEE15RB_GLASS_BIN_COUNT> fineGlassTransmission{};
+	std::array<std::atomic<double>,
+		MNEE15RB_RADIANCE_CLASS_COUNT> radianceEnergySum{};
+	std::array<std::atomic<float>,
+		MNEE15RB_RADIANCE_CLASS_COUNT> radianceMaximum{};
+	std::atomic<unsigned long long> estimatorChecked{0};
+	std::atomic<unsigned long long> estimatorMismatches{0};
+	std::atomic<double> estimatorMaxRelativeError{0.};
+	mutable std::mutex outlierMutex;
+	std::atomic<float> outlierCutoffY{MNEE15RB_OUTLIER_MIN_Y};
+	std::array<MNEE15rbOutlier, 16> outliers{};
+};
+
+static std::array<MNEE15rbEstimatorAudit,
+	mnee15rb::MAX_VERTICES> mnee15rbEstimatorAudit;
+
+static void ResetMNEE15rbEstimatorAudit() {
+	for (auto &entry : mnee15rbEstimatorAudit) {
+		entry.contributed.store(0ull, std::memory_order_relaxed);
+		entry.receiverCompetitorPositive.store(0ull, std::memory_order_relaxed);
+		for (auto &quantity : entry.values)
+			for (auto &bin : quantity)
+				bin.store(0ull, std::memory_order_relaxed);
+		for (auto &count : entry.nonFinite)
+			count.store(0ull, std::memory_order_relaxed);
+		for (auto &count : entry.radianceRatioCorrelation)
+			count.store(0ull, std::memory_order_relaxed);
+		for (auto &count : entry.fineMISWeights)
+			count.store(0ull, std::memory_order_relaxed);
+		for (auto &count : entry.fineGlassTransmission)
+			count.store(0ull, std::memory_order_relaxed);
+		for (auto &sum : entry.radianceEnergySum)
+			sum.store(0., std::memory_order_relaxed);
+		for (auto &maximum : entry.radianceMaximum)
+			maximum.store(0.f, std::memory_order_relaxed);
+		entry.estimatorChecked.store(0ull, std::memory_order_relaxed);
+		entry.estimatorMismatches.store(0ull, std::memory_order_relaxed);
+		entry.estimatorMaxRelativeError.store(0., std::memory_order_relaxed);
+		std::lock_guard<std::mutex> lock(entry.outlierMutex);
+		entry.outliers.fill(MNEE15rbOutlier{});
+		entry.outlierCutoffY.store(MNEE15RB_OUTLIER_MIN_Y, std::memory_order_relaxed);
+	}
+}
+
+static unsigned ClassifyMNEE15rbRadiance(const float value) {
+	if (value < 1.f)
+		return MNEE15RB_RADIANCE_LT_1;
+	if (value < 1e3f)
+		return MNEE15RB_RADIANCE_LT_1E3;
+	return MNEE15RB_RADIANCE_GE_1E3;
+}
+
+static unsigned ClassifyMNEE15rbRatio(const float value) {
+	if (value < 1.f)
+		return MNEE15RB_RATIO_LT_1;
+	if (value < 1e3f)
+		return MNEE15RB_RATIO_LT_1E3;
+	return MNEE15RB_RATIO_GE_1E3;
+}
+
+static unsigned ClassifyMNEE15rbMISWeight(const float value) {
+	if (value < .5f) return MNEE15RB_MIS_LT_05;
+	if (value < .9f) return MNEE15RB_MIS_LT_09;
+	if (value < .99f) return MNEE15RB_MIS_LT_099;
+	if (value < .999f) return MNEE15RB_MIS_LT_0999;
+	if (value < .9999f) return MNEE15RB_MIS_LT_09999;
+	if (value < .99999f) return MNEE15RB_MIS_LT_099999;
+	if (value < .999999f) return MNEE15RB_MIS_LT_0999999;
+	return MNEE15RB_MIS_GE_0999999;
+}
+
+static unsigned ClassifyMNEE15rbGlass(const float value) {
+	if (value < 1.f) return MNEE15RB_GLASS_LT_1;
+	if (value < 2.f) return MNEE15RB_GLASS_LT_2;
+	if (value < 4.f) return MNEE15RB_GLASS_LT_4;
+	if (value < 16.f) return MNEE15RB_GLASS_LT_16;
+	if (value < 64.f) return MNEE15RB_GLASS_LT_64;
+	if (value < 256.f) return MNEE15RB_GLASS_LT_256;
+	return MNEE15RB_GLASS_GE_256;
+}
+
+static constexpr unsigned MNEE15rbSpectralBandCount = 8u;
+
+enum MNEE15rbSpectralOutcome : unsigned {
+	MNEE_SPECTRAL_APPLIED, MNEE_SPECTRAL_INDIRECT, MNEE_SPECTRAL_NON_MATTE,
+	MNEE_SPECTRAL_TRANSPARENT_PREFIX, MNEE_SPECTRAL_INVALID_WAVELENGTH,
+	MNEE_SPECTRAL_CHROMATIC_PREFIX, MNEE_SPECTRAL_INVALID_GLASS,
+	MNEE_SPECTRAL_MATTE_FIT, MNEE_SPECTRAL_INVALID_VALUE, MNEE_SPECTRAL_OUTCOME_COUNT
+};
+
+static constexpr std::array<const char *, MNEE_SPECTRAL_OUTCOME_COUNT> mnee15rbSpectralOutcomeNames{{
+	"applied", "indirectCameraPath", "nonMatteReceiver", "transparentPrefix",
+	"invalidWavelengthOrWeight", "chromaticPrefixThroughput", "invalidGlassSpectrum",
+	"matteFitRejected", "invalidSpectralValue"
+}};
+
+struct MNEE15rbFilmPair {
+	std::atomic<unsigned long long> samples{0};
+	std::atomic<double> rgbY{0.}, spectralY{0.};
+};
+
+enum MNEE15rbPrefixSource : unsigned {
+	MNEE_PREFIX_PACKET, MNEE_PREFIX_CONTINUATION, MNEE_PREFIX_COLLAPSED,
+	MNEE_PREFIX_LEGACY, MNEE_PREFIX_SOURCE_COUNT
+};
+
+static constexpr std::array<const char *, MNEE_PREFIX_SOURCE_COUNT> mnee15rbPrefixSourceNames{{
+	"packet", "continuation", "collapsedContinuation", "legacyOrInvalid"
+}};
+
+static constexpr unsigned MNEE15rbIndirectDepthBins = 4;
+
+struct MNEE15rbIndirectPrefix {
+	std::atomic<unsigned long long> samples{0}, lastReflect{0}, lastTransmit{0},
+		lastSpecular{0}, lastGlossy{0}, lastDiffuse{0}, nearlySpecularPrefix{0},
+		transmittedPrefix{0}, scalarLane0{0}, matteWithNeutralGlass{0}, bothSupported{0};
+	std::atomic<double> lane0Sum{0.}, legacyYSum{0.};
+};
+
+struct MNEE15rbSplitProbe {
+	unsigned lightGroup = 0, contributions = 0;
+	bool completed = false;
+	Spectrum mneeRgb, finalRgb, legacyColor;
+	std::array<double, 3> observedDelta{};
+	double maxCieInsertError = 0., maxPreservedError = 0., tintDifference = 0.;
+};
+
+struct MNEE15rbSplitProbePool {
+	std::atomic<unsigned> tickets{0};
+	std::array<MNEE15rbSplitProbe, 8> probes{};
+};
+
+enum MNEE15rbSplitPathClass : unsigned {
+	MNEE_SPLIT_DEPTH2_REFLECTION, MNEE_SPLIT_DEEP_COLLAPSED, MNEE_SPLIT_DEEP_PACKET, MNEE_SPLIT_CLASS_COUNT
+};
+static constexpr std::array<const char *, MNEE_SPLIT_CLASS_COUNT> mnee15rbSplitPathNames{{
+	"depth2Reflection", "deepCollapsed", "deepPacketReflection"
+}};
+
+struct MNEE15rbFilmRegion {
+	const char *name;
+	double minX, maxX, minY, maxY;
+	std::atomic<unsigned long long> cameraSamples{0}, solverAttempts{0}, converged{0},
+		noProgress{0}, contributed{0};
+	std::atomic<double> mneeY{0.};
+	std::array<MNEE15rbFilmPair, MNEE15rbSpectralBandCount> pairedBands{};
+	std::array<std::atomic<unsigned long long>, MNEE_SPECTRAL_OUTCOME_COUNT> spectralOutcomes{};
+	std::atomic<unsigned long long> indirectReflectionBeforeSnapshot{0}, indirectReflectionAfterSnapshot{0};
+	std::atomic<unsigned long long> indirectDeepCollapsedReflect{0}, indirectDeepCollapsedTransmit{0};
+	std::atomic<unsigned long long> indirectDeepPacketReflect{0};
+	std::atomic<unsigned long long> tintedGlassApplied{0};
+	std::array<MNEE15rbSplitProbePool, mnee15rbSplitPathNames.size()> splitProbePools{};
+	std::array<std::array<MNEE15rbIndirectPrefix, MNEE_PREFIX_SOURCE_COUNT>,
+		MNEE15rbIndirectDepthBins> indirectPrefixes{};
+	mnee15rb::NewtonNoProgressAudit noProgressAudit;
+};
+
+// Normalized full-film coordinates, measured from the lower left of the
+// side-view test image. Both regions lie on the floor below the plate.
+static MNEE15rbFilmRegion mnee15rbFilmRegions[] = {
+	{"core", .46, .51, .25, .30},
+	{"nearby", .62, .65, .25, .30}
+};
+static thread_local MNEE15rbFilmRegion *mnee15rbCurrentFilmRegion = nullptr;
+static thread_local std::array<MNEE15rbSplitProbe *, mnee15rbSplitPathNames.size()> mnee15rbCurrentSplitProbes{};
+
+static MNEE15rbSplitProbe *ClaimMNEE15rbSplitProbe(const unsigned lightGroup, const MNEE15rbSplitPathClass pathClass) {
+	auto *&current = mnee15rbCurrentSplitProbes[pathClass];
+	if (!current && mnee15rbCurrentFilmRegion) {
+		auto &pool = mnee15rbCurrentFilmRegion->splitProbePools[pathClass];
+		unsigned slot = pool.tickets.load(std::memory_order_relaxed);
+		while (slot < pool.probes.size() && !pool.tickets.compare_exchange_weak(
+				slot, slot + 1u, std::memory_order_relaxed)) {}
+		if (slot < pool.probes.size()) {
+			current = &pool.probes[slot];
+			*current = {};
+			current->lightGroup = lightGroup;
+		}
+	}
+	return current && current->lightGroup == lightGroup ? current : nullptr;
+}
+
+static void FinishMNEE15rbSplitProbe(MNEE15rbSplitProbe &probe, const Spectrum &before,
+		const Spectrum &total, const Spectrum &cie, const Spectrum &legacyColor, const Spectrum &finalRgb) {
+	probe.finalRgb = finalRgb;
+	probe.legacyColor = legacyColor;
+	for (unsigned c = 0; c < 3; ++c) {
+		const double mnee = probe.mneeRgb.c[c];
+		const double totalWithoutMnee = static_cast<double>(total.c[c]) - mnee;
+		const double cieWithoutMnee = static_cast<double>(cie.c[c]) - mnee;
+		const double nonMnee = before.c[c] +
+			(totalWithoutMnee - before.c[c] - cieWithoutMnee) * legacyColor.c[c] + cieWithoutMnee;
+		probe.observedDelta[c] = finalRgb.c[c] - nonMnee;
+		probe.maxPreservedError = std::max(probe.maxPreservedError, std::abs(probe.observedDelta[c] - mnee));
+		probe.tintDifference = std::max(probe.tintDifference, std::abs(mnee * (legacyColor.c[c] - 1.)));
+	}
+	probe.completed = true;
+}
+
+struct MNEE15rbSpectralProbe {
+	float wavelength = 0.f, sampleWeight = 0.f, lightAtLambda = 0.f;
+	float throughput = 0.f, receiver = 0.f, glass = 0.f, estimator = 0.f, laneValue = 0.f;
+	float receiverFitError = 0.f;
+	bool receiverChromatic = false;
+	unsigned tintedInterfaces = 0;
+	Spectrum lightRgb, receiverRgb, legacyPreFilmRgb, cieLane0Rgb;
+};
+
+struct MNEE15rbSpectralBand {
+	std::atomic<unsigned> count{0};
+	std::array<MNEE15rbSpectralProbe, 2> probes{};
+};
+
+static std::array<MNEE15rbSpectralBand, MNEE15rbSpectralBandCount> mnee15rbSpectralBands;
+
+static unsigned MNEE15rbSpectralBandIndex(const float lambda) {
+	return std::min(static_cast<unsigned>((lambda - 380.f) / 50.f), MNEE15rbSpectralBandCount - 1u);
+}
+
+struct MNEE15rbGlassColorProbe {
+	float wavelength = 0.f;
+	unsigned vertexCount = 0, tintedInterfaces = 0;
+	Spectrum activeGlassRgb;
+	std::array<mnee15rb::GlassInterfaceAudit, mnee15rb::MAX_VERTICES> interfaces{};
+	std::array<float, mnee15rb::MAX_VERTICES> tintAtLambda{};
+};
+
+struct MNEE15rbGlassColorBand {
+	std::atomic<unsigned> count{0};
+	std::array<MNEE15rbGlassColorProbe, 2> probes{};
+};
+
+static std::array<MNEE15rbGlassColorBand,
+	2 * mnee15rb::MAX_VERTICES * MNEE15rbSpectralBandCount> mnee15rbGlassColorBands;
+
+static void RecordMNEE15rbGlassColorProbe(const mnee15rb::ActiveResult &result) {
+	const float lambda = GetMLHeroWaveLengthAt(0u);
+	if (!(lambda >= 380.f && lambda <= 780.f) || !result.vertexCount ||
+			result.vertexCount > mnee15rb::MAX_VERTICES)
+		return;
+	unsigned tintedInterfaces = 0;
+	for (unsigned i = 0; i < result.vertexCount; ++i)
+		if (!MLHeroPathIsScalarSpectrum15ev(result.glassInterfaces[i].tint))
+			++tintedInterfaces;
+	const unsigned chainClass = 2 * (result.vertexCount - 1u) + (tintedInterfaces != 0u);
+	auto &band = mnee15rbGlassColorBands[chainClass * MNEE15rbSpectralBandCount +
+		MNEE15rbSpectralBandIndex(lambda)];
+	unsigned slot = band.count.load(std::memory_order_relaxed);
+	while (slot < band.probes.size() && !band.count.compare_exchange_weak(
+			slot, slot + 1u, std::memory_order_relaxed)) {}
+	if (slot >= band.probes.size())
+		return;
+	auto &probe = band.probes[slot];
+	probe.wavelength = lambda;
+	probe.vertexCount = result.vertexCount;
+	probe.tintedInterfaces = tintedInterfaces;
+	probe.activeGlassRgb = result.glassTransmission;
+	probe.interfaces = result.glassInterfaces;
+	for (unsigned i = 0; i < result.vertexCount; ++i)
+		probe.tintAtLambda[i] = MLHeroPathKdReflectance15fx(probe.interfaces[i].tint, lambda);
+}
+
+static bool IsMNEE15rbDeepPacketReflection(const EyePathInfo &pathInfo) {
+	const auto &continuation = mlHeroContinuation15ev;
+	const auto event = pathInfo.lastBSDFEvent;
+	return pathInfo.depth.depth >= 4u && (event & SPECULAR) && (event & REFLECT) && !(event & TRANSMIT) &&
+		continuation.active && continuation.valid && !continuation.collapsed && continuation.count > 1u;
+}
+
+static bool EvaluateMNEE15rbGlassAtWavelength(const mnee15rb::ActiveResult &result,
+		const float lambda, float &glassAtLambda, unsigned &tintedInterfaces) {
+	if (!result.vertexCount || result.vertexCount > mnee15rb::MAX_VERTICES)
+		return false;
+	tintedInterfaces = 0;
+	double product = 1.;
+	for (unsigned i = 0; i < result.vertexCount; ++i) {
+		const auto &side = result.glassInterfaces[i];
+		if (side.tint.IsNaN() || side.tint.IsInf() || side.tint.IsNeg() ||
+				!std::isfinite(side.transportFactor) || !(side.transportFactor > 0.f))
+			return false;
+		if (!MLHeroPathIsScalarSpectrum15ev(side.tint))
+			++tintedInterfaces;
+		const float tint = MLHeroPathKdReflectance15fx(side.tint, lambda);
+		if (!std::isfinite(tint) || tint < 0.f || tint > 1.f)
+			return false;
+		// The spectrally evaluated tint filters the transmitted light at
+		// this interface; native branch-selection masses are not factors.
+		product *= static_cast<double>(tint) * side.transportFactor;
+	}
+	glassAtLambda = tintedInterfaces ? static_cast<float>(product) : result.glassTransmission.c[0];
+	return std::isfinite(glassAtLambda) && glassAtLambda >= 0.f;
+}
+
+static MNEE15rbSpectralOutcome EvaluateMNEE15rbSpectralFilm(const mnee15rb::ActiveResult &result,
+		const BSDF &receiver, const EyePathInfo &pathInfo, const bool firstPathVertex,
+		const bool afterDispersionSnapshot, const Spectrum &pathThroughput,
+		const Spectrum &lightRgb, Spectrum &filmRgb, unsigned &tintedInterfaces,
+		const bool recordProbe) {
+	const Spectrum *spectralThroughput = &pathThroughput;
+	if (!firstPathVertex) {
+		const auto &continuation = mlHeroContinuation15ev;
+		const auto event = pathInfo.lastBSDFEvent;
+		const bool reflected = (event & REFLECT) != 0;
+		const bool transmitted = (event & TRANSMIT) != 0;
+		const bool depth2Reflection = pathInfo.depth.depth == 2u && reflected && !transmitted;
+		const bool deepCollapsed = pathInfo.depth.depth >= 4u && afterDispersionSnapshot &&
+			continuation.collapsed && continuation.count == 1u && (reflected != transmitted);
+		const bool deepPacketReflection = afterDispersionSnapshot && IsMNEE15rbDeepPacketReflection(pathInfo);
+		if (!(event & SPECULAR) || !continuation.active || !continuation.valid || !continuation.count ||
+				!(depth2Reflection || deepCollapsed || deepPacketReflection))
+			return MNEE_SPECTRAL_INDIRECT;
+		// The manifold was solved at the first packet wavelength. Use
+		// the continuation throughput of that wavelength alone.
+		spectralThroughput = &continuation.tp[0];
+	}
+	if (receiver.GetMaterialType() != MATTE)
+		return MNEE_SPECTRAL_NON_MATTE;
+	if (receiver.hitPoint.throughShadowTransparency)
+		return MNEE_SPECTRAL_TRANSPARENT_PREFIX;
+	const float lambda = GetMLHeroWaveLengthAt(0u);
+	const float sampleWeight = GetMLHeroSampleWeightAt(0u);
+	if (!(lambda >= 380.f && lambda <= 780.f) || !std::isfinite(sampleWeight) || !(sampleWeight > 0.f))
+		return MNEE_SPECTRAL_INVALID_WAVELENGTH;
+	if (spectralThroughput->IsNaN() || spectralThroughput->IsInf() ||
+			spectralThroughput->IsNeg() || !MLHeroPathIsScalarSpectrum15ev(*spectralThroughput))
+		return MNEE_SPECTRAL_CHROMATIC_PREFIX;
+	float glassAtLambda = 0.f;
+	if (!EvaluateMNEE15rbGlassAtWavelength(result, lambda, glassAtLambda, tintedInterfaces))
+		return MNEE_SPECTRAL_INVALID_GLASS;
+
+	const bool receiverChromatic = !MLHeroPathIsScalarSpectrum15ev(result.receiverEval);
+	float receiverAtLambda = result.receiverEval.c[0], receiverFitError = 0.f;
+	if (receiverChromatic && !MLHeroPathMatteLaneMultiplier15ev(receiver.Albedo(),
+			result.receiverEval, lambda, &receiverAtLambda, &receiverFitError))
+		return MNEE_SPECTRAL_MATTE_FIT;
+	const float lightAtLambda = MLHeroPathRGBIllumSample15ev(lightRgb, lambda);
+	const float laneValue = spectralThroughput->c[0] * receiverAtLambda *
+		glassAtLambda * result.estimatorFactor * lightAtLambda;
+	if (!std::isfinite(laneValue) || laneValue < 0.f)
+		return MNEE_SPECTRAL_INVALID_VALUE;
+	// MNEE solved only lane zero. Its CIE contribution has unit lane
+	// multiplicity, independent of the configured HERO packet width.
+	const Spectrum cie = MLHeroPathCIEEstimatorColor15ev(lambda, sampleWeight) * laneValue;
+	if (cie.IsNaN() || cie.IsInf())
+		return MNEE_SPECTRAL_INVALID_VALUE;
+	filmRgb = cie;
+	if (!recordProbe)
+		return MNEE_SPECTRAL_APPLIED;
+
+	const unsigned bandIndex = MNEE15rbSpectralBandIndex(lambda);
+	auto &band = mnee15rbSpectralBands[bandIndex];
+	unsigned slot = band.count.load(std::memory_order_relaxed);
+	while (slot < band.probes.size() && !band.count.compare_exchange_weak(
+			slot, slot + 1u, std::memory_order_relaxed)) {}
+	if (slot >= band.probes.size())
+		return MNEE_SPECTRAL_APPLIED;
+
+	auto &probe = band.probes[slot];
+	probe.wavelength = lambda;
+	probe.sampleWeight = sampleWeight;
+	probe.lightRgb = lightRgb;
+	probe.lightAtLambda = lightAtLambda;
+	probe.throughput = spectralThroughput->c[0];
+	probe.receiver = receiverAtLambda;
+	probe.receiverRgb = result.receiverEval;
+	probe.receiverChromatic = receiverChromatic;
+	probe.receiverFitError = receiverFitError;
+	probe.glass = glassAtLambda;
+	probe.tintedInterfaces = tintedInterfaces;
+	probe.estimator = result.estimatorFactor;
+	probe.laneValue = laneValue;
+	probe.legacyPreFilmRgb = pathThroughput * result.incomingRadiance;
+	probe.cieLane0Rgb = cie;
+	return MNEE_SPECTRAL_APPLIED;
+}
+
+static void AtomicAddMNEE15rb(std::atomic<double> &target, const double value) {
+	double observed = target.load(std::memory_order_relaxed);
+	while (!target.compare_exchange_weak(observed, observed + value,
+			std::memory_order_relaxed, std::memory_order_relaxed)) {
+	}
+}
+
+static void RecordMNEE15rbIndirectPrefix(MNEE15rbFilmRegion &region, const EyePathInfo &pathInfo,
+		const BSDF &receiver, const mnee15rb::ActiveResult &result,
+		const Spectrum *packetThroughput, const unsigned packetCount, const bool packetValid,
+		const float legacyY) {
+	const auto &continuation = mlHeroContinuation15ev;
+	MNEE15rbPrefixSource source = MNEE_PREFIX_LEGACY;
+	const Spectrum *lane0 = nullptr;
+	if (continuation.active) {
+		if (continuation.valid && continuation.count > 0) {
+			source = continuation.collapsed ? MNEE_PREFIX_COLLAPSED : MNEE_PREFIX_CONTINUATION;
+			lane0 = &continuation.tp[0];
+		}
+	} else if (packetValid && packetThroughput && packetCount > 0) {
+		source = MNEE_PREFIX_PACKET;
+		lane0 = &packetThroughput[0];
+	}
+
+	const unsigned depthIndex = std::min(std::max(pathInfo.depth.depth, 1u), MNEE15rbIndirectDepthBins) - 1u;
+	auto &entry = region.indirectPrefixes[depthIndex][source];
+	entry.samples.fetch_add(1, std::memory_order_relaxed);
+	const auto last = pathInfo.lastBSDFEvent;
+	const auto countIf = [](std::atomic<unsigned long long> &counter, const bool condition) {
+		if (condition)
+			counter.fetch_add(1, std::memory_order_relaxed);
+	};
+	countIf(entry.lastReflect, last & REFLECT);
+	countIf(entry.lastTransmit, last & TRANSMIT);
+	countIf(entry.lastSpecular, last & SPECULAR);
+	countIf(entry.lastGlossy, last & GLOSSY);
+	countIf(entry.lastDiffuse, last & DIFFUSE);
+	countIf(entry.nearlySpecularPrefix, pathInfo.IsSpecularPath());
+	countIf(entry.transmittedPrefix, pathInfo.isTransmittedPath);
+	const bool scalarLane0 = lane0 && !lane0->IsNaN() && !lane0->IsInf() &&
+		!lane0->IsNeg() && MLHeroPathIsScalarSpectrum15ev(*lane0);
+	const bool matteWithNeutralGlass = receiver.GetMaterialType() == MATTE &&
+		!receiver.hitPoint.throughShadowTransparency &&
+		MLHeroPathIsScalarSpectrum15ev(result.glassTransmission);
+	countIf(entry.scalarLane0, scalarLane0);
+	countIf(entry.matteWithNeutralGlass, matteWithNeutralGlass);
+	countIf(entry.bothSupported, scalarLane0 && matteWithNeutralGlass);
+	if (scalarLane0)
+		AtomicAddMNEE15rb(entry.lane0Sum, lane0->c[0]);
+	if (std::isfinite(legacyY))
+		AtomicAddMNEE15rb(entry.legacyYSum, legacyY);
+}
+
+template <typename T>
+static void AtomicMaxMNEE15rb(std::atomic<T> &target, const T value) {
+	T observed = target.load(std::memory_order_relaxed);
+	while (observed < value && !target.compare_exchange_weak(observed, value,
+			std::memory_order_relaxed, std::memory_order_relaxed)) {
+	}
+}
+
+struct MNEE15rbTriangleEndpointAudit {
+	static constexpr unsigned poolBudget = 32;
+	static constexpr unsigned poolCount = 2;
+	static constexpr unsigned sampleBudget = poolBudget * poolCount;
+	static constexpr float strictThreshold = 1.e-5f;
+
+	enum SolveOutcome {
+		NOT_RUN, UNSUPPORTED_RECEIVER, SEED_FAILED, NEWTON_FAILED,
+		EMISSION_REJECTED, TRANSFER_FAILED, TRANSPORT_FAILED, SOLVED, SOLVE_OUTCOME_COUNT
+	};
+	enum PdfOutcome { PDF_NOT_TESTED, PDF_INDIRECT, PDF_NON_MATTE, PDF_TRANSPARENT_PREFIX,
+		PDF_DEPTH_LIMIT, PDF_GLASS_COUNT, PDF_GLASS_MESH, PDF_REQUIRES_RR, PDF_INVALID, PDF_COMPARED };
+	enum ConeOutcome { CONE_NOT_TESTED, CONE_UNSUPPORTED_OPTICS, CONE_DISJOINT, CONE_NOT_EXCLUDED };
+
+	struct RefractionCones {
+		ConeOutcome outcome = CONE_NOT_TESTED;
+		double entryEta = 0., exitEta = 0.;
+		double axisAngle = 0., entryLimit = 0., exitLimit = 0., gap = 0.;
+	};
+
+	struct SeedInterface {
+		unsigned meshIndex = 0, triangleIndex = 0;
+		Point point;
+		Vector normal;
+	};
+
+	struct Connection {
+		SolveOutcome outcome = NOT_RUN;
+		mnee15rb::Result solver, strictSolver;
+		unsigned meshIndex = 0, triangleIndex = 0;
+		Point receiver, endpoint;
+		Normal receiverNormal;
+		std::array<SeedInterface, 2> seedInterfaces{};
+		RefractionCones refractionCones;
+		mnee15rb::NewtonTerminalProjection terminalProjection;
+		float wavelength = 0.f, seedCos = 0.f, solvedCos = 0.f;
+		float dx1DxLight = 0.f, dhDx = 0.f, geometry = 0.f;
+		float strictGeometry = 0.f;
+		Spectrum transmission;
+		double differenceStep = 0., numericalGeometry = 0., halfStepGeometry = 0.;
+		PdfOutcome pdfOutcome = PDF_NOT_TESTED;
+		float receiverPdfW = 0.f;
+		std::array<float, 2> nativeGlassMass{};
+		double nativePdfA = 0., meshPdfA = 0., nativePowerWeight = 0., meshPowerWeight = 0.;
+	};
+
+	struct Sample {
+		unsigned meshIndex = 0, triangleIndex = 0;
+		Point endpoint;
+		Normal normal;
+		double pdfW = 0., lightPickPdf = 0., pdfA = 0., expectedPdfA = 0.;
+		bool valid = false;
+	};
+
+	std::array<std::atomic<unsigned>, poolCount> inspected{};
+	std::atomic<unsigned> unsupportedEmission{0}, invalid{0}, pdfMismatches{0};
+	std::atomic<double> maxPdfRelativeError{0.}, maxShadowEndpointOffset{0.};
+	std::array<Sample, poolCount> firstSamples{};
+	std::array<Connection, sampleBudget> connections{};
+
+	void Reset() {
+		for (auto &pool : inspected)
+			pool.store(0, std::memory_order_relaxed);
+		unsupportedEmission.store(0, std::memory_order_relaxed);
+		invalid.store(0, std::memory_order_relaxed);
+		pdfMismatches.store(0, std::memory_order_relaxed);
+		maxPdfRelativeError.store(0., std::memory_order_relaxed);
+		maxShadowEndpointOffset.store(0., std::memory_order_relaxed);
+		firstSamples.fill(Sample());
+		connections.fill(Connection());
+	}
+};
+
+static MNEE15rbTriangleEndpointAudit mnee15rbTriangleEndpoints;
+
+static double MNEE15rbPowerWeight(const double pdf, const double competingPdf) {
+	const double ratio = competingPdf / pdf;
+	return 1. / (1. + ratio * ratio);
+}
+
+static bool MNEE15rbTwoGlassRRInactive(const unsigned rrDepth, const bool glassRR,
+		const unsigned receiverDepth = 0u) {
+	return rrDepth > 1u && (!glassRR || rrDepth > receiverDepth + 3u);
+}
+
+static constexpr float MNEE_MESH_FILM_SELECTION15rb = 1.f / 32.f;
+
+struct MNEE15rbMeshFilmConnection {
+	std::array<mnee15rb::Vertex, mnee15rb::MAX_VERTICES> glass;
+	Spectrum lightRadiance;
+	double nativePdfA = 0., meshPdfA = 0.;
+	float unweightedFactor = 0.f;
+};
+
+struct MNEE15rbMeshFilmCounters {
+	std::atomic<unsigned long long> selected{0}, added{0}, nativeEligible{0}, nativeWeighted{0};
+};
+
+static std::array<MNEE15rbMeshFilmCounters, 2> mnee15rbMeshFilmCounters;
+
+static bool MNEE15rbConstantTexture(const TextureConstPtr &texture) {
+	return !texture || texture->GetType() == CONST_FLOAT || texture->GetType() == CONST_FLOAT3;
+}
+
+static bool MNEE15rbMeshFilmOpaque(const Material &material, const HitPoint &hitPoint) {
+	const auto opaque = [&](const TextureConstPtr &texture) {
+		return !texture || (MNEE15rbConstantTexture(texture) && texture->GetFloatValue(hitPoint) >= 1.f);
+	};
+	return !material.GetBumpTexture() && opaque(material.GetFrontTransparencyTexture()) &&
+		opaque(material.GetBackTransparencyTexture()) && material.GetPassThroughShadowTransparency().Black();
+}
+
+static bool MNEE15rbMeshFilmMatte(const BSDF &receiver) {
+	if (receiver.GetMaterialType() != MATTE || receiver.IsShadowCatcher() ||
+			receiver.hitPoint.throughShadowTransparency ||
+			receiver.hitPoint.interiorVolume || receiver.hitPoint.exteriorVolume)
+		return false;
+	const auto &matte = static_cast<const MatteMaterial &>(receiver.GetSceneObject().GetMaterial());
+	const auto kd = matte.GetKd();
+	return MNEE15rbMeshFilmOpaque(matte, receiver.hitPoint) && MNEE15rbConstantTexture(kd) &&
+		MLHeroPathIsScalarSpectrum15ev(kd->GetSpectrumValue(receiver.hitPoint), 0.f);
+}
+
+static bool MNEE15rbMeshFilmGlass(const GlassMaterial &glass, const HitPoint &hitPoint) {
+	const auto kt = glass.GetKt();
+	return !hitPoint.interiorVolume && !hitPoint.exteriorVolume &&
+		MNEE15rbMeshFilmOpaque(glass, hitPoint) &&
+		MNEE15rbConstantTexture(glass.GetKr()) && MNEE15rbConstantTexture(kt) &&
+		MNEE15rbConstantTexture(glass.GetExteriorIOR()) && MNEE15rbConstantTexture(glass.GetInteriorIOR()) &&
+		MNEE15rbConstantTexture(glass.GetCauchyB()) && MNEE15rbConstantTexture(glass.GetFilmThickness()) &&
+		MNEE15rbConstantTexture(glass.GetFilmIOR()) && !glass.HasMLHeroDispersion(hitPoint) &&
+		MLHeroPathIsScalarSpectrum15ev(kt->GetSpectrumValue(hitPoint), 0.f) &&
+		(Vector(hitPoint.shadeN) - Vector(hitPoint.geometryN)).LengthSquared() <= 1e-10f &&
+		Vector(hitPoint.dndu).LengthSquared() <= 1e-10f && Vector(hitPoint.dndv).LengthSquared() <= 1e-10f;
+}
+
+static bool SolveMNEE15rbMeshFilm(IntersectionDevice *device, SceneConstRef scene,
+		const BSDF &receiver, const TriangleLight &light, const Point &endpoint,
+		const Normal &lightNormal, const float b1, const float b2, const float time,
+		const float lightPickPdf, MNEE15rbMeshFilmConnection &solution) {
+	const auto &material = light.sceneObject->GetMaterial();
+	if (!light.IsDirectLightSamplingEnabled() || !light.IsVisibleIndirectSpecular() ||
+			material.GetEmissionFunc() || !MNEE15rbConstantTexture(material.GetEmitTexture()) ||
+			!(lightPickPdf > 0.f) || !MNEE15rbMeshFilmMatte(receiver))
+		return false;
+	const Point &start = receiver.hitPoint.p;
+	const Vector delta = endpoint - start;
+	const float lightDistance = delta.Length();
+	if (!std::isfinite(lightDistance) || lightDistance <= mnee15rb::MIN_DISTANCE)
+		return false;
+	const Vector direct = delta / lightDistance;
+	const float emissionMin = material.GetEmittedCosThetaMax() + DEFAULT_COS_EPSILON_STATIC;
+	if (Dot(lightNormal, -direct) < emissionMin)
+		return false;
+
+	const Point origin = receiver.GetRayOrigin(direct);
+	const Vector offset = endpoint + Vector(lightNormal * MachineEpsilon::E(endpoint)) - origin;
+	const float offsetDistance = offset.Length();
+	if (!std::isfinite(offsetDistance) || offsetDistance <= mnee15rb::MIN_DISTANCE)
+		return false;
+	const Ray seed(origin, offset / offsetDistance, 0.f, offsetDistance, time);
+	BSDFEvent event;
+	float receiverPdfW = 0.f;
+	if (receiver.Evaluate(seed.d, &event, &receiverPdfW).Black())
+		return false;
+
+	struct SpectralScope {
+		SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
+		~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
+	} spectralScope;
+	const float wavelength = GetMLHeroWaveLengthAt(0u);
+	PathVolumeInfo volume;
+	auto &glass = solution.glass;
+	mnee15rb::Result result;
+	if (!mnee15rb::BuildSeed(device, scene, volume, seed, wavelength, glass.data(), &result) ||
+			result.vertexCount != 2u || glass[0].meshIndex != glass[1].meshIndex ||
+			glass[0].glassMaterial != glass[1].glassMaterial ||
+			!glass[0].materialHitPoint.intoObject || glass[1].materialHitPoint.intoObject ||
+			Dot(glass[0].ng, glass[1].ng) > -1.f + 1e-5f ||
+			!MNEE15rbMeshFilmGlass(*glass[0].glassMaterial, glass[0].materialHitPoint) ||
+			!MNEE15rbMeshFilmGlass(*glass[1].glassMaterial, glass[1].materialHitPoint))
+		return false;
+	const Vector entryNormal = glass[0].ng, exitNormal = glass[1].ng;
+	if (!mnee15rb::NewtonSolve(device, scene, volume, receiver, endpoint, time, glass.data(),
+			&result, wavelength, nullptr, MNEE15rbTriangleEndpointAudit::strictThreshold, false) ||
+			Dot(entryNormal, glass[0].ng) < 1.f - 1e-5f || Dot(exitNormal, glass[1].ng) < 1.f - 1e-5f)
+		return false;
+
+	const auto toGlass = Normalize(glass[1].p - endpoint);
+	if (Dot(lightNormal, toGlass) < emissionMin)
+		return false;
+	const float finalDistance = (endpoint - glass[1].p).Length();
+	const float finalTolerance = mnee15rb::SegmentTolerance(glass[1].p, endpoint, finalDistance);
+	Ray lightRay(glass[1].p, -toGlass);
+	lightRay.time = time;
+	lightRay.maxt = finalDistance + finalTolerance;
+	RayHit lightRayHit;
+	if (!device->TraceRay(&lightRay, &lightRayHit) || lightRayHit.meshIndex != light.meshIndex ||
+			lightRayHit.triangleIndex != light.triangleIndex || fabsf(lightRayHit.t - finalDistance) > finalTolerance)
+		return false;
+	HitPoint lightHit{};
+	light.sceneObject->GetExtMesh().GetLocal2World(time, lightHit.localToWorld);
+	lightHit.Init(false, false, scene, light.meshIndex, light.triangleIndex, endpoint, toGlass, b1, b2, .5f);
+	if (!MNEE15rbMeshFilmOpaque(material, lightHit))
+		return false;
+	float trianglePdfA = 0.f;
+	solution.lightRadiance = light.GetRadiance(lightHit, &trianglePdfA);
+	if (solution.lightRadiance.Black() || solution.lightRadiance.IsNaN() ||
+			solution.lightRadiance.IsInf() || !(trianglePdfA > 0.f))
+		return false;
+
+	const auto toEntry = Normalize(glass[0].p - start);
+	const Spectrum receiverEval = receiver.Evaluate(toEntry, &event, &receiverPdfW);
+	if (event != (DIFFUSE | REFLECT) || receiverEval.Black() || receiverEval.IsNaN() ||
+			receiverEval.IsInf() || !(receiverPdfW > 0.f))
+		return false;
+	Spectrum transmission;
+	std::array<mnee15rb::GlassInterfaceAudit, mnee15rb::MAX_VERTICES> interfaces;
+	if (!mnee15rb::AuditSolutionPath(device, 2u, glass.data(), start, endpoint, wavelength,
+			time, &transmission, &interfaces, false) || !MLHeroPathIsScalarSpectrum15ev(transmission, 0.f))
+		return false;
+
+	float dx1DxLight, dhDx, geometry;
+	if (mnee15rb::ComputeTransferDiagnostics(2u, glass.data(), start, endpoint, Vector(lightNormal),
+			true, &dx1DxLight, &dhDx, &geometry) != mnee15rb::TRANSFER_OK || !(geometry > 0.f))
+		return false;
+	solution.nativePdfA = static_cast<double>(receiverPdfW) * interfaces[0].nativeEventMass *
+		interfaces[1].nativeEventMass * geometry;
+	solution.meshPdfA = static_cast<double>(lightPickPdf) * trianglePdfA * MNEE_MESH_FILM_SELECTION15rb;
+	solution.unweightedFactor = receiverEval.c[0] * transmission.c[0] * geometry / solution.meshPdfA;
+	return solution.nativePdfA > 0. && std::isfinite(solution.nativePdfA) &&
+		solution.meshPdfA > 0. && std::isfinite(solution.meshPdfA) &&
+		solution.unweightedFactor > 0.f && std::isfinite(solution.unweightedFactor);
+}
+
+static double MNEE15rbNativeMeshFilmWeight(IntersectionDevice *device, SceneConstRef scene,
+		const MNEE15rbNativeMeshPrefix &prefix, const BSDF &emitter, const TriangleLight &light) {
+	PathVolumeInfo volume;
+	const BSDF receiver(false, false, scene, prefix.receiverRay, prefix.receiverHit,
+		prefix.receiverPassThrough, &volume);
+	if ((receiver.hitPoint.p - prefix.receiver).LengthSquared() >
+			Sqr(MachineEpsilon::E(prefix.receiver)))
+		return 1.;
+	const auto &source = emitter.hitPoint;
+	const float pickPdf = scene.GetLightSources().GetIlluminateLightStrategy().SampleLightPdf(
+		light, prefix.receiver, prefix.receiverSamplingNormal, false);
+	MNEE15rbMeshFilmConnection candidate;
+	if (!SolveMNEE15rbMeshFilm(device, scene, receiver, light, source.p, source.geometryN,
+			source.triangleBariCoord1, source.triangleBariCoord2, prefix.receiverRay.time, pickPdf, candidate))
+		return 1.;
+	Point previous = prefix.receiver;
+	for (unsigned i = 0; i < prefix.glass.size(); ++i) {
+		const auto &native = prefix.glass[i];
+		const Point point = native.ray(native.hit.t);
+		const float tolerance = mnee15rb::SegmentTolerance(previous, point, (point - previous).Length());
+		if (candidate.glass[i].meshIndex != native.hit.meshIndex ||
+				Dot(candidate.glass[i].ng, native.geometryNormal) < 1.f - 1e-5f ||
+				(candidate.glass[i].p - point).LengthSquared() > tolerance * tolerance)
+			return 1.;
+		previous = point;
+	}
+	return MNEE15rbPowerWeight(candidate.nativePdfA, candidate.meshPdfA);
+}
+
+static bool AddMNEE15rbMeshFilmSample(IntersectionDevice *device, SceneConstRef scene,
+		const BSDF &receiver, const TriangleLight &light, const float time,
+		const float u0, const float u1, const float lightPickPdf, const Spectrum *laneThroughput,
+		const unsigned laneCount, const unsigned receiverDepth, SampleResult &sampleResult) {
+	const auto &mesh = light.sceneObject->GetExtMesh();
+	Transform localToWorld;
+	mesh.GetLocal2World(time, localToWorld);
+	Point endpoint;
+	float b0, b1, b2;
+	mesh.Sample(localToWorld, light.triangleIndex, u0, u1, &endpoint, &b0, &b1, &b2);
+	const auto normal = mesh.GetGeometryNormal(localToWorld, light.triangleIndex);
+	MNEE15rbMeshFilmConnection candidate;
+	if (!SolveMNEE15rbMeshFilm(device, scene, receiver, light, endpoint, normal,
+			b1, b2, time, lightPickPdf, candidate))
+		return false;
+	const double weight = MNEE15rbPowerWeight(candidate.meshPdfA, candidate.nativePdfA);
+	float lanes[8]{};
+	for (unsigned i = 0; i < laneCount; ++i)
+		lanes[i] = laneThroughput[i].c[0] * candidate.unweightedFactor * weight *
+			MLHeroPathRGBIllumSample15ev(candidate.lightRadiance, GetMLHeroWaveLengthAt(i));
+	const auto rgb = MLHeroPathReconstructEndpoint15ev(laneCount, lanes, true);
+	if (rgb.IsNaN() || rgb.IsInf())
+		return false;
+	sampleResult.AddDirectLight(light.GetID(), DIFFUSE | REFLECT, Spectrum(1.f), rgb, 1.f);
+	MLHeroRecord15fh(receiverDepth == 0u ? 0u : 1u, rgb, true, receiverDepth + 1u);
+	return true;
+}
+
+struct MNEE15rbNativeMeshAudit {
+	static constexpr unsigned sampleBudget = 24;
+	enum Outcome { INVALID_NATIVE_PDF, LIGHT_OUTSIDE_PROPOSAL, INVALID_MANIFOLD, COMPARED };
+	enum ReplayOutcome { NOT_REPLAYED, RECEIVER_REJECTED, NO_GLASS_BLOCKER, SEED_FAILED,
+		DIFFERENT_INTERFACES, SOLVER_FAILED, SOLUTION_REJECTED, DIFFERENT_CONNECTION, MATCHED };
+	enum MisOutcome { MIS_UNVERIFIED_SUPPORT, MIS_NO_MESH_PROPOSAL, MIS_REQUIRES_RR,
+		MIS_DISPERSIVE, MIS_INVALID_REPLAY_PDF, MIS_PAIRED };
+
+	struct Sample {
+		Outcome outcome = INVALID_NATIVE_PDF;
+		ReplayOutcome replayOutcome = NOT_REPLAYED;
+		MisOutcome misOutcome = MIS_UNVERIFIED_SUPPORT;
+		mnee15rb::Result replay;
+		unsigned pixelX = 0, pixelY = 0, meshIndex = 0, triangleIndex = 0;
+		float wavelength = 0.f, contributionY = 0.f, receiverPdfW = 0.f, receiverRR = 0.f;
+		std::array<float, 2> eventMass{}, glassRR{};
+		float lightPickPdf = 0.f, trianglePdfA = 0.f, geometry = 0.f, residual = 0.f;
+		float maxReplayVertexDelta = 0.f, replayReceiverDirectionDelta = 0.f;
+		unsigned checkedGlassMasses = 0;
+		float maxGlassMassDelta = 0.f;
+		double nativePdfA = 0., meshProposalPdfA = 0.;
+		double reconstructedNativePdfA = 0., nativePowerWeight = 0., meshPowerWeight = 0.;
+	};
+
+	std::atomic<unsigned long long> hits{0};
+	std::atomic<float> maxContributionY{0.f};
+	std::array<Sample, sampleBudget> samples{};
+};
+
+static MNEE15rbNativeMeshAudit mnee15rbNativeMeshHits;
+
+static MNEE15rbNativeMeshAudit::ReplayOutcome ReplayMNEE15rbNativeMeshHit(
+		IntersectionDevice *device, SceneConstRef scene, const MNEE15rbNativeMeshPrefix &prefix,
+		const BSDF &emitter, const Vector &seedDirection, const float minEmissionCos,
+		const std::array<mnee15rb::Vertex, 2> &nativeVertices,
+		MNEE15rbNativeMeshAudit::Sample &sample) {
+	using Audit = MNEE15rbNativeMeshAudit;
+	struct SpectralScope {
+		SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
+		~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
+	} spectralScope;
+
+	PathVolumeInfo volume;
+	const BSDF receiver(false, false, scene, prefix.receiverRay, prefix.receiverHit,
+		prefix.receiverPassThrough, &volume);
+	if ((receiver.hitPoint.p - prefix.receiver).LengthSquared() >
+			Sqr(MachineEpsilon::E(prefix.receiver)))
+		return Audit::RECEIVER_REJECTED;
+	const Point &endpoint = emitter.hitPoint.p;
+	const Normal &lightNormal = emitter.hitPoint.geometryN;
+	const Point origin = receiver.GetRayOrigin(seedDirection);
+	// Match TriangleLight::Illuminate's offset on the emitting side. Newton
+	// still uses the original sampled surface position as its fixed endpoint.
+	const Vector delta = endpoint + Vector(lightNormal * MachineEpsilon::E(endpoint)) - origin;
+	const float distance = delta.Length();
+	if (!std::isfinite(distance) || distance <= mnee15rb::MIN_DISTANCE)
+		return Audit::RECEIVER_REJECTED;
+	const Ray seedRay(origin, delta / distance, 0.f, distance, prefix.receiverRay.time);
+	BSDFEvent event;
+	float pdfW;
+	const Spectrum seedEval = receiver.Evaluate(seedRay.d, &event, &pdfW);
+	if (seedEval.Black() || seedEval.IsNaN() || seedEval.IsInf())
+		return Audit::RECEIVER_REJECTED;
+
+	// Use a fixed shadow pass-through sample for this diagnostic. The
+	// ordinary glass fixture has no alpha or shadow transparency.
+	PathVolumeInfo shadowVolume(volume);
+	Ray shadowRay(seedRay);
+	RayHit shadowHit;
+	BSDF blocker;
+	Spectrum connectionThroughput;
+	if (!scene.Intersect(device, EYE_RAY | SHADOW_RAY, &shadowVolume, .5f,
+			&shadowRay, &shadowHit, &blocker, &connectionThroughput, nullptr, nullptr, true) ||
+			blocker.GetMaterialType() != GLASS)
+		return Audit::NO_GLASS_BLOCKER;
+
+	std::array<mnee15rb::Vertex, mnee15rb::MAX_VERTICES> solved;
+	auto &result = sample.replay;
+	if (!mnee15rb::BuildSeed(device, scene, volume, seedRay,
+			sample.wavelength, solved.data(), &result))
+		return Audit::SEED_FAILED;
+	if (result.vertexCount != nativeVertices.size())
+		return Audit::DIFFERENT_INTERFACES;
+	if (!mnee15rb::NewtonSolve(device, scene, volume, receiver, endpoint, seedRay.time,
+			solved.data(), &result, sample.wavelength, nullptr, mnee15rb::SOLVER_THRESHOLD, false))
+		return Audit::SOLVER_FAILED;
+
+	bool withinTolerance = true;
+	for (unsigned i = 0; i < nativeVertices.size(); ++i) {
+		const auto &native = nativeVertices[i];
+		const auto &candidate = solved[i];
+		if (candidate.meshIndex != native.meshIndex || candidate.glassMaterial != native.glassMaterial ||
+				Dot(candidate.ng, native.ng) < 1.f - 1e-5f)
+			return Audit::DIFFERENT_INTERFACES;
+		const Point &from = i ? nativeVertices[i - 1].p : prefix.receiver;
+		const float tolerance = mnee15rb::SegmentTolerance(from, native.p, (native.p - from).Length());
+		const float vertexDelta = (candidate.p - native.p).Length();
+		sample.maxReplayVertexDelta = std::max(sample.maxReplayVertexDelta, vertexDelta);
+		withinTolerance &= vertexDelta <= tolerance;
+	}
+	const Vector receiverDirection = Normalize(solved[0].p - prefix.receiver);
+	sample.replayReceiverDirectionDelta =
+		(receiverDirection - Normalize(nativeVertices[0].p - prefix.receiver)).Length();
+	const float emissionCos = Dot(lightNormal, Normalize(solved[1].p - endpoint));
+	const Spectrum receiverEval = receiver.Evaluate(receiverDirection, &event, &pdfW);
+	Spectrum transmission;
+	std::array<mnee15rb::GlassInterfaceAudit, mnee15rb::MAX_VERTICES> interfaces;
+	if (!std::isfinite(emissionCos) || emissionCos < minEmissionCos ||
+			receiverEval.Black() || receiverEval.IsNaN() || receiverEval.IsInf() ||
+			!mnee15rb::AuditSolutionPath(device, result.vertexCount, solved.data(),
+				prefix.receiver, endpoint, sample.wavelength, seedRay.time, &transmission, &interfaces, false))
+		return Audit::SOLUTION_REJECTED;
+	if (!withinTolerance)
+		return Audit::DIFFERENT_CONNECTION;
+
+	if (!prefix.rrInactive || sample.receiverRR != 1.f ||
+			sample.glassRR[0] != 1.f || sample.glassRR[1] != 1.f) {
+		sample.misOutcome = Audit::MIS_REQUIRES_RR;
+		return Audit::MATCHED;
+	}
+	if (solved[0].glassMaterial->HasMLHeroDispersion(solved[0].materialHitPoint) ||
+			solved[1].glassMaterial->HasMLHeroDispersion(solved[1].materialHitPoint)) {
+		sample.misOutcome = Audit::MIS_DISPERSIVE;
+		return Audit::MATCHED;
+	}
+
+	float dx1DxLight, dhDx, geometry;
+	const auto transfer = mnee15rb::ComputeTransferDiagnostics(result.vertexCount, solved.data(),
+		prefix.receiver, endpoint, Vector(lightNormal), true, &dx1DxLight, &dhDx, &geometry);
+	const double reconstructedPdf = transfer == mnee15rb::TRANSFER_OK ?
+		static_cast<double>(pdfW) * interfaces[0].nativeEventMass * interfaces[1].nativeEventMass * geometry : 0.;
+	if (event != (DIFFUSE | REFLECT) || !(reconstructedPdf > 0. && std::isfinite(reconstructedPdf))) {
+		sample.misOutcome = Audit::MIS_INVALID_REPLAY_PDF;
+		return Audit::MATCHED;
+	}
+	// Compute one weight from the actual native path and the other from
+	// the MNEE replay's independently reconstructed competing density.
+	sample.reconstructedNativePdfA = reconstructedPdf;
+	sample.nativePowerWeight = MNEE15rbPowerWeight(sample.nativePdfA, sample.meshProposalPdfA);
+	sample.meshPowerWeight = MNEE15rbPowerWeight(sample.meshProposalPdfA, reconstructedPdf);
+	sample.misOutcome = Audit::MIS_PAIRED;
+	return Audit::MATCHED;
+}
+
+static void RecordMNEE15rbNativeMeshHit(IntersectionDevice *device,
+		SceneConstRef scene, const MNEE15rbNativeMeshPrefix &prefix,
+		const BSDF &emitter, const TriangleLight &light, const float directPdfA,
+		const SampleResult &sampleResult, const Spectrum &contribution) {
+	using Audit = MNEE15rbNativeMeshAudit;
+	auto &audit = mnee15rbNativeMeshHits;
+	const float contributionY = contribution.Y();
+	if (std::isfinite(contributionY))
+		AtomicMaxMNEE15rb(audit.maxContributionY, contributionY);
+	const auto slot = audit.hits.fetch_add(1, std::memory_order_relaxed);
+	if (slot >= Audit::sampleBudget)
+		return;
+
+	auto &sample = audit.samples[slot];
+	sample.pixelX = sampleResult.pixelX;
+	sample.pixelY = sampleResult.pixelY;
+	sample.meshIndex = light.meshIndex;
+	sample.triangleIndex = light.triangleIndex;
+	sample.wavelength = GetMLHeroWaveLengthAt(0u);
+	sample.contributionY = contributionY;
+	sample.receiverPdfW = prefix.receiverPdfW;
+	sample.receiverRR = prefix.receiverRR;
+	for (unsigned i = 0; i < prefix.glass.size(); ++i) {
+		sample.eventMass[i] = prefix.glass[i].eventMass;
+		sample.glassRR[i] = prefix.glass[i].rr;
+	}
+	const double nativePdfW = static_cast<double>(sample.receiverPdfW) * sample.receiverRR *
+		sample.eventMass[0] * sample.glassRR[0] * sample.eventMass[1] * sample.glassRR[1];
+	if (!(nativePdfW > 0. && std::isfinite(nativePdfW)))
+		return;
+
+	sample.outcome = Audit::LIGHT_OUTSIDE_PROPOSAL;
+	if (!light.IsDirectLightSamplingEnabled()) {
+		sample.nativePowerWeight = 1.;
+		sample.misOutcome = Audit::MIS_NO_MESH_PROPOSAL;
+		return;
+	}
+	const auto &material = light.sceneObject->GetMaterial();
+	const Point &endpoint = emitter.hitPoint.p;
+	const Vector delta = endpoint - prefix.receiver;
+	const float distance = delta.Length();
+	if (material.GetEmissionFunc() ||
+			!(distance > mnee15rb::MIN_DISTANCE) || !std::isfinite(distance) ||
+			!std::isfinite(directPdfA) || directPdfA <= 0.f)
+		return;
+	const Vector seedDirection = delta / distance;
+	const float minEmissionCos = material.GetEmittedCosThetaMax() + DEFAULT_COS_EPSILON_STATIC;
+	if (Dot(emitter.hitPoint.geometryN, -seedDirection) < minEmissionCos ||
+			Dot(emitter.hitPoint.geometryN, emitter.hitPoint.fixedDir) < minEmissionCos ||
+			Dot(prefix.receiverSamplingNormal, seedDirection) <= 0.f)
+		return;
+	sample.lightPickPdf = scene.GetLightSources().GetIlluminateLightStrategy().SampleLightPdf(
+		light, prefix.receiver, prefix.receiverSamplingNormal, false);
+	sample.trianglePdfA = directPdfA;
+	if (sample.lightPickPdf == 0.f) {
+		sample.nativePowerWeight = 1.;
+		sample.misOutcome = Audit::MIS_NO_MESH_PROPOSAL;
+		return;
+	}
+	if (!(sample.lightPickPdf > 0.f && std::isfinite(sample.lightPickPdf)))
+		return;
+
+	sample.outcome = Audit::INVALID_MANIFOLD;
+	std::array<mnee15rb::Vertex, 2> vertices;
+	PathVolumeInfo volume;
+	for (unsigned i = 0; i < vertices.size(); ++i) {
+		const auto &bounce = prefix.glass[i];
+		const BSDF glass(false, false, scene, bounce.ray, bounce.hit, bounce.passThrough, &volume);
+		if (!mnee15rb::SetupVertex(glass, bounce.hit.meshIndex, sample.wavelength, &vertices[i]))
+			return;
+		volume.Update(static_cast<BSDFEvent>(SPECULAR | TRANSMIT), glass);
+	}
+	if (!mnee15rb::ComputeConstraintDerivatives(vertices.size(), vertices.data(), prefix.receiver, endpoint))
+		return;
+	sample.residual = mnee15rb::ConstraintResidual(vertices.size(), vertices.data());
+	if (!std::isfinite(sample.residual) || sample.residual >= mnee15rb::SOLVER_THRESHOLD)
+		return;
+	float dx1DxLight, dhDx;
+	const auto transfer = mnee15rb::ComputeTransferDiagnostics(vertices.size(), vertices.data(),
+		prefix.receiver, endpoint, Vector(emitter.hitPoint.geometryN), true,
+		&dx1DxLight, &dhDx, &sample.geometry);
+	if (transfer != mnee15rb::TRANSFER_OK || sample.geometry <= 0.f)
+		return;
+
+	for (unsigned i = 0; i < vertices.size(); ++i) {
+		mnee15rb::GlassInterfaceAudit glassInterface;
+		float directionDelta;
+		const auto outcome = mnee15rb::AuditMaterialInterface(vertices.size(), i, vertices.data(),
+			prefix.receiver, endpoint, sample.wavelength, nullptr, &directionDelta, &glassInterface);
+		if (outcome == mnee15rb::MATERIAL_OK && directionDelta <= mnee15rb::SOLVER_THRESHOLD) {
+			++sample.checkedGlassMasses;
+			sample.maxGlassMassDelta = std::max(sample.maxGlassMassDelta,
+				fabsf(sample.eventMass[i] - glassInterface.nativeEventMass));
+		}
+	}
+
+	// Compare densities per unit emitter area, conditional on the HERO sample.
+	sample.nativePdfA = nativePdfW * sample.geometry;
+	sample.meshProposalPdfA = static_cast<double>(sample.lightPickPdf) * directPdfA *
+		mnee15rb::ACTIVE_SELECTION_PROBABILITY;
+	sample.outcome = Audit::COMPARED;
+	sample.replayOutcome = ReplayMNEE15rbNativeMeshHit(device, scene, prefix, emitter,
+		seedDirection, minEmissionCos, vertices, sample);
+}
+
+// Independent reference for a homogeneous, plane-parallel slab. In the
+// exterior medium the tangential sine is conserved across both interfaces.
+static void MeasureMNEE15rbTriangleJacobian(const Point &receiver, const Point &endpoint,
+		const Normal &normal, const mnee15rb::Vertex *vertices, const unsigned vertexCount,
+		const double edgeDistance, MNEE15rbTriangleEndpointAudit::Connection &connection) {
+	if (vertexCount != 2u || vertices[0].meshIndex != vertices[1].meshIndex ||
+			vertices[0].glassMaterial != vertices[1].glassMaterial ||
+			vertices[0].eta != vertices[1].eta ||
+			(vertices[0].ng + vertices[1].ng).LengthSquared() > 1.e-10f)
+		return;
+	for (unsigned i = 0; i < vertexCount; ++i) {
+		const auto &surface = vertices[i];
+		if ((surface.n - surface.ng).LengthSquared() > 1.e-10f ||
+				surface.dndu.LengthSquared() > 1.e-10f || surface.dndv.LengthSquared() > 1.e-10f)
+			return;
+	}
+
+	const auto length = [](const Vector &v) { return std::hypot(v.x, v.y, static_cast<double>(v.z)); };
+	const double axisLength = length(vertices[0].ng);
+	const std::array<double, 3> axis{{-vertices[0].ng.x / axisLength,
+		-vertices[0].ng.y / axisLength, -vertices[0].ng.z / axisLength}};
+	const auto project = [&](const Vector &v) {
+		return v.x * axis[0] + v.y * axis[1] + v.z * axis[2];
+	};
+	const double before = project(vertices[0].p - receiver);
+	const double thickness = project(vertices[1].p - vertices[0].p);
+	const double after = project(endpoint - vertices[1].p);
+	const double step = std::min(.02, edgeDistance * .125);
+	const double eta = vertices[0].eta;
+	if (!(before > 0. && thickness > 0. && after > 0. && step >= 1.e-5))
+		return;
+
+	Vector u, v;
+	CoordinateSystem(Vector(normal), &u, &v);
+	const std::array<double, 3> delta{{static_cast<double>(endpoint.x) - receiver.x,
+		static_cast<double>(endpoint.y) - receiver.y, static_cast<double>(endpoint.z) - receiver.z}};
+	const auto direction = [&](const Vector &tangent, const double offset) {
+		const std::array<double, 3> shifted{{delta[0] + offset * tangent.x,
+			delta[1] + offset * tangent.y, delta[2] + offset * tangent.z}};
+		const double height = shifted[0] * axis[0] + shifted[1] * axis[1] + shifted[2] * axis[2];
+		std::array<double, 3> lateral;
+		for (unsigned i = 0; i < 3; ++i)
+			lateral[i] = shifted[i] - height * axis[i];
+		const double radius = std::hypot(lateral[0], lateral[1], lateral[2]);
+		// Invert lateral displacement from Snell's law by bisection. The
+		// two normal distances outside the glass share the same angle.
+		double lo = 0., hi = std::min(1., eta);
+		for (unsigned i = 0; i < 52; ++i) {
+			const double sine = .5 * (lo + hi);
+			const double glassSine = sine / eta;
+			const double displacement = (height - thickness) * sine / std::sqrt(1. - sine * sine) +
+				thickness * glassSine / std::sqrt(1. - glassSine * glassSine);
+			if (displacement < radius)
+				lo = sine;
+			else
+				hi = sine;
+		}
+		const double sine = .5 * (lo + hi);
+		const double cosine = std::sqrt(1. - sine * sine);
+		const double lateralScale = radius > 0. ? sine / radius : 0.;
+		for (unsigned i = 0; i < 3; ++i)
+			lateral[i] = cosine * axis[i] + lateralScale * lateral[i];
+		return lateral;
+	};
+
+	const auto center = direction(u, 0.);
+	const auto measure = [&](const double h) {
+		const auto uPlus = direction(u, h), uMinus = direction(u, -h);
+		const auto vPlus = direction(v, h), vMinus = direction(v, -h);
+		std::array<double, 3> du, dv;
+		for (unsigned i = 0; i < 3; ++i) {
+			du[i] = (uPlus[i] - uMinus[i]) / (2. * h);
+			dv[i] = (vPlus[i] - vMinus[i]) / (2. * h);
+		}
+		// Project the differential area of the direction map onto the
+		// tangent plane of the unit sphere: d(steradian) / d(emitter area).
+		return std::abs(center[0] * (du[1] * dv[2] - du[2] * dv[1]) +
+			center[1] * (du[2] * dv[0] - du[0] * dv[2]) +
+			center[2] * (du[0] * dv[1] - du[1] * dv[0]));
+	};
+	connection.differenceStep = step;
+	connection.numericalGeometry = measure(step);
+	connection.halfStepGeometry = measure(.5 * step);
+}
+
+static MNEE15rbTriangleEndpointAudit::PdfOutcome CompareMNEE15rbTrianglePdfs(
+		const BSDF &receiver, const mnee15rb::Vertex *vertices, const unsigned vertexCount,
+		const std::array<mnee15rb::GlassInterfaceAudit, mnee15rb::MAX_VERTICES> &interfaceAudit,
+		const MNEE15rbTriangleEndpointAudit::PdfOutcome prefixExclusion,
+		const bool nativeRRInactive, const double meshPdfA,
+		MNEE15rbTriangleEndpointAudit::Connection &connection) {
+	using Audit = MNEE15rbTriangleEndpointAudit;
+	if (prefixExclusion != Audit::PDF_NOT_TESTED)
+		return prefixExclusion;
+	if (vertexCount != 2u)
+		return Audit::PDF_GLASS_COUNT;
+	if (vertices[0].meshIndex != vertices[1].meshIndex)
+		return Audit::PDF_GLASS_MESH;
+	if (!nativeRRInactive)
+		return Audit::PDF_REQUIRES_RR;
+
+	const auto direction = Normalize(vertices[0].p - receiver.hitPoint.p);
+	BSDFEvent event;
+	const Spectrum receiverEval = receiver.Evaluate(direction, &event, &connection.receiverPdfW);
+	if (receiverEval.Black() || receiverEval.IsNaN() || receiverEval.IsInf() ||
+			event != (DIFFUSE | REFLECT) ||
+			!std::isfinite(connection.receiverPdfW) || connection.receiverPdfW <= 0.f)
+		return Audit::PDF_INVALID;
+	for (unsigned i = 0; i < vertexCount; ++i)
+		connection.nativeGlassMass[i] = interfaceAudit[i].nativeEventMass;
+	// Both alternatives are measured per unit emitter area, conditional
+	// on the HERO sample. No RR is active on these three vertices.
+	const double nativePdfA = static_cast<double>(connection.receiverPdfW) *
+		connection.nativeGlassMass[0] * connection.nativeGlassMass[1] * connection.geometry;
+	if (!(nativePdfA > 0. && std::isfinite(nativePdfA) && meshPdfA > 0. && std::isfinite(meshPdfA)))
+		return Audit::PDF_INVALID;
+	connection.nativePdfA = nativePdfA;
+	connection.meshPdfA = meshPdfA;
+	connection.nativePowerWeight = MNEE15rbPowerWeight(nativePdfA, meshPdfA);
+	connection.meshPowerWeight = MNEE15rbPowerWeight(meshPdfA, nativePdfA);
+	return Audit::PDF_COMPARED;
+}
+
+static MNEE15rbTriangleEndpointAudit::RefractionCones CompareMNEE15rbRefractionCones(
+		const mnee15rb::Vertex &entry, const mnee15rb::Vertex &exit) {
+	using Audit = MNEE15rbTriangleEndpointAudit;
+	Audit::RefractionCones cones;
+	const double axisCos = -Dot(entry.ng, exit.ng);
+	if (axisCos >= 1. - 1e-5)
+		return cones;
+
+	cones.outcome = Audit::CONE_UNSUPPORTED_OPTICS;
+	if (entry.meshIndex != exit.meshIndex || entry.glassMaterial != exit.glassMaterial ||
+			!entry.materialHitPoint.intoObject || exit.materialHitPoint.intoObject)
+		return cones;
+	const auto constantTexture = [](const TextureConstPtr &texture) {
+		return !texture || texture->GetType() == CONST_FLOAT || texture->GetType() == CONST_FLOAT3;
+	};
+	const auto &glass = *entry.glassMaterial;
+	if (!constantTexture(glass.GetExteriorIOR()) || !constantTexture(glass.GetInteriorIOR()) ||
+			!constantTexture(glass.GetCauchyB()))
+		return cones;
+	for (const auto *surface : {&entry, &exit}) {
+		if (surface->materialHitPoint.interiorVolume || surface->materialHitPoint.exteriorVolume ||
+				(surface->n - surface->ng).LengthSquared() > 1e-10f ||
+				surface->dndu.LengthSquared() > 1e-10f || surface->dndv.LengthSquared() > 1e-10f)
+			return cones;
+	}
+
+	// A straight segment inside homogeneous glass must lie in both cones.
+	// At entry Snell bounds its angle to the inward normal. At exit the
+	// outward normal and the critical angle give the second bound.
+	cones.entryEta = entry.eta;
+	cones.exitEta = exit.eta;
+	cones.axisAngle = std::acos(std::clamp(axisCos, -1., 1.));
+	cones.entryLimit = std::asin(std::min(1., 1. / cones.entryEta));
+	cones.exitLimit = std::asin(std::min(1., 1. / cones.exitEta));
+	cones.gap = cones.axisAngle - cones.entryLimit - cones.exitLimit;
+	cones.outcome = cones.gap > 1e-5 ? Audit::CONE_DISJOINT : Audit::CONE_NOT_EXCLUDED;
+	return cones;
+}
+
+static MNEE15rbTriangleEndpointAudit::SolveOutcome SolveMNEE15rbTriangleConnection(
+		IntersectionDevice *device, SceneConstRef scene, const PathVolumeInfo &pathVolume,
+		const BSDF &receiver, const Ray &seedRay, const Point &endpoint, const Normal &normal,
+		const float emittedCosThetaMax, const double edgeDistance,
+		const MNEE15rbTriangleEndpointAudit::PdfOutcome prefixExclusion,
+		const bool nativeRRInactive, const double meshPdfA,
+		MNEE15rbTriangleEndpointAudit::Connection &connection) {
+	using Audit = MNEE15rbTriangleEndpointAudit;
+	if (receiver.IsVolume() || receiver.IsShadowCatcher() ||
+			pathVolume.HasCurrentVolume() || pathVolume.GetListSize() != 0u)
+		return Audit::UNSUPPORTED_RECEIVER;
+
+	struct SpectralScope {
+		SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
+		~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
+	} spectralScope;
+	connection.wavelength = GetMLHeroWaveLengthAt(0u);
+	auto &result = connection.solver;
+	std::array<mnee15rb::Vertex, mnee15rb::MAX_VERTICES> vertices;
+	if (!mnee15rb::BuildSeed(device, scene, pathVolume, seedRay,
+			connection.wavelength, vertices.data(), &result))
+		return Audit::SEED_FAILED;
+	if (result.vertexCount == connection.seedInterfaces.size()) {
+		for (unsigned i = 0; i < connection.seedInterfaces.size(); ++i) {
+			const auto &vertex = vertices[i];
+			connection.seedInterfaces[i] = {vertex.meshIndex, vertex.triangleIndex, vertex.p, vertex.ng};
+		}
+		connection.refractionCones = CompareMNEE15rbRefractionCones(vertices[0], vertices[1]);
+	}
+
+	// Both runs start from the same glass hits and use the same wavelength.
+	std::array<mnee15rb::Vertex, mnee15rb::MAX_VERTICES> strictVertices;
+	std::copy_n(vertices.data(), result.vertexCount, strictVertices.data());
+	auto &strict = connection.strictSolver;
+	strict.vertexCount = result.vertexCount;
+	if (mnee15rb::NewtonSolve(device, scene, pathVolume, receiver, endpoint, seedRay.time,
+			strictVertices.data(), &strict, connection.wavelength, nullptr, Audit::strictThreshold, false)) {
+		float dx1DxLight, dhDx, geometry;
+		const auto transfer = mnee15rb::ComputeTransferDiagnostics(strict.vertexCount,
+			strictVertices.data(), receiver.hitPoint.p, endpoint, Vector(normal), true,
+			&dx1DxLight, &dhDx, &geometry);
+		if (transfer == mnee15rb::TRANSFER_OK && geometry > 0.f)
+			connection.strictGeometry = geometry;
+	}
+	if (!mnee15rb::NewtonSolve(device, scene, pathVolume, receiver, endpoint, seedRay.time,
+			vertices.data(), &result, connection.wavelength, nullptr, mnee15rb::SOLVER_THRESHOLD,
+			false, &connection.terminalProjection))
+		return Audit::NEWTON_FAILED;
+
+	const Vector emissionDirection = vertices[result.vertexCount - 1u].p - endpoint;
+	const float emissionDistance = emissionDirection.Length();
+	if (!std::isfinite(emissionDistance) || emissionDistance < mnee15rb::MIN_DISTANCE)
+		return Audit::EMISSION_REJECTED;
+	connection.solvedCos = Dot(normal, emissionDirection / emissionDistance);
+	if (!std::isfinite(connection.solvedCos) ||
+			connection.solvedCos < emittedCosThetaMax + DEFAULT_COS_EPSILON_STATIC)
+		return Audit::EMISSION_REJECTED;
+
+	const auto transfer = mnee15rb::ComputeTransferDiagnostics(result.vertexCount,
+		vertices.data(), receiver.hitPoint.p, endpoint, Vector(normal), true,
+		&connection.dx1DxLight, &connection.dhDx, &connection.geometry);
+	if (transfer != mnee15rb::TRANSFER_OK || connection.geometry <= 0.f)
+		return Audit::TRANSFER_FAILED;
+	std::array<mnee15rb::GlassInterfaceAudit, mnee15rb::MAX_VERTICES> interfaceAudit;
+	if (!mnee15rb::AuditSolutionPath(device, result.vertexCount, vertices.data(),
+			receiver.hitPoint.p, endpoint, connection.wavelength, seedRay.time,
+			&connection.transmission, &interfaceAudit, false))
+		return Audit::TRANSPORT_FAILED;
+	MeasureMNEE15rbTriangleJacobian(receiver.hitPoint.p, endpoint, normal, vertices.data(),
+		result.vertexCount, edgeDistance, connection);
+	connection.pdfOutcome = CompareMNEE15rbTrianglePdfs(receiver, vertices.data(), result.vertexCount,
+		interfaceAudit, prefixExclusion, nativeRRInactive, meshPdfA, connection);
+	return Audit::SOLVED;
+}
+
+static void RecordMNEE15rbTriangleEndpoint(IntersectionDevice *device, SceneConstRef scene,
+		const PathVolumeInfo &pathVolume, const BSDF &receiver, const TriangleLight &light,
+		const float u0, const float u1, const Ray &shadowRay, const float directPdfW,
+		const float lightPickPdf, const MNEE15rbTriangleEndpointAudit::PdfOutcome prefixExclusion,
+		const bool nativeRRInactive) {
+	using Audit = MNEE15rbTriangleEndpointAudit;
+	auto &audit = mnee15rbTriangleEndpoints;
+	// Reserve half of the work for camera hits on a matte surface so
+	// indirect receivers cannot consume the entire diagnostic budget.
+	const unsigned pool = (prefixExclusion == Audit::PDF_INDIRECT ||
+		prefixExclusion == Audit::PDF_NON_MATTE) ? 1u : 0u;
+	auto &inspected = audit.inspected[pool];
+	unsigned slot = inspected.load(std::memory_order_relaxed);
+	do {
+		if (slot >= Audit::poolBudget)
+			return;
+	} while (!inspected.compare_exchange_weak(slot, slot + 1,
+		std::memory_order_relaxed, std::memory_order_relaxed));
+
+	const auto &material = light.sceneObject->GetMaterial();
+	if (material.GetEmissionFunc()) {
+		audit.unsupportedEmission.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+
+	// Repeat Illuminate's sampling before its ray origin and endpoint offsets.
+	const auto &mesh = light.sceneObject->GetExtMesh();
+	Transform localToWorld;
+	mesh.GetLocal2World(shadowRay.time, localToWorld);
+	Point endpoint;
+	float b0, b1, b2;
+	mesh.Sample(localToWorld, light.triangleIndex, u0, u1, &endpoint, &b0, &b1, &b2);
+	const Normal normal = mesh.GetGeometryNormal(localToWorld, light.triangleIndex);
+	const Vector delta = endpoint - receiver.hitPoint.p;
+	const double distanceSquared = delta.LengthSquared();
+	const double projectedDistance = Dot(normal, -delta);
+	const double area = mesh.GetTriangleArea(localToWorld, light.triangleIndex);
+	if (!(distanceSquared > 0. && std::isfinite(distanceSquared) &&
+			projectedDistance > 0. && std::isfinite(projectedDistance) &&
+			area > 0. && std::isfinite(area) &&
+			directPdfW > 0.f && std::isfinite(directPdfW) &&
+			lightPickPdf > 0.f && std::isfinite(lightPickPdf))) {
+		audit.invalid.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+
+	const double cosAtLight = projectedDistance / sqrt(distanceSquared);
+	const double pdfA = directPdfW * cosAtLight / distanceSquared;
+	const double expectedPdfA = 1. / area;
+	const double pdfRelativeError = fabs(pdfA - expectedPdfA) / expectedPdfA;
+	AtomicMaxMNEE15rb(audit.maxPdfRelativeError, pdfRelativeError);
+	if (pdfRelativeError > 1.e-5)
+		audit.pdfMismatches.fetch_add(1, std::memory_order_relaxed);
+	AtomicMaxMNEE15rb(audit.maxShadowEndpointOffset,
+		static_cast<double>((shadowRay(shadowRay.maxt) - endpoint).Length()));
+
+	auto &connection = audit.connections[pool * Audit::poolBudget + slot];
+	connection.meshIndex = light.meshIndex;
+	connection.triangleIndex = light.triangleIndex;
+	connection.receiver = receiver.hitPoint.p;
+	connection.receiverNormal = receiver.hitPoint.geometryN;
+	connection.endpoint = endpoint;
+	connection.seedCos = static_cast<float>(cosAtLight);
+	// Each barycentric coordinate times its altitude is the distance to
+	// the opposite edge. Keep both central differences on this emitter.
+	const Triangle &triangle = mesh.GetTriangles()[light.triangleIndex];
+	const Point p0 = mesh.GetVertex(localToWorld, triangle.v[0]);
+	const Point p1 = mesh.GetVertex(localToWorld, triangle.v[1]);
+	const Point p2 = mesh.GetVertex(localToWorld, triangle.v[2]);
+	const double edgeDistance = 2. * area * std::min({b0 / (p1 - p2).Length(),
+		b1 / (p2 - p0).Length(), b2 / (p0 - p1).Length()});
+	connection.outcome = SolveMNEE15rbTriangleConnection(device, scene, pathVolume,
+		receiver, shadowRay, endpoint, normal, material.GetEmittedCosThetaMax(), edgeDistance,
+		prefixExclusion, nativeRRInactive,
+		pdfA * lightPickPdf * mnee15rb::ACTIVE_SELECTION_PROBABILITY, connection);
+
+	// Only the owner of each pool's first slot writes its example.
+	if (slot == 0) {
+		auto &sample = audit.firstSamples[pool];
+		sample.meshIndex = light.meshIndex;
+		sample.triangleIndex = light.triangleIndex;
+		sample.endpoint = endpoint;
+		sample.normal = normal;
+		sample.pdfW = directPdfW;
+		sample.lightPickPdf = lightPickPdf;
+		sample.pdfA = pdfA;
+		sample.expectedPdfA = expectedPdfA;
+		sample.valid = true;
+	}
+}
+
+static void RecordMNEE15rbOutlierAudit(MNEE15rbEstimatorAudit &entry,
+		const mnee15rb::ActiveResult &result, const MNEE15rbSphereReference &sphere) {
+	// Check the recorded float estimator in double precision. The selection
+	// compensation is 1 in reference mode and belongs in this identity.
+	const double expectedNumerator = static_cast<double>(result.geometryFactor) *
+		mnee15rb::ACTIVE_SELECTION_COMPENSATION;
+	const double restoredNumerator = static_cast<double>(result.estimatorFactor) *
+		result.lightPdfA;
+	const double error = std::abs(restoredNumerator / expectedNumerator - 1.);
+	entry.estimatorChecked.fetch_add(1ull, std::memory_order_relaxed);
+	if (!std::isfinite(error) || error > MNEE15RB_ESTIMATOR_REL_TOLERANCE)
+		entry.estimatorMismatches.fetch_add(1ull, std::memory_order_relaxed);
+	if (std::isfinite(error))
+		AtomicMaxMNEE15rb(entry.estimatorMaxRelativeError, error);
+
+	const float y = result.incomingRadianceY;
+	if (!std::isfinite(y) || y < entry.outlierCutoffY.load(std::memory_order_relaxed))
+		return;
+	std::lock_guard<std::mutex> lock(entry.outlierMutex);
+	auto &outliers = entry.outliers;
+	if (y <= outliers.back().radianceY)
+		return;
+	auto pos = outliers.size() - 1;
+	while (pos > 0 && y > outliers[pos - 1].radianceY) {
+		outliers[pos] = outliers[pos - 1];
+		--pos;
+	}
+	outliers[pos] = {y, result.geometryFactor, result.lightPdfA,
+		result.estimatorFactor, result.dx1DxLight, result.dhDx,
+		result.receiverEvalY, result.glassTransmissionY, result.lightRadianceY, error,
+		result.directPdfW, result.directPdfA, result.lightPickPdf, result.lightCos,
+		result.lightDistance, sphere};
+	if (outliers.back().radianceY >= MNEE15RB_OUTLIER_MIN_Y)
+		entry.outlierCutoffY.store(outliers.back().radianceY, std::memory_order_relaxed);
+}
+
+static void RecordMNEE15rbEstimatorAudit(const mnee15rb::ActiveResult &result,
+		const MNEE15rbSphereReference &sphere) {
+	if (result.vertexCount < 1u || result.vertexCount > mnee15rb::MAX_VERTICES)
+		return;
+	auto &entry = mnee15rbEstimatorAudit[result.vertexCount - 1u];
+	entry.contributed.fetch_add(1ull, std::memory_order_relaxed);
+	RecordMNEE15rbOutlierAudit(entry, result, sphere);
+	if (std::isfinite(result.receiverPdfW) && result.receiverPdfW > 0.f)
+		entry.receiverCompetitorPositive.fetch_add(1ull, std::memory_order_relaxed);
+	const float values[MNEE15RB_EST_QUANTITY_COUNT] = {
+		result.directPdfW, result.directPdfA, result.lightPickPdf,
+		result.lightPdfA, result.receiverPdfW, result.geometryFactor,
+		result.estimatorFactor, result.mneeEquivalentPdfW,
+		result.mneeOverReceiverPdfRatio, result.provisionalPowerMISWeight,
+		result.receiverEvalY, result.glassTransmissionY,
+		result.lightRadianceY, result.incomingRadianceY
+	};
+	for (unsigned q = 0u; q < MNEE15RB_EST_QUANTITY_COUNT; ++q) {
+		if (std::isfinite(values[q]) && values[q] >= 0.f)
+			entry.values[q][mnee15rb::ClassifyValue(values[q])].fetch_add(
+				1ull, std::memory_order_relaxed);
+		else
+			entry.nonFinite[q].fetch_add(1ull, std::memory_order_relaxed);
+	}
+	if (std::isfinite(result.incomingRadianceY) && result.incomingRadianceY >= 0.f &&
+			std::isfinite(result.mneeOverReceiverPdfRatio) &&
+			result.mneeOverReceiverPdfRatio >= 0.f &&
+			std::isfinite(result.provisionalPowerMISWeight) &&
+			result.provisionalPowerMISWeight >= 0.f &&
+			std::isfinite(result.glassTransmissionY) &&
+			result.glassTransmissionY >= 0.f) {
+		const unsigned radianceClass =
+			ClassifyMNEE15rbRadiance(result.incomingRadianceY);
+		const unsigned ratioClass =
+			ClassifyMNEE15rbRatio(result.mneeOverReceiverPdfRatio);
+		entry.radianceRatioCorrelation[
+			radianceClass * MNEE15RB_RATIO_CLASS_COUNT + ratioClass].fetch_add(
+				1ull, std::memory_order_relaxed);
+		entry.fineMISWeights[ClassifyMNEE15rbMISWeight(
+			result.provisionalPowerMISWeight)].fetch_add(1ull, std::memory_order_relaxed);
+		entry.fineGlassTransmission[ClassifyMNEE15rbGlass(
+			result.glassTransmissionY)].fetch_add(1ull, std::memory_order_relaxed);
+		AtomicAddMNEE15rb(entry.radianceEnergySum[radianceClass],
+			static_cast<double>(result.incomingRadianceY));
+		AtomicMaxMNEE15rb(entry.radianceMaximum[radianceClass],
+			result.incomingRadianceY);
+	}
+}
+
+}
+
+void PathTracer::ResetMNEEDiagnostic15rb() const {
+	if (!mlHeroMNEEDiagnostic15rb)
+		return;
+	mnee15rb::Reset();
+	ResetMNEE15rbEstimatorAudit();
+	mnee15rbTriangleEndpoints.Reset();
+	for (auto &meshFilm : mnee15rbMeshFilmCounters) {
+		meshFilm.selected.store(0, std::memory_order_relaxed);
+		meshFilm.added.store(0, std::memory_order_relaxed);
+		meshFilm.nativeEligible.store(0, std::memory_order_relaxed);
+		meshFilm.nativeWeighted.store(0, std::memory_order_relaxed);
+	}
+	mnee15rbNativeMeshHits.hits.store(0, std::memory_order_relaxed);
+	mnee15rbNativeMeshHits.maxContributionY.store(0.f, std::memory_order_relaxed);
+	mnee15rbNativeMeshHits.samples.fill(MNEE15rbNativeMeshAudit::Sample());
+	for (auto &band : mnee15rbSpectralBands)
+		band.count.store(0u, std::memory_order_relaxed);
+	for (auto &band : mnee15rbGlassColorBands)
+		band.count.store(0u, std::memory_order_relaxed);
+	for (auto &region : mnee15rbFilmRegions) {
+		region.cameraSamples.store(0, std::memory_order_relaxed);
+		region.solverAttempts.store(0, std::memory_order_relaxed);
+		region.converged.store(0, std::memory_order_relaxed);
+		region.noProgress.store(0, std::memory_order_relaxed);
+		region.contributed.store(0, std::memory_order_relaxed);
+		region.mneeY.store(0., std::memory_order_relaxed);
+		for (auto &band : region.pairedBands) {
+			band.samples.store(0, std::memory_order_relaxed);
+			band.rgbY.store(0., std::memory_order_relaxed);
+			band.spectralY.store(0., std::memory_order_relaxed);
+		}
+		for (auto &count : region.spectralOutcomes)
+			count.store(0, std::memory_order_relaxed);
+		region.indirectReflectionBeforeSnapshot.store(0, std::memory_order_relaxed);
+		region.indirectReflectionAfterSnapshot.store(0, std::memory_order_relaxed);
+		region.indirectDeepCollapsedReflect.store(0, std::memory_order_relaxed);
+		region.indirectDeepCollapsedTransmit.store(0, std::memory_order_relaxed);
+		region.indirectDeepPacketReflect.store(0, std::memory_order_relaxed);
+		region.tintedGlassApplied.store(0, std::memory_order_relaxed);
+		for (auto &pool : region.splitProbePools)
+			pool.tickets.store(0u, std::memory_order_relaxed);
+		for (auto &depth : region.indirectPrefixes) {
+			for (auto &entry : depth) {
+				for (auto *count : {&entry.samples, &entry.lastReflect, &entry.lastTransmit, &entry.lastSpecular,
+						&entry.lastGlossy, &entry.lastDiffuse, &entry.nearlySpecularPrefix, &entry.transmittedPrefix,
+						&entry.scalarLane0, &entry.matteWithNeutralGlass, &entry.bothSupported})
+					count->store(0, std::memory_order_relaxed);
+				entry.lane0Sum.store(0., std::memory_order_relaxed);
+				entry.legacyYSum.store(0., std::memory_order_relaxed);
+			}
+		}
+		region.noProgressAudit.tickets.store(0u, std::memory_order_relaxed);
+	}
+	for (auto &counts : mnee15rbCoverage) {
+		for (auto &count : counts.ltSupport)
+			count.store(0ull, std::memory_order_relaxed);
+		counts.eyePrimary.store(0ull, std::memory_order_relaxed);
+		counts.eyeNearlySpecularPrefix.store(0ull, std::memory_order_relaxed);
+		counts.eyeOtherPrefix.store(0ull, std::memory_order_relaxed);
+		counts.lightReceiverAttempts.store(0ull, std::memory_order_relaxed);
+		counts.hybridEyeCandidates.store(0ull, std::memory_order_relaxed);
+		counts.lightCameraConnections.store(0ull, std::memory_order_relaxed);
+	}
+	for (auto &replay : mnee15rb::ltReplayCounters) {
+		replay.started.store(0u, std::memory_order_relaxed);
+		for (auto &count : replay.outcomes)
+			count.store(0u, std::memory_order_relaxed);
+		std::lock_guard<std::mutex> lock(replay.pdfMutex);
+		replay.pdfValid = replay.pdfZeroEmitPick = replay.pdfInvalid = 0;
+		replay.pdfFactors = {};
+		replay.interfaceMass = {};
+		replay.jacobianStarted.store(0u, std::memory_order_relaxed);
+		replay.jacobianOutcomes = {};
+		replay.jacobianProbeFailures = {};
+		replay.edgeRetryOutcomes = {};
+		replay.edgeRetryFailures = {};
+		replay.edgeRetryStepError = {};
+		replay.slabReferenceTickets.store(0u, std::memory_order_relaxed);
+		replay.threeSlabReferenceTickets.store(0u, std::memory_order_relaxed);
+		for (auto &mode : replay.failureDetailTickets)
+			for (auto &tickets : mode)
+				tickets.store(0u, std::memory_order_relaxed);
+		replay.jacobianAreaPerW = {};
+		replay.jacobianStepError = {};
+		replay.ltEndpointPdfAA = {};
+		replay.ltEndpointPdfSamples = 0;
+	}
+	auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+	sphereEndpoints.corrected.store(0ull, std::memory_order_relaxed);
+	sphereEndpoints.rejected.store(0ull, std::memory_order_relaxed);
+	sphereEndpoints.pointApproximation.store(0ull, std::memory_order_relaxed);
+	sphereEndpoints.pdfRaised1000x.store(0ull, std::memory_order_relaxed);
+	// With the diagnostics master enabled, MNEE can provide the run log
+	// even when Current and Heavy diagnostics are both disabled.
+	if (slg::mlhero15gb::ActivePath().empty() &&
+			slg::mlhero15gb::Begin("PATH", mlHeroEnabled, ML_HERO_BUILD, "15rb")) {
+		FILE *f = fopen(slg::mlhero15gb::FilePath(), "w");
+		if (f) {
+			fprintf(f, "ML HERO %s | Test phase: 15rb r14 | Feature: MNEE robust sphere endpoint and light PDF\n",
+				ML_HERO_BUILD);
+			fclose(f);
+		}
+	}
+}
+
+void PathTracer::LogMNEEDiagnostic15rb(FilmConstRef film) const {
+	if (!mlHeroMNEEDiagnostic15rb)
+		return;
+	std::lock_guard<std::mutex> lock(mlHeroPathDebugMutex15ev);
+	FILE *f = fopen(slg::mlhero15gb::FilePath(), "a");
+	if (!f)
+		return;
+	const unsigned long long solverRuns = mnee15rb::Count(mnee15rb::CNT_SOLVER_RUN);
+	const unsigned long long totalIterations = mnee15rb::Count(mnee15rb::CNT_TOTAL_ITERATIONS);
+	const double averageIterations = solverRuns ?
+		static_cast<double>(totalIterations) / solverRuns : 0.;
+	const double averageFinalResidual = solverRuns ?
+		static_cast<double>(mnee15rb::finalResidualNanoSum.load(std::memory_order_relaxed)) /
+		(1.e9 * solverRuns) : 0.;
+	const auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
+	const auto &triangleEndpoints = mnee15rbTriangleEndpoints;
+	using MeshAudit = MNEE15rbTriangleEndpointAudit;
+	const std::array<unsigned, MeshAudit::poolCount> meshPoolProbes{{
+		triangleEndpoints.inspected[0].load(std::memory_order_relaxed),
+		triangleEndpoints.inspected[1].load(std::memory_order_relaxed)}};
+	const unsigned meshProbes = meshPoolProbes[0] + meshPoolProbes[1];
+	fprintf(f, "phase15rb MNEE_MESH_ENDPOINT_SUMMARY inspected=%u budget=%u primaryMatteInspected=%u otherInspected=%u budgetPerPool=%u unsupportedEmission=%u invalid=%u pdfMismatches=%u maxPdfRelativeError=%.9g maxShadowEndpointOffset=%.9g\n",
+		meshProbes, MeshAudit::sampleBudget, meshPoolProbes[0], meshPoolProbes[1], MeshAudit::poolBudget,
+		triangleEndpoints.unsupportedEmission.load(std::memory_order_relaxed),
+		triangleEndpoints.invalid.load(std::memory_order_relaxed),
+		triangleEndpoints.pdfMismatches.load(std::memory_order_relaxed),
+		triangleEndpoints.maxPdfRelativeError.load(std::memory_order_relaxed),
+		triangleEndpoints.maxShadowEndpointOffset.load(std::memory_order_relaxed));
+	for (unsigned pool = 0; pool < MeshAudit::poolCount; ++pool) {
+		const auto &triangleSample = triangleEndpoints.firstSamples[pool];
+		if (!triangleSample.valid)
+			continue;
+		fprintf(f, "phase15rb MNEE_MESH_ENDPOINT_SAMPLE pool=%s mesh=%u triangle=%u endpoint=(%.9g,%.9g,%.9g) normal=(%.9g,%.9g,%.9g) lightPickPdf=%.9g directPdfW=%.9g conditionalPdfA=%.9g expectedPdfA=%.9g\n",
+			pool == 0 ? "PRIMARY_MATTE" : "OTHER", triangleSample.meshIndex, triangleSample.triangleIndex,
+			triangleSample.endpoint.x, triangleSample.endpoint.y, triangleSample.endpoint.z,
+			triangleSample.normal.x, triangleSample.normal.y, triangleSample.normal.z,
+			triangleSample.lightPickPdf, triangleSample.pdfW, triangleSample.pdfA, triangleSample.expectedPdfA);
+	}
+	std::array<unsigned, MeshAudit::SOLVE_OUTCOME_COUNT> meshOutcomes{};
+	std::array<unsigned, MeshAudit::PDF_COMPARED + 1> meshPdfOutcomes{};
+	const MeshAudit::Connection *meshExample = nullptr;
+	const MeshAudit::Connection *meshJacobianWorst = nullptr;
+	const MeshAudit::Connection *meshPdfExample = nullptr;
+	double minMeshPdfRatio = std::numeric_limits<double>::infinity(), maxMeshPdfRatio = 0.;
+	double maxMeshPowerWeightSumError = 0.;
+	unsigned meshJacobianMeasured = 0, meshJacobianInvalid = 0;
+	unsigned strictAttempts = 0, strictConverged = 0, strictCompared = 0, strictImproved = 0;
+	unsigned primaryParallelSeeds = 0, primaryOtherSeeds = 0;
+	unsigned primaryParallelNewtonFailures = 0, primaryOtherNewtonFailures = 0;
+	std::array<unsigned, MeshAudit::CONE_NOT_EXCLUDED + 1> primaryConeOutcomes{};
+	const MeshAudit::Connection *coneExample = nullptr;
+	double minConeGap = std::numeric_limits<double>::infinity();
+	double maxPairedBaselineError = 0., maxPairedStrictError = 0.;
+	double maxMeshJacobianError = 0., maxMeshStepDifference = 0.;
+	float maxMeshResidual = 0.f;
+	float maxMeshCosDelta = 0.f;
+	for (unsigned i = 0; i < MeshAudit::sampleBudget; ++i) {
+		if (i % MeshAudit::poolBudget >= meshPoolProbes[i / MeshAudit::poolBudget])
+			continue;
+		const auto &connection = triangleEndpoints.connections[i];
+		++meshOutcomes[connection.outcome];
+		++meshPdfOutcomes[connection.pdfOutcome];
+		if (i < MeshAudit::poolBudget && connection.solver.iterations &&
+				connection.solver.vertexCount == connection.seedInterfaces.size()) {
+			const auto &first = connection.seedInterfaces[0];
+			const auto &second = connection.seedInterfaces[1];
+			const float firstCos = Dot(first.normal, connection.receiverNormal);
+			const float secondCos = Dot(second.normal, connection.receiverNormal);
+			const float normalDot = Dot(first.normal, second.normal);
+			const bool parallel = fabsf(firstCos) >= 1.f - 1e-5f &&
+				fabsf(secondCos) >= 1.f - 1e-5f && normalDot <= -1.f + 1e-5f;
+			++(parallel ? primaryParallelSeeds : primaryOtherSeeds);
+			const auto &cones = connection.refractionCones;
+			++primaryConeOutcomes[cones.outcome];
+			if (cones.outcome >= MeshAudit::CONE_DISJOINT && cones.gap < minConeGap) {
+				minConeGap = cones.gap;
+				coneExample = &connection;
+			}
+			if (connection.outcome == MeshAudit::NEWTON_FAILED) {
+				++(parallel ? primaryParallelNewtonFailures : primaryOtherNewtonFailures);
+				const auto &p = connection.receiver;
+				const auto &q = connection.endpoint;
+				fprintf(f, "phase15rb MNEE_MESH_SEED_FAILURE slot=%u receiver=(%.9g,%.9g,%.9g) lightPoint=(%.9g,%.9g,%.9g) parallelOppositeToReceiver=%u seedNormalDot=%.9g initialResidual=%.9g\n",
+					i, p.x, p.y, p.z, q.x, q.y, q.z, parallel ? 1u : 0u,
+					normalDot, connection.solver.initialResidual);
+				for (unsigned j = 0; j < connection.seedInterfaces.size(); ++j) {
+					const auto &seed = connection.seedInterfaces[j];
+					fprintf(f, "phase15rb MNEE_MESH_SEED_INTERFACE slot=%u interface=%u mesh=%u triangle=%u point=(%.9g,%.9g,%.9g) normal=(%.9g,%.9g,%.9g) cosToReceiverNormal=%.9g\n",
+						i, j + 1u, seed.meshIndex, seed.triangleIndex,
+						seed.point.x, seed.point.y, seed.point.z, seed.normal.x, seed.normal.y, seed.normal.z,
+						Dot(seed.normal, connection.receiverNormal));
+				}
+				const auto &projection = connection.terminalProjection;
+				if (projection.interfaceIndex) {
+					static constexpr std::array<const char *, mnee15rb::PROJECTION_OUTCOME_COUNT> outcomes{{
+						"OK", "INVALID_DISTANCE", "RAY_MISS", "MISS_AFTER_OTHER_MESH",
+						"VERTEX_SETUP", "SEGMENT_EXHAUSTED", "HIT_LIMIT"}};
+					static constexpr std::array<const char *, mnee15rb::PROJECTION_PLANE_POSITION_COUNT> planes{{
+						"NOT_EVALUATED", "NON_FINITE", "PARALLEL", "BEFORE_MINT", "WITHIN_SEGMENT", "BEYOND_MAXT"}};
+					fprintf(f, "phase15rb MNEE_MESH_PROJECTION_FAILURE slot=%u interface=%u mesh=%u triangle=%u outcome=%s plane=%s beta=%.9g origin=(%.9g,%.9g,%.9g) tentative=(%.9g,%.9g,%.9g) source=(%.9g,%.9g,%.9g) sourceNormal=(%.9g,%.9g,%.9g)\n",
+						i, projection.interfaceIndex, projection.meshIndex, projection.triangleIndex,
+						outcomes[projection.outcome], planes[projection.planePosition], projection.beta,
+						projection.origin.x, projection.origin.y, projection.origin.z,
+						projection.tentative.x, projection.tentative.y, projection.tentative.z,
+						projection.source.x, projection.source.y, projection.source.z,
+						projection.sourceNormal.x, projection.sourceNormal.y, projection.sourceNormal.z);
+				}
+			}
+		}
+		if (connection.pdfOutcome == MeshAudit::PDF_COMPARED) {
+			const double ratio = connection.meshPdfA / connection.nativePdfA;
+			if (ratio < minMeshPdfRatio) {
+				minMeshPdfRatio = ratio;
+				meshPdfExample = &connection;
+			}
+			maxMeshPdfRatio = std::max(maxMeshPdfRatio, ratio);
+			maxMeshPowerWeightSumError = std::max(maxMeshPowerWeightSumError,
+				std::abs(connection.nativePowerWeight + connection.meshPowerWeight - 1.));
+		}
+		const auto &strict = connection.strictSolver;
+		if (strict.iterations) {
+			++strictAttempts;
+			strictConverged += strict.converged;
+			if (!connection.solver.converged || !strict.converged) {
+				static constexpr std::array<const char *, mnee15rb::FAIL_COUNT> failureNames{{
+					"NONE", "NO_GLASS", "NON_GLASS_BLOCKER", "VERTEX_OVERFLOW", "VERTEX_SETUP",
+					"CONSTRAINT", "MATRIX", "PROJECTION", "NO_PROGRESS", "TRANSMISSION",
+					"STEP_SIZE", "ITERATION_LIMIT"}};
+				fprintf(f, "phase15rb MNEE_MESH_NEWTON_FAILURE slot=%u mesh=%u triangle=%u glassVertices=%u wavelengthNm=%.9g baselineFailure=%s baselineIterations=%u baselineResidual=%.9g strictFailure=%s strictIterations=%u strictResidual=%.9g\n",
+					i, connection.meshIndex, connection.triangleIndex, strict.vertexCount, connection.wavelength,
+					failureNames[connection.solver.failure], connection.solver.iterations,
+					connection.solver.finalResidual, failureNames[strict.failure], strict.iterations,
+					strict.finalResidual);
+			}
+		}
+		if (!meshExample || connection.outcome > meshExample->outcome)
+			meshExample = &connection;
+		if (connection.outcome == MeshAudit::SOLVED) {
+			maxMeshResidual = std::max(maxMeshResidual, connection.solver.finalResidual);
+			maxMeshCosDelta = std::max(maxMeshCosDelta, fabsf(connection.solvedCos - connection.seedCos));
+		}
+		if (connection.differenceStep <= 0.)
+			continue;
+		const double reference = connection.halfStepGeometry;
+		if (!(reference > 0. && std::isfinite(reference) &&
+				connection.numericalGeometry > 0. && std::isfinite(connection.numericalGeometry))) {
+			++meshJacobianInvalid;
+			continue;
+		}
+		++meshJacobianMeasured;
+		const double relativeError = std::abs(connection.geometry - reference) / reference;
+		if (connection.strictGeometry > 0.f) {
+			const double strictError = std::abs(connection.strictGeometry - reference) / reference;
+			++strictCompared;
+			strictImproved += strictError < relativeError;
+			maxPairedBaselineError = std::max(maxPairedBaselineError, relativeError);
+			maxPairedStrictError = std::max(maxPairedStrictError, strictError);
+		}
+		const double stepDifference = std::abs(connection.numericalGeometry - reference) / reference;
+		maxMeshStepDifference = std::max(maxMeshStepDifference, stepDifference);
+		if (!meshJacobianWorst || relativeError > maxMeshJacobianError) {
+			meshJacobianWorst = &connection;
+			maxMeshJacobianError = relativeError;
+		}
+	}
+	fprintf(f, "phase15rb MNEE_MESH_SOLVE_SUMMARY inspected=%u notRun=%u unsupportedReceiver=%u seedFailed=%u newtonFailed=%u emissionRejected=%u transferFailed=%u transportFailed=%u solved=%u maxSolvedResidual=%.9g maxSolvedCosDelta=%.9g\n",
+		meshProbes, meshOutcomes[MeshAudit::NOT_RUN], meshOutcomes[MeshAudit::UNSUPPORTED_RECEIVER],
+		meshOutcomes[MeshAudit::SEED_FAILED], meshOutcomes[MeshAudit::NEWTON_FAILED],
+		meshOutcomes[MeshAudit::EMISSION_REJECTED], meshOutcomes[MeshAudit::TRANSFER_FAILED],
+		meshOutcomes[MeshAudit::TRANSPORT_FAILED], meshOutcomes[MeshAudit::SOLVED],
+		maxMeshResidual, maxMeshCosDelta);
+	fprintf(f, "phase15rb MNEE_MESH_SEED_SUMMARY primaryMatte=%u parallelOpposite=%u otherNormals=%u parallelNewtonFailed=%u otherNewtonFailed=%u\n",
+		meshPoolProbes[0], primaryParallelSeeds, primaryOtherSeeds,
+		primaryParallelNewtonFailures, primaryOtherNewtonFailures);
+	fprintf(f, "phase15rb MNEE_MESH_REFRACTION_CONE_SUMMARY notTested=%u unsupportedOptics=%u disjoint=%u notExcluded=%u\n",
+		primaryConeOutcomes[MeshAudit::CONE_NOT_TESTED], primaryConeOutcomes[MeshAudit::CONE_UNSUPPORTED_OPTICS],
+		primaryConeOutcomes[MeshAudit::CONE_DISJOINT], primaryConeOutcomes[MeshAudit::CONE_NOT_EXCLUDED]);
+	if (coneExample) {
+		const auto &cones = coneExample->refractionCones;
+		const double radiansToDegrees = 180. / std::acos(-1.);
+		fprintf(f, "phase15rb MNEE_MESH_REFRACTION_CONE_SAMPLE wavelengthNm=%.9g eta=(%.9g,%.9g) axisAngleDeg=%.9g entryLimitDeg=%.9g exitLimitDeg=%.9g gapDeg=%.9g\n",
+			coneExample->wavelength, cones.entryEta, cones.exitEta, cones.axisAngle * radiansToDegrees,
+			cones.entryLimit * radiansToDegrees, cones.exitLimit * radiansToDegrees,
+			cones.gap * radiansToDegrees);
+	}
+	if (meshExample && meshExample->outcome >= MeshAudit::SEED_FAILED)
+		fprintf(f, "phase15rb MNEE_MESH_SOLVE_SAMPLE solved=%u glassVertices=%u iterations=%u solverFailure=%u wavelengthNm=%.9g seedCos=%.9g solvedCos=%.9g residual=%.9g dx1DxLight=%.9g dhDx=%.9g geometry=%.9g glassTransmission=(%.9g,%.9g,%.9g)\n",
+			meshExample->outcome == MeshAudit::SOLVED ? 1u : 0u,
+			meshExample->solver.vertexCount, meshExample->solver.iterations,
+			static_cast<unsigned>(meshExample->solver.failure),
+			meshExample->wavelength, meshExample->seedCos, meshExample->solvedCos,
+			meshExample->solver.finalResidual, meshExample->dx1DxLight, meshExample->dhDx, meshExample->geometry,
+			meshExample->transmission.c[0], meshExample->transmission.c[1], meshExample->transmission.c[2]);
+	fprintf(f, "phase15rb MNEE_MESH_JACOBIAN_SUMMARY reference=DOUBLE_PARALLEL_SLAB_SNELL measured=%u skipped=%u invalid=%u maxRelativeError=%.9g maxRelativeStepDifference=%.9g\n",
+		meshJacobianMeasured, meshOutcomes[MeshAudit::SOLVED] - meshJacobianMeasured - meshJacobianInvalid,
+		meshJacobianInvalid, maxMeshJacobianError, maxMeshStepDifference);
+	if (meshJacobianWorst)
+		fprintf(f, "phase15rb MNEE_MESH_JACOBIAN_SAMPLE wavelengthNm=%.9g solverResidual=%.9g step=%.9g solverSolidAnglePerArea=%.9g numericSolidAnglePerArea=%.9g halfStepSolidAnglePerArea=%.9g relativeError=%.9g\n",
+			meshJacobianWorst->wavelength, meshJacobianWorst->solver.finalResidual,
+			meshJacobianWorst->differenceStep, meshJacobianWorst->geometry, meshJacobianWorst->numericalGeometry,
+			meshJacobianWorst->halfStepGeometry, maxMeshJacobianError);
+	fprintf(f, "phase15rb MNEE_MESH_NEWTON_COMPARISON baselineTolerance=%.9g strictTolerance=%.9g attempts=%u strictConverged=%u jacobianPairs=%u strictImproved=%u maxPairedBaselineRelativeError=%.9g maxPairedStrictRelativeError=%.9g\n",
+		mnee15rb::SOLVER_THRESHOLD, MeshAudit::strictThreshold, strictAttempts, strictConverged,
+		strictCompared, strictImproved, maxPairedBaselineError, maxPairedStrictError);
+	fprintf(f, "phase15rb MNEE_MESH_SOLVED_PDF_SUMMARY notTested=%u indirect=%u nonMatte=%u transparentPrefix=%u depthLimit=%u glassCount=%u glassMesh=%u requiresRR=%u invalidPdf=%u compared=%u minMeshOverNative=%.9g maxMeshOverNative=%.9g maxPowerWeightSumError=%.9g measure=EMITTER_AREA_CONDITIONAL_ON_HERO weightsApplied=0\n",
+		meshPdfOutcomes[MeshAudit::PDF_NOT_TESTED], meshPdfOutcomes[MeshAudit::PDF_INDIRECT],
+		meshPdfOutcomes[MeshAudit::PDF_NON_MATTE], meshPdfOutcomes[MeshAudit::PDF_TRANSPARENT_PREFIX],
+		meshPdfOutcomes[MeshAudit::PDF_DEPTH_LIMIT], meshPdfOutcomes[MeshAudit::PDF_GLASS_COUNT],
+		meshPdfOutcomes[MeshAudit::PDF_GLASS_MESH],
+		meshPdfOutcomes[MeshAudit::PDF_REQUIRES_RR], meshPdfOutcomes[MeshAudit::PDF_INVALID],
+		meshPdfOutcomes[MeshAudit::PDF_COMPARED], meshPdfExample ? minMeshPdfRatio : 0.,
+		maxMeshPdfRatio, maxMeshPowerWeightSumError);
+	if (meshPdfExample)
+		fprintf(f, "phase15rb MNEE_MESH_SOLVED_PDF_SAMPLE mesh=%u triangle=%u wavelengthNm=%.9g receiver=(%.9g,%.9g,%.9g) receiverPdfW=%.9g glassMass=(%.9g,%.9g) rr=(1,1,1) geometry=%.9g nativePdfA=%.9g meshPdfA=%.9g nativePowerWeight=%.9g meshPowerWeight=%.9g\n",
+			meshPdfExample->meshIndex, meshPdfExample->triangleIndex, meshPdfExample->wavelength,
+			meshPdfExample->receiver.x, meshPdfExample->receiver.y, meshPdfExample->receiver.z,
+			meshPdfExample->receiverPdfW, meshPdfExample->nativeGlassMass[0], meshPdfExample->nativeGlassMass[1],
+			meshPdfExample->geometry, meshPdfExample->nativePdfA, meshPdfExample->meshPdfA,
+			meshPdfExample->nativePowerWeight, meshPdfExample->meshPowerWeight);
+	const auto &nativeMesh = mnee15rbNativeMeshHits;
+	const auto nativeHits = nativeMesh.hits.load(std::memory_order_relaxed);
+	const auto probedHits = std::min<unsigned long long>(nativeHits, nativeMesh.sampleBudget);
+	using NativeMesh = MNEE15rbNativeMeshAudit;
+	std::array<unsigned, NativeMesh::COMPARED + 1> nativeOutcomes{};
+	std::array<unsigned, NativeMesh::MATCHED + 1> replayOutcomes{};
+	std::array<unsigned, NativeMesh::MIS_PAIRED + 1> nativeMisOutcomes{};
+	const NativeMesh::Sample *misExample = nullptr;
+	double maxNativePdfError = 0., maxPairedWeightSumError = 0., maxNoProposalWeightError = 0.;
+	float maxMatchedVertexDelta = 0.f, maxMatchedDirectionDelta = 0.f;
+	unsigned nativeGlassMassChecks = 0;
+	float maxNativeGlassMassDelta = 0.f;
+	for (unsigned i = 0; i < probedHits; ++i) {
+		const auto &s = nativeMesh.samples[i];
+		++nativeOutcomes[s.outcome];
+		++replayOutcomes[s.replayOutcome];
+		++nativeMisOutcomes[s.misOutcome];
+		if (s.misOutcome == NativeMesh::MIS_PAIRED) {
+			const double pdfError = std::abs(s.reconstructedNativePdfA - s.nativePdfA) / s.nativePdfA;
+			if (!misExample || pdfError > maxNativePdfError) {
+				misExample = &s;
+				maxNativePdfError = pdfError;
+			}
+			maxPairedWeightSumError = std::max(maxPairedWeightSumError,
+				std::abs(s.nativePowerWeight + s.meshPowerWeight - 1.));
+		}
+		if (s.misOutcome == NativeMesh::MIS_NO_MESH_PROPOSAL)
+			maxNoProposalWeightError = std::max(maxNoProposalWeightError, std::abs(s.nativePowerWeight - 1.));
+		nativeGlassMassChecks += s.checkedGlassMasses;
+		maxNativeGlassMassDelta = std::max(maxNativeGlassMassDelta, s.maxGlassMassDelta);
+		fprintf(f, "phase15rb MNEE_MESH_NATIVE_HIT_SAMPLE slot=%u outcome=%u pixel=(%u,%u) mesh=%u triangle=%u wavelengthNm=%.9g contributionY=%.9g receiverPdfW=%.9g receiverRR=%.9g glassMass=(%.9g,%.9g) glassRR=(%.9g,%.9g) lightPickPdf=%.9g trianglePdfA=%.9g geometry=%.9g residual=%.9g nativePdfA=%.9g meshProposalPdfA=%.9g\n",
+			i, static_cast<unsigned>(s.outcome), s.pixelX, s.pixelY, s.meshIndex, s.triangleIndex,
+			s.wavelength, s.contributionY, s.receiverPdfW, s.receiverRR, s.eventMass[0], s.eventMass[1],
+			s.glassRR[0], s.glassRR[1], s.lightPickPdf, s.trianglePdfA, s.geometry, s.residual,
+			s.nativePdfA, s.meshProposalPdfA);
+		if (s.replayOutcome != NativeMesh::NOT_REPLAYED)
+			fprintf(f, "phase15rb MNEE_MESH_NATIVE_REPLAY_SAMPLE slot=%u outcome=%u glassVertices=%u iterations=%u solverFailure=%u solverResidual=%.9g maxVertexDelta=%.9g receiverDirectionDelta=%.9g\n",
+				i, static_cast<unsigned>(s.replayOutcome), s.replay.vertexCount,
+				s.replay.iterations, static_cast<unsigned>(s.replay.failure), s.replay.finalResidual,
+				s.maxReplayVertexDelta, s.replayReceiverDirectionDelta);
+		if (s.replayOutcome == NativeMesh::MATCHED) {
+			maxMatchedVertexDelta = std::max(maxMatchedVertexDelta, s.maxReplayVertexDelta);
+			maxMatchedDirectionDelta = std::max(maxMatchedDirectionDelta, s.replayReceiverDirectionDelta);
+		}
+	}
+	fprintf(f, "phase15rb MNEE_MESH_NATIVE_HIT_SUMMARY hits=%llu probed=%llu invalidNativePdf=%u lightOutsideProposal=%u invalidManifold=%u compared=%u maxContributionY=%.9g measure=EMITTER_AREA_CONDITIONAL_ON_HERO\n",
+		nativeHits, probedHits, nativeOutcomes[NativeMesh::INVALID_NATIVE_PDF],
+		nativeOutcomes[NativeMesh::LIGHT_OUTSIDE_PROPOSAL], nativeOutcomes[NativeMesh::INVALID_MANIFOLD],
+		nativeOutcomes[NativeMesh::COMPARED], nativeMesh.maxContributionY.load(std::memory_order_relaxed));
+	fprintf(f, "phase15rb MNEE_MESH_NATIVE_MASS_CHECK comparedInterfaces=%u maxAbsoluteMassDelta=%.9g\n",
+		nativeGlassMassChecks, maxNativeGlassMassDelta);
+	fprintf(f, "phase15rb MNEE_MESH_NATIVE_REPLAY_SUMMARY probed=%llu notReplayed=%u receiverRejected=%u noGlassBlocker=%u seedFailed=%u differentInterfaces=%u solverFailed=%u solutionRejected=%u differentConnection=%u matched=%u maxMatchedVertexDelta=%.9g maxMatchedReceiverDirectionDelta=%.9g shadowPassThrough=0.5\n",
+		probedHits, replayOutcomes[NativeMesh::NOT_REPLAYED], replayOutcomes[NativeMesh::RECEIVER_REJECTED],
+		replayOutcomes[NativeMesh::NO_GLASS_BLOCKER], replayOutcomes[NativeMesh::SEED_FAILED],
+		replayOutcomes[NativeMesh::DIFFERENT_INTERFACES], replayOutcomes[NativeMesh::SOLVER_FAILED],
+		replayOutcomes[NativeMesh::SOLUTION_REJECTED], replayOutcomes[NativeMesh::DIFFERENT_CONNECTION],
+		replayOutcomes[NativeMesh::MATCHED], maxMatchedVertexDelta, maxMatchedDirectionDelta);
+	fprintf(f, "phase15rb MNEE_MESH_MIS_PAIR_SUMMARY paired=%u noMeshProposal=%u unverifiedSupport=%u requiresRR=%u dispersive=%u invalidReplayPdf=%u maxNativePdfRelativeError=%.9g maxPairedWeightSumError=%.9g maxNoProposalWeightError=%.9g weightsApplied=0\n",
+		nativeMisOutcomes[NativeMesh::MIS_PAIRED], nativeMisOutcomes[NativeMesh::MIS_NO_MESH_PROPOSAL],
+		nativeMisOutcomes[NativeMesh::MIS_UNVERIFIED_SUPPORT], nativeMisOutcomes[NativeMesh::MIS_REQUIRES_RR],
+		nativeMisOutcomes[NativeMesh::MIS_DISPERSIVE], nativeMisOutcomes[NativeMesh::MIS_INVALID_REPLAY_PDF],
+		maxNativePdfError, maxPairedWeightSumError, maxNoProposalWeightError);
+	if (misExample)
+		fprintf(f, "phase15rb MNEE_MESH_MIS_PAIR_SAMPLE pixel=(%u,%u) wavelengthNm=%.9g nativePdfA=%.9g reconstructedNativePdfA=%.9g meshPdfA=%.9g nativePowerWeight=%.12g meshPowerWeight=%.12g weightSum=%.12g\n",
+			misExample->pixelX, misExample->pixelY, misExample->wavelength,
+			misExample->nativePdfA, misExample->reconstructedNativePdfA, misExample->meshProposalPdfA,
+			misExample->nativePowerWeight, misExample->meshPowerWeight,
+			misExample->nativePowerWeight + misExample->meshPowerWeight);
+	const auto &meshFilm = mnee15rbMeshFilmCounters[0];
+	fprintf(f, "phase15rb MNEE_MESH_FILM_SUMMARY enabled=%u selectionProbability=%.9g selected=%llu added=%llu nativeEligible=%llu nativeWeighted=%llu\n",
+		mlHeroMNEEMeshFilm15rb ? 1u : 0u, MNEE_MESH_FILM_SELECTION15rb,
+		meshFilm.selected.load(std::memory_order_relaxed), meshFilm.added.load(std::memory_order_relaxed),
+		meshFilm.nativeEligible.load(std::memory_order_relaxed), meshFilm.nativeWeighted.load(std::memory_order_relaxed));
+	const auto &throughGlass = mnee15rbMeshFilmCounters[1];
+	fprintf(f, "phase15rb MNEE_MESH_FILM_THROUGH_GLASS enabled=%u cameraTransmissions=2 selected=%llu added=%llu nativeEligible=%llu nativeWeighted=%llu\n",
+		mlHeroMNEEMeshFilm15rb ? 1u : 0u,
+		throughGlass.selected.load(std::memory_order_relaxed), throughGlass.added.load(std::memory_order_relaxed),
+		throughGlass.nativeEligible.load(std::memory_order_relaxed),
+		throughGlass.nativeWeighted.load(std::memory_order_relaxed));
+	if (!hybridBackForwardEnable) {
+		const auto *subRegion = film.GetSubRegion();
+		const auto logLinearRegion = [&](const char *name, const double minX, const double maxX,
+				const double minY, const double maxY) {
+			const unsigned x0 = std::max(subRegion[0], static_cast<unsigned>(std::ceil(minX * film.GetWidth() - .5)));
+			const unsigned x1 = std::min(subRegion[1] + 1u, static_cast<unsigned>(std::ceil(maxX * film.GetWidth() - .5)));
+			const unsigned y0 = std::max(subRegion[2], static_cast<unsigned>(std::ceil(minY * film.GetHeight() - .5)));
+			const unsigned y1 = std::min(subRegion[3] + 1u, static_cast<unsigned>(std::ceil(maxY * film.GetHeight() - .5)));
+			unsigned pixels = 0, invalid = 0;
+			double sumY = 0., sumY2 = 0., peakY = -std::numeric_limits<double>::infinity();
+			for (unsigned y = y0; y < y1; ++y) {
+				for (unsigned x = x0; x < x1; ++x) {
+					if (!film.HasSamples(true, false, x, y))
+						continue;
+					Spectrum pixel;
+					film.GetPixelFromMergedSampleBuffers(true, false, nullptr, 0., x, y, pixel.c);
+					const double luminance = pixel.Y();
+					if (!std::isfinite(luminance)) {
+						++invalid;
+						continue;
+					}
+					++pixels;
+					sumY += luminance;
+					sumY2 += luminance * luminance;
+					peakY = std::max(peakY, luminance);
+				}
+			}
+			const double meanY = pixels ? sumY / pixels : 0.;
+			const double pixelStdDevY = pixels ? std::sqrt(std::max(0., sumY2 / pixels - meanY * meanY)) : 0.;
+			fprintf(f, "phase15rb MNEE_MESH_FILM_LINEAR region=%s pixels=%u invalid=%u meanY=%.12g pixelStdDevY=%.12g maxY=%.12g\n",
+				name, pixels, invalid, meanY, pixelStdDevY, pixels ? peakY : 0.);
+		};
+		for (const auto &region : mnee15rbFilmRegions)
+			logLinearRegion(region.name, region.minX, region.maxX, region.minY, region.maxY);
+		// Floor seen through the plate in the side-view reference camera.
+		logLinearRegion("throughGlass", .467, .497, .425, .438);
+	}
+	const Spectrum filmWhite = MLHeroPathXYZD65ToFilmRGB(.3127f / .329f, 1.f, .3583f / .329f);
+	const Spectrum filmRed = MLHeroPathXYZD65ToFilmRGB(.4123908f, .2126390f, .0193308f);
+	fprintf(f, "phase15rb MNEE_FILM_COLORSPACE space=LINEAR_REC709_D65 whiteRGB=(%.9g,%.9g,%.9g) redRGB=(%.9g,%.9g,%.9g)\n",
+		filmWhite.c[0], filmWhite.c[1], filmWhite.c[2], filmRed.c[0], filmRed.c[1], filmRed.c[2]);
+	for (const auto &band : mnee15rbGlassColorBands) {
+		const unsigned count = band.count.load(std::memory_order_relaxed);
+		for (unsigned j = 0; j < count; ++j) {
+			const auto &probe = band.probes[j];
+			const unsigned bandIndex = MNEE15rbSpectralBandIndex(probe.wavelength);
+			const char *const tintClass = probe.tintedInterfaces ? "tinted" : "neutral";
+			double tintProduct = 1., transportProduct = 1., eventMassProduct = 1.;
+			for (unsigned k = 0; k < probe.vertexCount; ++k) {
+				const auto &glass = probe.interfaces[k];
+				tintProduct *= probe.tintAtLambda[k];
+				transportProduct *= glass.transportFactor;
+				eventMassProduct *= glass.nativeEventMass;
+				fprintf(f, "phase15rb MNEE_GLASS_COLOR_INTERFACE glassVertices=%u tintClass=%s band=%u sample=%u interfaceFromEye=%u wavelengthNm=%.9g tintRgb=(%.9g,%.9g,%.9g) tintAtLambda=%.9g fresnelR=%.9g materialTransport=%.9g nativeTransmitMass=%.9g\n",
+					probe.vertexCount, tintClass, bandIndex, j, k + 1u, probe.wavelength,
+					glass.tint.c[0], glass.tint.c[1], glass.tint.c[2],
+					probe.tintAtLambda[k], glass.fresnel, glass.transportFactor, glass.nativeEventMass);
+			}
+			fprintf(f, "phase15rb MNEE_GLASS_COLOR_CHAIN glassVertices=%u tintClass=%s tintedInterfaces=%u band=%u sample=%u wavelengthNm=%.9g tintProduct=%.12g materialTransportProduct=%.12g nativeTransmitMassProduct=%.12g tintedMaterialProduct=%.12g activeGlassRgb=(%.9g,%.9g,%.9g) diagnosticOnly=1\n",
+				probe.vertexCount, tintClass, probe.tintedInterfaces, bandIndex, j, probe.wavelength,
+				tintProduct, transportProduct, eventMassProduct, tintProduct * transportProduct,
+				probe.activeGlassRgb.c[0], probe.activeGlassRgb.c[1], probe.activeGlassRgb.c[2]);
+		}
+	}
+	for (unsigned i = 0; i < mnee15rbSpectralBands.size(); ++i) {
+		const auto &band = mnee15rbSpectralBands[i];
+		const unsigned count = band.count.load(std::memory_order_relaxed);
+		for (unsigned j = 0; j < count; ++j) {
+			const auto &probe = band.probes[j];
+			fprintf(f, "phase15rb MNEE_SPECTRAL_FILM_PROBE band=%u sample=%u wavelengthNm=%.9g sampleWeight=%.9g lightRgb=(%.9g,%.9g,%.9g) lightAtLambda=%.9g throughput=%.9g receiver=%.9g receiverChromatic=%u receiverRgb=(%.9g,%.9g,%.9g) receiverFitError=%.9g glass=%.9g tintedInterfaces=%u estimator=%.9g laneValue=%.9g legacyPreFilmRgb=(%.9g,%.9g,%.9g) cieLane0Rgb=(%.9g,%.9g,%.9g) spectralApplied=1\n",
+				i, j, probe.wavelength, probe.sampleWeight,
+				probe.lightRgb.c[0], probe.lightRgb.c[1], probe.lightRgb.c[2], probe.lightAtLambda,
+				probe.throughput, probe.receiver, static_cast<unsigned>(probe.receiverChromatic),
+				probe.receiverRgb.c[0], probe.receiverRgb.c[1], probe.receiverRgb.c[2], probe.receiverFitError,
+				probe.glass, probe.tintedInterfaces, probe.estimator, probe.laneValue,
+				probe.legacyPreFilmRgb.c[0], probe.legacyPreFilmRgb.c[1], probe.legacyPreFilmRgb.c[2],
+				probe.cieLane0Rgb.c[0], probe.cieLane0Rgb.c[1], probe.cieLane0Rgb.c[2]);
+		}
+	}
+	const bool mneeEyeEnabled = mlHeroMNEEEye15rb && !hybridBackForwardEnable && !photonGICache;
+	if (mneeEyeEnabled) {
+		for (const auto &region : mnee15rbFilmRegions) {
+			const auto samples = region.cameraSamples.load(std::memory_order_relaxed);
+			const auto attempts = region.solverAttempts.load(std::memory_order_relaxed);
+			const auto converged = region.converged.load(std::memory_order_relaxed);
+			const auto noProgress = region.noProgress.load(std::memory_order_relaxed);
+			const auto contributed = region.contributed.load(std::memory_order_relaxed);
+			const double sum = region.mneeY.load(std::memory_order_relaxed);
+			fprintf(f, "phase15rb MNEE_FILM_REGION name=%s bounds=(%.3f,%.3f,%.3f,%.3f) cameraSamples=%llu attempts=%llu converged=%llu noProgress=%llu contributed=%llu linearYSum=%.12g linearYPerCameraSample=%.12g linearYPerContribution=%.12g\n",
+				region.name, region.minX, region.maxX, region.minY, region.maxY,
+				samples, attempts, converged, noProgress, contributed, sum,
+				samples ? sum / samples : 0., contributed ? sum / contributed : 0.);
+			unsigned long long pairCount = 0;
+			double pairedRgbY = 0., pairedSpectralY = 0.;
+			for (unsigned bandIndex = 0; bandIndex < region.pairedBands.size(); ++bandIndex) {
+				const auto &band = region.pairedBands[bandIndex];
+				const auto count = band.samples.load(std::memory_order_relaxed);
+				const double rgbY = band.rgbY.load(std::memory_order_relaxed);
+				const double spectralY = band.spectralY.load(std::memory_order_relaxed);
+				pairCount += count;
+				pairedRgbY += rgbY;
+				pairedSpectralY += spectralY;
+				fprintf(f, "phase15rb MNEE_SPECTRAL_FILM_PAIR_BAND region=%s band=%u samples=%llu rgbYSum=%.12g spectralYSum=%.12g\n",
+					region.name, bandIndex, count, rgbY, spectralY);
+			}
+			fprintf(f, "phase15rb MNEE_SPECTRAL_FILM_PAIR region=%s paired=%llu rgbOnly=%llu rgbYSum=%.12g spectralYSum=%.12g spectralOverRgb=%.12g\n",
+				region.name, pairCount, contributed - pairCount, pairedRgbY, pairedSpectralY,
+				pairedRgbY > 0. ? pairedSpectralY / pairedRgbY : 0.);
+			unsigned long long fallbackCount = 0;
+			for (unsigned outcome = 1; outcome < region.spectralOutcomes.size(); ++outcome) {
+				const auto count = region.spectralOutcomes[outcome].load(std::memory_order_relaxed);
+				fallbackCount += count;
+				fprintf(f, "phase15rb MNEE_SPECTRAL_FALLBACK region=%s reason=%s count=%llu\n",
+					region.name, mnee15rbSpectralOutcomeNames[outcome], count);
+			}
+			const auto appliedCount = region.spectralOutcomes[MNEE_SPECTRAL_APPLIED].load(std::memory_order_relaxed);
+			fprintf(f, "phase15rb MNEE_SPECTRAL_GLASS_APPLIED region=%s tinted=%llu totalApplied=%llu\n",
+				region.name, region.tintedGlassApplied.load(std::memory_order_relaxed), appliedCount);
+			const auto before = region.indirectReflectionBeforeSnapshot.load(std::memory_order_relaxed);
+			const auto after = region.indirectReflectionAfterSnapshot.load(std::memory_order_relaxed);
+			fprintf(f, "phase15rb MNEE_SPECTRAL_INDIRECT_APPLIED region=%s depth=2 event=SPECULAR_REFLECT beforeSnapshot=%llu afterSnapshot=%llu totalApplied=%llu\n",
+				region.name, before, after, appliedCount);
+			fprintf(f, "phase15rb MNEE_SPECTRAL_DEEP_APPLIED region=%s minDepth=4 source=collapsedContinuation reflected=%llu transmitted=%llu\n",
+				region.name, region.indirectDeepCollapsedReflect.load(std::memory_order_relaxed),
+				region.indirectDeepCollapsedTransmit.load(std::memory_order_relaxed));
+			fprintf(f, "phase15rb MNEE_SPECTRAL_DEEP_APPLIED region=%s minDepth=4 source=packetContinuation reflected=%llu transmitted=0\n",
+				region.name, region.indirectDeepPacketReflect.load(std::memory_order_relaxed));
+			fprintf(f, "phase15rb MNEE_SPECTRAL_FALLBACK_ACCOUNTING region=%s applied=%llu fallback=%llu contributed=%llu accountingPass=%u\n",
+				region.name, appliedCount, fallbackCount, contributed,
+				static_cast<unsigned>(appliedCount == pairCount && appliedCount + fallbackCount == contributed));
+			unsigned long long indirectCount = 0;
+			for (unsigned depth = 0; depth < region.indirectPrefixes.size(); ++depth) {
+				const auto &entries = region.indirectPrefixes[depth];
+				for (unsigned source = 0; source < entries.size(); ++source) {
+					const auto &entry = entries[source];
+					const auto count = entry.samples.load(std::memory_order_relaxed);
+					if (!count)
+						continue;
+					indirectCount += count;
+					const auto scalar = entry.scalarLane0.load(std::memory_order_relaxed);
+					fprintf(f, "phase15rb MNEE_INDIRECT_PREFIX region=%s depth=%u depthOrMore=%u source=%s count=%llu lastReflect=%llu lastTransmit=%llu lastSpecular=%llu lastGlossy=%llu lastDiffuse=%llu nearlySpecularPrefix=%llu transmittedPrefix=%llu scalarLane0=%llu meanScalarLane0=%.12g matteWithNeutralGlass=%llu bothSupported=%llu legacyYSum=%.12g\n",
+						region.name, depth + 1u, static_cast<unsigned>(depth + 1u == MNEE15rbIndirectDepthBins),
+						mnee15rbPrefixSourceNames[source], count, entry.lastReflect.load(std::memory_order_relaxed),
+						entry.lastTransmit.load(std::memory_order_relaxed), entry.lastSpecular.load(std::memory_order_relaxed),
+						entry.lastGlossy.load(std::memory_order_relaxed), entry.lastDiffuse.load(std::memory_order_relaxed),
+						entry.nearlySpecularPrefix.load(std::memory_order_relaxed),
+						entry.transmittedPrefix.load(std::memory_order_relaxed),
+						scalar, scalar ? entry.lane0Sum.load(std::memory_order_relaxed) / scalar : 0.,
+						entry.matteWithNeutralGlass.load(std::memory_order_relaxed),
+						entry.bothSupported.load(std::memory_order_relaxed), entry.legacyYSum.load(std::memory_order_relaxed));
+				}
+			}
+			const auto indirectFallback = region.spectralOutcomes[MNEE_SPECTRAL_INDIRECT].load(std::memory_order_relaxed);
+			fprintf(f, "phase15rb MNEE_INDIRECT_PREFIX_ACCOUNTING region=%s classified=%llu indirectFallback=%llu accountingPass=%u\n",
+				region.name, indirectCount, indirectFallback, static_cast<unsigned>(indirectCount == indirectFallback));
+			for (unsigned pathClass = 0; pathClass < region.splitProbePools.size(); ++pathClass) {
+				const auto &pool = region.splitProbePools[pathClass];
+				const unsigned splitCount = pool.tickets.load(std::memory_order_relaxed);
+				for (unsigned j = 0; j < splitCount; ++j) {
+					const auto &probe = pool.probes[j];
+					fprintf(f, "phase15rb MNEE_POST_SNAPSHOT_FILM region=%s pathClass=%s sample=%u group=%u completed=%u contributions=%u mneeRgb=(%.9g,%.9g,%.9g) observedDelta=(%.12g,%.12g,%.12g) finalRgb=(%.9g,%.9g,%.9g) legacyTint=(%.9g,%.9g,%.9g) maxCieInsertError=%.12g maxPreservedError=%.12g tintDifference=%.12g\n",
+						region.name, mnee15rbSplitPathNames[pathClass], j, probe.lightGroup,
+						static_cast<unsigned>(probe.completed), probe.contributions,
+						probe.mneeRgb.c[0], probe.mneeRgb.c[1], probe.mneeRgb.c[2],
+						probe.observedDelta[0], probe.observedDelta[1], probe.observedDelta[2],
+						probe.finalRgb.c[0], probe.finalRgb.c[1], probe.finalRgb.c[2],
+						probe.legacyColor.c[0], probe.legacyColor.c[1], probe.legacyColor.c[2],
+						probe.maxCieInsertError, probe.maxPreservedError, probe.tintDifference);
+				}
+			}
+			const unsigned recorded = std::min(region.noProgressAudit.tickets.load(std::memory_order_relaxed),
+				mnee15rb::NewtonNoProgressAudit::budget);
+			for (unsigned i = 0; i < recorded; ++i) {
+				const auto &sample = region.noProgressAudit.samples[i];
+				fprintf(f, "phase15rb MNEE_NEWTON_SMALL_STEP region=%s sample=%u vertices=%u iteration=%u firstSmallInterface=%u projected=%u failedProjectionInterface=%u projectionOutcome=%u transmissionValid=%u residualValid=%u accepted=%u wavelengthNm=%.9g beta=%.9g initialResidual=%.9g residualBefore=%.9g residualAfter=%.9g receiver=(%.9g,%.9g,%.9g) light=(%.9g,%.9g,%.9g)\n",
+					region.name, i, sample.vertexCount, sample.iteration, sample.firstSmallInterface,
+					sample.projected, sample.failedProjectionInterface, static_cast<unsigned>(sample.projectionOutcome),
+					static_cast<unsigned>(sample.transmissionValid), static_cast<unsigned>(sample.residualValid),
+					static_cast<unsigned>(sample.accepted),
+					sample.wavelength, sample.beta, sample.initialResidual, sample.residualBefore, sample.residualAfter,
+					sample.receiver.x, sample.receiver.y, sample.receiver.z, sample.light.x, sample.light.y, sample.light.z);
+				for (unsigned j = 0; j < sample.projected; ++j)
+					fprintf(f, "phase15rb MNEE_NEWTON_INTERFACE region=%s sample=%u interface=%u projectedDistance=%.9g\n",
+						region.name, i, j + 1u, sample.projectedDistance[j]);
+				fprintf(f, "phase15rb MNEE_NEWTON_RESIDUAL_HISTORY region=%s sample=%u residuals=", region.name, i);
+				for (unsigned j = 0; j < sample.iteration; ++j)
+					fprintf(f, "%s%.9g", j ? "," : "", sample.residualHistory[j]);
+				fprintf(f, "\n");
+			}
+		}
+	}
+	fprintf(f, "phase15rb HYBRID_MNEE_AUDIT_CONFIG enabled=%u\n",
+		static_cast<unsigned>(mlHeroMNEEHybridAudit15rb && hybridBackForwardEnable && !photonGICache));
+	fprintf(f, "phase15rb COVERAGE_CONFIG revision=r22 hybridLightTracing=%u mneeEyeEnabled=%u photonGI=%u replayBudgetPerLength=%u replayMode=NATIVE_GLASS_FORCED_TRANSMISSION mneeGlassWeight=PHYSICAL_TRANSPORT\n",
+		static_cast<unsigned>(hybridBackForwardEnable),
+		static_cast<unsigned>(mneeEyeEnabled),
+		static_cast<unsigned>(bool(photonGICache)), mnee15rb::LT_REPLAY_BUDGET);
+	for (unsigned i = 0; i < mnee15rbCoverage.size(); ++i) {
+		const auto &counts = mnee15rbCoverage[i];
+		const auto eyePrimary = counts.eyePrimary.load(std::memory_order_relaxed);
+		const auto eyeSpecular = counts.eyeNearlySpecularPrefix.load(std::memory_order_relaxed);
+		const auto eyeOther = counts.eyeOtherPrefix.load(std::memory_order_relaxed);
+		const auto lightAttempts = counts.lightReceiverAttempts.load(std::memory_order_relaxed);
+		const auto lightConnected = counts.lightCameraConnections.load(std::memory_order_relaxed);
+		const auto eyeContributed = mnee15rbEstimatorAudit[i].contributed.load(std::memory_order_relaxed);
+		const auto hybridEyeCandidates = counts.hybridEyeCandidates.load(std::memory_order_relaxed);
+		fprintf(f, "phase15rb COVERAGE_SUMMARY glassVertices=%u eyePrimary=%llu eyeNearlySpecularPrefix=%llu eyeOtherPrefix=%llu eyeContributed=%llu lightReceiverAttempts=%llu lightCameraConnections=%llu accountingPass=%u\n",
+			i + 1u, eyePrimary, eyeSpecular, eyeOther, eyeContributed, lightAttempts, lightConnected,
+			static_cast<unsigned>(eyePrimary + eyeSpecular + eyeOther == eyeContributed &&
+				lightConnected <= lightAttempts));
+		unsigned long long supportTotal = 0;
+		for (unsigned outcome = 0; outcome < counts.ltSupport.size(); ++outcome) {
+			const auto count = counts.ltSupport[outcome].load(std::memory_order_relaxed);
+			supportTotal += count;
+			fprintf(f, "phase15rb LT_SUPPORT_SUMMARY glassVertices=%u outcome=%s count=%llu\n",
+				i + 1u, mnee15rbLTSupportNames[outcome], count);
+		}
+		fprintf(f, "phase15rb LT_SUPPORT_ACCOUNTING glassVertices=%u checked=%llu eyeContributed=%llu hybridEyeCandidates=%llu accountingPass=%u\n",
+			i + 1u, supportTotal, eyeContributed, hybridEyeCandidates,
+			static_cast<unsigned>(supportTotal == eyeContributed + hybridEyeCandidates));
+		auto &replay = mnee15rb::ltReplayCounters[i];
+		const auto started = replay.started.load(std::memory_order_relaxed);
+		const auto eligible = counts.ltSupport[static_cast<unsigned>(MNEE15rbLTSupport::Candidate)]
+			.load(std::memory_order_relaxed);
+		unsigned completed = 0;
+		for (unsigned outcome = 0; outcome < replay.outcomes.size(); ++outcome) {
+			const auto count = replay.outcomes[outcome].load(std::memory_order_relaxed);
+			completed += count;
+			if (count)
+				fprintf(f, "phase15rb LT_REPLAY_SUMMARY glassVertices=%u outcome=%s count=%u\n",
+					i + 1u, mnee15rb::LT_REPLAY_NAMES[outcome], count);
+		}
+		fprintf(f, "phase15rb LT_REPLAY_ACCOUNTING glassVertices=%u eligible=%llu replayed=%u completed=%u accountingPass=%u\n",
+			i + 1u, eligible, started, completed,
+			static_cast<unsigned>(started == completed && started <= eligible &&
+				started <= mnee15rb::LT_REPLAY_BUDGET));
+		const auto matched = replay.outcomes[mnee15rb::LT_REPLAY_MATCH].load(std::memory_order_relaxed);
+		std::lock_guard<std::mutex> pdfLock(replay.pdfMutex);
+		fprintf(f, "phase15rb LT_REPLAY_PDF_ACCOUNTING glassVertices=%u matched=%u valid=%u zeroEmitPick=%u invalid=%u accountingPass=%u\n",
+			i + 1u, matched, replay.pdfValid, replay.pdfZeroEmitPick, replay.pdfInvalid,
+			static_cast<unsigned>(matched == replay.pdfValid + replay.pdfZeroEmitPick + replay.pdfInvalid));
+		const unsigned jacStarted = replay.jacobianStarted.load(std::memory_order_relaxed);
+		const unsigned slabSamples = std::min(replay.slabReferenceTickets.load(std::memory_order_relaxed),
+			mnee15rb::LTReplayCounters::slabReferenceBudget);
+		double slabMaxRelativeError = 0.;
+		for (unsigned j = 0; j < slabSamples; ++j) {
+			const auto &sample = replay.slabReferences[j];
+			const double relativeError = (sample.measured - sample.analytic) / sample.analytic;
+			slabMaxRelativeError = std::max(slabMaxRelativeError, std::abs(relativeError));
+			fprintf(f, "phase15rb LT_SLAB_REFERENCE glassVertices=%u sample=%u wavelengthNm=%.9g exteriorDepth=%.12g glassDepth=%.12g relativeIor=%.12g cosIncident=%.12g measured=%.12g analytic=%.12g relativeError=%.12g light=(%.9g,%.9g,%.9g) receiver=(%.9g,%.9g,%.9g)\n",
+				i + 1u, j, sample.wavelength, sample.airDepth, sample.glassDepth, sample.relativeIor,
+				sample.cosIncident, sample.measured, sample.analytic, relativeError,
+				sample.light.x, sample.light.y, sample.light.z, sample.receiver.x, sample.receiver.y, sample.receiver.z);
+			for (unsigned level = 0; level < sample.floatSweep.size(); ++level) {
+				const auto &replayValue = sample.floatSweep[level];
+				const double doubleValue = sample.doubleSweep[level];
+				const double step = .5 * mnee15rb::LTSlabReference::sweepScales[level] *
+					mnee15rb::LT_JACOBIAN_STEP;
+				const bool replayValid = replayValue.status == mnee15rb::LT_JACOBIAN_OK;
+				fprintf(f, "phase15rb LT_SLAB_STEP_SWEEP sample=%u step=%.9g floatStatus=%s floatArea=%.12g floatRelativeError=%.12g doubleArea=%.12g doubleRelativeError=%.12g\n",
+					j, step, mnee15rb::LT_JACOBIAN_NAMES[replayValue.status],
+					replayValid ? replayValue.areaPerSolidAngle : NAN,
+					replayValid ? (replayValue.areaPerSolidAngle - sample.analytic) / sample.analytic : NAN,
+					doubleValue, (doubleValue - sample.analytic) / sample.analytic);
+			}
+			for (unsigned k = 0; k < sample.interfaceOptics.size(); ++k) {
+				const auto &optics = sample.interfaceOptics[k];
+				fprintf(f, "phase15rb LT_SLAB_INTERFACE_OPTICS sample=%u segmentFromLight=%u wavelengthNm=%.9g valid=%u cosIncident=%.9g fresnelAnalytic=%.12g fresnelHelper=%.9g transmittanceAnalytic=%.12g lightTransportAnalytic=%.12g lightTransportHelper=%.9g helperReflectMass=%.9g helperTransmitMass=%.9g nativeTransmitMass=%.9g\n",
+					j, k + 1u, sample.wavelength, static_cast<unsigned>(optics.valid), optics.incidentCos,
+					optics.analyticR, optics.helperR, 1. - optics.analyticR,
+					optics.analyticLightTransport, optics.helperLightTransport, optics.helperReflectMass,
+					optics.helperTransmitMass, optics.nativeTransmitMass);
+				fprintf(f, "phase15rb LT_SLAB_NATIVE_RECIPROCITY sample=%u segmentFromLight=%u wavelengthNm=%.9g valid=%u forwardReflectMass=%.9g forwardTransmitMass=%.9g reverseReflectMass=%.9g reverseTransmitMass=%.9g reverseReflectY=%.9g reverseTransmitY=%.9g analyticReflectance=%.12g analyticEyeTransport=%.12g reciprocalDirectionError=%.9g\n",
+					j, k + 1u, sample.wavelength, static_cast<unsigned>(optics.nativeReverseValid),
+					optics.nativeForwardReflectMass, optics.nativeTransmitMass,
+					optics.nativeReverseReflectMass, optics.nativeReverseTransmitMass,
+					optics.nativeReverseReflectY, optics.nativeReverseTransmitY,
+					optics.analyticR, optics.analyticEyeTransport, optics.reciprocalDirectionError);
+			}
+			const double lightLaunchChain = sample.emitPickMass * sample.emitPositionPdfA *
+				sample.emitDirectionPdfW * sample.lightChainMass;
+			const double mneeConditional = sample.mneePickMass * sample.mneeEndpointPdfGivenLightA *
+				sample.mneeSelectionMass;
+			if (sample.interfaceOptics[0].valid && sample.interfaceOptics[1].valid &&
+					mneeConditional > 0. && sample.eyeGeometry > 0. && sample.cosIncident > 0. &&
+					MLHeroPathIsScalarSpectrum15ev(sample.eyeReceiverRgb)) {
+				double tintAtLambda = 1., analyticTransmission = 1., materialTransport = 1., eventMass = 1.;
+				for (unsigned k = 0; k < sample.eyeGlassInterfaces.size(); ++k) {
+					const auto &side = sample.eyeGlassInterfaces[k];
+					tintAtLambda *= MLHeroPathKdReflectance15fx(side.tint, sample.wavelength);
+					// Both exterior media match. The two radiance eta^2
+					// factors cancel for the complete slab transmission.
+					analyticTransmission *= 1. - sample.interfaceOptics[k].analyticR;
+					materialTransport *= side.transportFactor;
+					eventMass *= side.nativeEventMass;
+				}
+				// Project emitter area onto the slab plane along the exterior ray,
+				// then invert the analytic solid-angle-to-plane-area Jacobian.
+				const double analyticGeometry = sample.solvedEmissionCos / (sample.cosIncident * sample.analytic);
+				const double lightAtLambda = MLHeroPathRGBIllumSample15ev(sample.eyeLightRgb, sample.wavelength);
+				const double receiverAtLambda = sample.eyeReceiverRgb.c[0];
+				const double common = lightAtLambda * receiverAtLambda * tintAtLambda;
+				const double eventMassModelLane0 = common * eventMass * sample.eyeEstimatorFactor;
+				const double materialModelLane0 = common * materialTransport * sample.eyeEstimatorFactor;
+				const double analyticLane0 = common * analyticTransmission * analyticGeometry / mneeConditional;
+				fprintf(f, "phase15rb MNEE_SLAB_CONTRIBUTION_REFERENCE sample=%u wavelengthNm=%.9g measuredGeometry=%.12g analyticGeometry=%.12g geometryRatio=%.12g tintAtLambda=%.12g materialTransport=%.12g analyticTransmission=%.12g eventMass=%.12g endpointPdfA=%.12g receiverAtLambda=%.12g lightAtLambda=%.12g eventMassModelLane0=%.12g materialModelLane0=%.12g analyticLane0=%.12g activeIncomingRgb=(%.9g,%.9g,%.9g) diagnosticOnly=1\n",
+					j, sample.wavelength, sample.eyeGeometry, analyticGeometry, sample.eyeGeometry / analyticGeometry,
+					tintAtLambda, materialTransport, analyticTransmission, eventMass, mneeConditional,
+					receiverAtLambda, lightAtLambda, eventMassModelLane0, materialModelLane0, analyticLane0,
+					sample.eyeIncomingRgb.c[0], sample.eyeIncomingRgb.c[1], sample.eyeIncomingRgb.c[2]);
+			}
+			fprintf(f, "phase15rb LT_SLAB_PATH_PDF_FACTORS sample=%u wavelengthNm=%.9g emitPickMass=%.12g emitPositionPdfA=%.12g emitDirectionPdfW=%.12g lightChainMass=%.12g lightEndpointPairPdfAA=%.12g lightEndpointPairAnalyticPdfAA=%.12g mneePickMass=%.12g mneeEndpointPdfGivenLightA=%.12g mneeSelectionMass=%.12g mneeEndpointGivenReceiverPdfA=%.12g cameraFactorIncluded=%u\n",
+				j, sample.wavelength, sample.emitPickMass, sample.emitPositionPdfA,
+				sample.emitDirectionPdfW, sample.lightChainMass, lightLaunchChain / sample.measured,
+				lightLaunchChain / sample.analytic, sample.mneePickMass, sample.mneeEndpointPdfGivenLightA,
+				sample.mneeSelectionMass, mneeConditional, static_cast<unsigned>(sample.cameraPdfA > 0.));
+			if (sample.cameraPdfA > 0.)
+				fprintf(f, "phase15rb LT_SLAB_CAMERA_PDF sample=%u model=PINHOLE_FULL_SCREEN cameraDistance=%.12g receiverCos=%.12g cameraPdfW=%.12g cameraPdfA=%.12g eyeEndpointPairPdfAA=%.12g lightEndpointPairPdfAA=%.12g\n",
+					j, sample.cameraDistance, sample.cameraReceiverCos, sample.cameraPdfW,
+					sample.cameraPdfA, sample.cameraPdfA * mneeConditional, lightLaunchChain / sample.measured);
+		}
+		if (i == 1u)
+			fprintf(f, "phase15rb LT_SLAB_REFERENCE_SUMMARY samples=%u maxAbsoluteRelativeError=%.12g\n",
+				slabSamples, slabMaxRelativeError);
+		if (i + 1u == 2u * mnee15rb::LTThreeSlabReference::plateCount) {
+			const unsigned samples = replay.threeSlabReferenceTickets.load(std::memory_order_relaxed);
+			double maxJacobianError = 0., maxGeometryError = 0., maxTransportError = 0., maxContributionError = 0.;
+			unsigned usableContributions = 0;
+			for (unsigned j = 0; j < samples; ++j) {
+				const auto &sample = replay.threeSlabReferences[j];
+				double tint = 1., material = 1.;
+				unsigned tintedInterfaces = 0;
+				for (const auto &side : sample.eyeInterfaces) {
+					tint *= MLHeroPathKdReflectance15fx(side.tint, sample.wavelength);
+					material *= side.transportFactor;
+					if (!MLHeroPathIsScalarSpectrum15ev(side.tint))
+						++tintedInterfaces;
+				}
+				const double jacobianRatio = sample.measuredJacobian / sample.analyticJacobian;
+				const double geometryRatio = sample.measuredGeometry / sample.analyticGeometry;
+				const double transportRatio = material / sample.analyticTransmission;
+				maxJacobianError = std::max(maxJacobianError, std::abs(jacobianRatio - 1.));
+				maxGeometryError = std::max(maxGeometryError, std::abs(geometryRatio - 1.));
+				maxTransportError = std::max(maxTransportError, std::abs(transportRatio - 1.));
+				const bool neutralReceiver = MLHeroPathIsScalarSpectrum15ev(sample.receiverRgb);
+				const double common = neutralReceiver ? tint * sample.receiverRgb.c[0] *
+					MLHeroPathRGBIllumSample15ev(sample.lightRgb, sample.wavelength) / sample.endpointPdfA : 0.;
+				const double measuredLane0 = common * sample.measuredGeometry * material;
+				const double analyticLane0 = common * sample.analyticGeometry * sample.analyticTransmission;
+				if (analyticLane0 > 0. && std::isfinite(measuredLane0) && std::isfinite(analyticLane0)) {
+					++usableContributions;
+					maxContributionError = std::max(maxContributionError,
+						std::abs(measuredLane0 / analyticLane0 - 1.));
+				}
+				fprintf(f, "phase15rb MNEE_THREE_SLAB_REFERENCE sample=%u wavelengthNm=%.9g exteriorDepth=%.12g thickness=(%.12g,%.12g,%.12g) relativeIor=(%.12g,%.12g,%.12g) cosIncident=%.12g jacobianRatio=%.12g geometryRatio=%.12g materialTransport=%.12g analyticTransmission=%.12g transportRatio=%.12g tintedInterfaces=%u tintAtLambda=%.12g endpointPdfA=%.12g neutralReceiver=%u materialModelLane0=%.12g analyticLane0=%.12g diagnosticOnly=1\n",
+					j, sample.wavelength, sample.exteriorDepth,
+					sample.thickness[0], sample.thickness[1], sample.thickness[2],
+					sample.relativeIor[0], sample.relativeIor[1], sample.relativeIor[2],
+					sample.cosIncident, jacobianRatio, geometryRatio, material, sample.analyticTransmission,
+					transportRatio, tintedInterfaces, tint, sample.endpointPdfA,
+					static_cast<unsigned>(neutralReceiver), measuredLane0, analyticLane0);
+			}
+			fprintf(f, "phase15rb MNEE_THREE_SLAB_REFERENCE_SUMMARY samples=%u usableContributions=%u maxJacobianRelativeError=%.12g maxGeometryRelativeError=%.12g maxTransportRelativeError=%.12g maxContributionRelativeError=%.12g\n",
+				samples, usableContributions, maxJacobianError, maxGeometryError, maxTransportError, maxContributionError);
+		}
+		unsigned jacCompleted = 0;
+		for (unsigned outcome = 0; outcome < replay.jacobianOutcomes.size(); ++outcome) {
+			const auto n = replay.jacobianOutcomes[outcome];
+			jacCompleted += n;
+			if (n)
+				fprintf(f, "phase15rb LT_JACOBIAN_OUTCOME glassVertices=%u outcome=%s count=%u\n",
+					i + 1u, mnee15rb::LT_JACOBIAN_NAMES[outcome], n);
+		}
+		unsigned probeFailures = 0;
+		for (unsigned segment = 0; segment < replay.jacobianProbeFailures.size(); ++segment) {
+			const auto &failures = replay.jacobianProbeFailures[segment];
+			for (unsigned reason = 0; reason < failures.size(); ++reason) {
+				const unsigned count = failures[reason];
+				if (!count)
+					continue;
+				probeFailures += count;
+				const char *name = reason == mnee15rb::LT_JACOBIAN_EMITTER_HEMISPHERE ?
+					"emitterHemisphere" : mnee15rb::LT_REPLAY_NAMES[reason];
+				fprintf(f, "phase15rb LT_JACOBIAN_PROBE_FAILURE glassVertices=%u segmentFromLight=%u reason=%s count=%u\n",
+					i + 1u, segment, name, count);
+			}
+		}
+		const unsigned expectedProbeFailures = replay.jacobianOutcomes[mnee15rb::LT_JACOBIAN_PROBE_FAILED];
+		for (unsigned mode = 0; mode < replay.failureDetails.size(); ++mode) {
+			for (unsigned reason = 0; reason < replay.failureDetails[mode].size(); ++reason) {
+				const auto &details = replay.failureDetails[mode][reason];
+				const unsigned n = replay.failureDetailTickets[mode][reason].load(std::memory_order_relaxed);
+				for (unsigned slot = 0; slot < n && slot < details.size(); ++slot) {
+					const auto &detail = details[slot];
+					const auto &probe = detail.probe;
+					fprintf(f, "phase15rb LT_JACOBIAN_FAILURE_DETAIL glassVertices=%u edgeRetry=%u reason=%s sample=%u wavelengthNm=%.9g segmentFromLight=%u step=%.9g direction=%u actualSurface=%u actualVolume=%u\n",
+						i + 1u, mode, mnee15rb::LT_REPLAY_NAMES[reason], slot,
+						detail.wavelength, detail.original.segmentFromLight, detail.original.failedStep,
+						detail.original.failedDirection, static_cast<unsigned>(probe.hasFailedHit),
+						static_cast<unsigned>(probe.failedVolume));
+					const auto logHit = [f](const char *side, const HitPoint &hit,
+							const int material, const std::array<float, 3> &ior) {
+						fprintf(f, "phase15rb LT_JACOBIAN_DETAIL_HIT side=%s object=%u triangle=%u material=%d intoObject=%u position=(%.9g,%.9g,%.9g) geometryN=(%.9g,%.9g,%.9g) shadeN=(%.9g,%.9g,%.9g) exteriorIorBase=%.9g interiorIorBase=%.9g cauchyB=%.9g\n",
+							side, hit.objectID, hit.triangleIndex, material, static_cast<unsigned>(hit.intoObject),
+							hit.p.x, hit.p.y, hit.p.z, hit.geometryN.x, hit.geometryN.y, hit.geometryN.z,
+							hit.shadeN.x, hit.shadeN.y, hit.shadeN.z, ior[0], ior[1], ior[2]);
+						if (hit.mesh) {
+							const auto &triangle = hit.mesh->GetTriangles()[hit.triangleIndex];
+							std::array<Point, 3> corners;
+							for (unsigned j = 0; j < 3; ++j) {
+								const auto point = corners[j] = hit.mesh->GetVertex(hit.localToWorld, triangle.v[j]);
+								fprintf(f, "phase15rb LT_JACOBIAN_DETAIL_VERTEX side=%s corner=%u index=%u world=(%.9g,%.9g,%.9g)\n",
+									side, j, triangle.v[j], point.x, point.y, point.z);
+							}
+							for (unsigned j = 0; j < corners.size(); ++j) {
+								const unsigned next = (j + 1u) % corners.size();
+								const Vector edge = corners[next] - corners[j];
+								const Vector offset = hit.p - corners[j];
+								const float length2 = edge.LengthSquared();
+								const float t = length2 > 0.f ? Clamp(Dot(offset, edge) / length2, 0.f, 1.f) : 0.f;
+								fprintf(f, "phase15rb LT_JACOBIAN_DETAIL_EDGE side=%s from=%u to=%u distance=%.9g\n",
+									side, triangle.v[j], triangle.v[next], (offset - t * edge).Length());
+							}
+						}
+					};
+					logHit("expected", detail.center, detail.centerMaterial, detail.centerIor);
+					const auto logOptics = [f](const char *side, const mnee15rb::LTJacobianGlassOptics &optics) {
+						if (optics.present)
+							fprintf(f, "phase15rb LT_JACOBIAN_DETAIL_OPTICS side=%s helperValid=%u tir=%u exteriorIor=%.9g interiorIorLambda=%.9g eta=%.9g cosFixed=%.9g sinT2=%.9g laneTransmissionMass=%.9g\n",
+								side, static_cast<unsigned>(optics.valid), static_cast<unsigned>(optics.tir),
+								optics.exteriorIor, optics.interiorIorLambda, optics.eta, optics.cosFixed,
+								optics.sinT2, optics.transmissionMass);
+					};
+					logOptics("expected", detail.centerOptics);
+					if (probe.hasFailedHit) {
+						logHit("actual", probe.failedHit, probe.failedMaterial, probe.failedIor);
+						logOptics("actual", detail.actualOptics);
+						fprintf(f, "phase15rb LT_JACOBIAN_DETAIL_MEDIA sameMesh=%u sameExterior=%u sameInterior=%u\n",
+							static_cast<unsigned>(detail.center.mesh == probe.failedHit.mesh),
+							static_cast<unsigned>(detail.center.exteriorVolume == probe.failedHit.exteriorVolume),
+							static_cast<unsigned>(detail.center.interiorVolume == probe.failedHit.interiorVolume));
+					}
+					const auto logStep = [f](const double scale, const mnee15rb::LTJacobianResult &result) {
+						const char *reason = result.status != mnee15rb::LT_JACOBIAN_PROBE_FAILED ? "none" :
+							(result.failedProbeReason == mnee15rb::LT_JACOBIAN_EMITTER_HEMISPHERE ?
+								"emitterHemisphere" : mnee15rb::LT_REPLAY_NAMES[result.failedProbeReason]);
+						fprintf(f, "phase15rb LT_JACOBIAN_DETAIL_STEP scale=%.3g outcome=%s reason=%s segmentFromLight=%u areaPerSolidAngle=%.12g relativeStepError=%.12g\n",
+							scale, mnee15rb::LT_JACOBIAN_NAMES[result.status], reason, result.segmentFromLight,
+							result.areaPerSolidAngle, result.relativeStepError);
+					};
+					logStep(.25, detail.quarter);
+					logStep(.125, detail.eighth);
+					if (detail.hasSideDetails) {
+						const char *const sideNames[] = {
+							"+U", "-U", "+V", "-V", "+U+V", "+U-V", "-U+V", "-U-V"};
+						double previousArea = 0., previousStep = 0.;
+						for (unsigned level = 0; level < detail.sides.size(); ++level) {
+							const double step = mnee15rb::LT_JACOBIAN_STEP *
+								mnee15rb::LTJacobianFailureDetail::sideStepScales[level];
+							unsigned matched = 0;
+							for (unsigned side = 0; side < detail.sides[level].size(); ++side) {
+								const auto &sample = detail.sides[level][side];
+								if (sample.reason == mnee15rb::LT_REPLAY_MATCH)
+									++matched;
+								const char *outcome = sample.reason == mnee15rb::LT_JACOBIAN_EMITTER_HEMISPHERE ?
+									"emitterHemisphere" : mnee15rb::LT_REPLAY_NAMES[sample.reason];
+								fprintf(f, "phase15rb LT_JACOBIAN_DETAIL_SIDE glassVertices=%u edgeRetry=%u failure=%s sample=%u side=%s step=%.9g outcome=%s segmentFromLight=%u hasSurface=%u object=%u triangle=%u receiverDelta=(%.9g,%.9g,%.9g)\n",
+									i + 1u, mode, mnee15rb::LT_REPLAY_NAMES[reason], slot,
+									sideNames[side], step, outcome, sample.segmentFromLight,
+									static_cast<unsigned>(sample.hasSurface), sample.object, sample.triangle,
+									sample.receiverDelta.x, sample.receiverDelta.y, sample.receiverDelta.z);
+							}
+							if (matched != detail.sides[level].size()) {
+								previousArea = previousStep = 0.;
+								continue;
+							}
+							std::array<Point, 4> offsets;
+							for (unsigned axis = 0; axis < offsets.size(); ++axis) {
+								const auto &delta = detail.sides[level][axis].receiverDelta;
+								offsets[axis] = Point(delta.x, delta.y, delta.z);
+							}
+							const double area = mnee15rb::LTReceiverAreaDerivative(
+								offsets, detail.receiverNormal, step);
+							if (!std::isfinite(area) || area == 0.) {
+								previousArea = previousStep = 0.;
+								continue;
+							}
+							fprintf(f, "phase15rb LT_JACOBIAN_DETAIL_AREA glassVertices=%u edgeRetry=%u failure=%s sample=%u step=%.9g signedAreaPerSolidAngle=%.12g\n",
+								i + 1u, mode, mnee15rb::LT_REPLAY_NAMES[reason], slot, step, area);
+							if (previousStep > 0.) {
+								const double relativeChange = std::abs(area - previousArea) /
+									std::max(std::abs(area), std::abs(previousArea));
+								fprintf(f, "phase15rb LT_JACOBIAN_DETAIL_CONVERGENCE glassVertices=%u edgeRetry=%u failure=%s sample=%u coarseStep=%.9g fineStep=%.9g relativeChange=%.12g sameSign=%u\n",
+									i + 1u, mode, mnee15rb::LT_REPLAY_NAMES[reason], slot,
+									previousStep, step, relativeChange,
+									static_cast<unsigned>((area > 0.) == (previousArea > 0.)));
+							}
+							previousArea = area;
+							previousStep = step;
+						}
+					}
+				}
+			}
+		}
+		fprintf(f, "phase15rb LT_JACOBIAN_PROBE_ACCOUNTING glassVertices=%u probeFailed=%u classified=%u accountingPass=%u\n",
+			i + 1u, expectedProbeFailures, probeFailures,
+			static_cast<unsigned>(probeFailures == expectedProbeFailures));
+		unsigned edgeRetryTotal = 0;
+		for (unsigned outcome = 0; outcome < replay.edgeRetryOutcomes.size(); ++outcome) {
+			const unsigned count = replay.edgeRetryOutcomes[outcome];
+			edgeRetryTotal += count;
+			if (count)
+				fprintf(f, "phase15rb LT_JACOBIAN_EDGE_RETRY glassVertices=%u outcome=%s count=%u\n",
+					i + 1u, mnee15rb::LT_JACOBIAN_NAMES[outcome], count);
+		}
+		unsigned expectedRetries = 0;
+		unsigned classifiedRetries = 0;
+		for (unsigned segment = 0; segment < replay.edgeRetryFailures.size(); ++segment) {
+			expectedRetries += replay.jacobianProbeFailures[segment][mnee15rb::LT_REPLAY_TRIANGLE_CHANGED];
+			const auto &failures = replay.edgeRetryFailures[segment];
+			for (unsigned reason = 0; reason < failures.size(); ++reason) {
+				const unsigned count = failures[reason];
+				if (!count)
+					continue;
+				classifiedRetries += count;
+				const char *name = reason == mnee15rb::LT_JACOBIAN_EMITTER_HEMISPHERE ?
+					"emitterHemisphere" : mnee15rb::LT_REPLAY_NAMES[reason];
+				fprintf(f, "phase15rb LT_JACOBIAN_EDGE_FAILURE glassVertices=%u segmentFromLight=%u reason=%s count=%u\n",
+					i + 1u, segment, name, count);
+			}
+		}
+		const unsigned recovered = replay.edgeRetryOutcomes[mnee15rb::LT_JACOBIAN_OK];
+		fprintf(f, "phase15rb LT_JACOBIAN_EDGE_ACCOUNTING glassVertices=%u eligible=%u retried=%u recovered=%u classifiedFailures=%u accountingPass=%u\n",
+			i + 1u, expectedRetries, edgeRetryTotal, recovered, classifiedRetries,
+			static_cast<unsigned>(expectedRetries == edgeRetryTotal &&
+				classifiedRetries == replay.edgeRetryOutcomes[mnee15rb::LT_JACOBIAN_PROBE_FAILED]));
+		const unsigned jacValid = replay.jacobianOutcomes[mnee15rb::LT_JACOBIAN_OK];
+		fprintf(f, "phase15rb LT_JACOBIAN_ACCOUNTING glassVertices=%u matched=%u started=%u completed=%u valid=%u convertedPdfSamples=%u coarseStep=%.9g relativeTolerance=%.9g accountingPass=%u\n",
+			i + 1u, matched, jacStarted, jacCompleted, jacValid, replay.ltEndpointPdfSamples,
+			mnee15rb::LT_JACOBIAN_STEP, mnee15rb::LT_JACOBIAN_REL_TOLERANCE,
+			static_cast<unsigned>(jacStarted == jacCompleted && jacStarted <= matched &&
+				jacStarted <= mnee15rb::LT_JACOBIAN_BUDGET && replay.ltEndpointPdfSamples <= jacValid));
+		const auto printJacStats = [f, i](const char *factor,
+				const mnee15rb::LTReplayFactorStats &stats, const unsigned samples) {
+			if (samples)
+				fprintf(f, "phase15rb LT_JACOBIAN_SUMMARY glassVertices=%u factor=%s min=%.12g mean=%.12g max=%.12g\n",
+					i + 1u, factor, stats.minimum, stats.sum / samples, stats.maximum);
+		};
+		printJacStats("dReceiverArea_dEmitSolidAngle", replay.jacobianAreaPerW, jacValid);
+		printJacStats("relativeStepError", replay.jacobianStepError, jacValid);
+		printJacStats("edgeRetryRelativeStepError", replay.edgeRetryStepError, recovered);
+		printJacStats("ltConditionalEndpointsPdfAA", replay.ltEndpointPdfAA, replay.ltEndpointPdfSamples);
+		if (replay.pdfValid == 0)
+			continue;
+		for (unsigned factor = 0; factor < replay.pdfFactors.size(); ++factor) {
+			const auto &stats = replay.pdfFactors[factor];
+			fprintf(f, "phase15rb LT_REPLAY_PDF_SUMMARY glassVertices=%u factor=%s min=%.12g mean=%.12g max=%.12g\n",
+				i + 1u, mnee15rb::LT_FACTOR_NAMES[factor], stats.minimum,
+				stats.sum / replay.pdfValid, stats.maximum);
+		}
+		for (unsigned j = 0; j <= i; ++j) {
+			const auto &stats = replay.interfaceMass[j];
+			fprintf(f, "phase15rb LT_REPLAY_INTERFACE_PDF glassVertices=%u interfaceFromLight=%u min=%.12g mean=%.12g max=%.12g\n",
+				i + 1u, j + 1u, stats.minimum, stats.sum / replay.pdfValid, stats.maximum);
+		}
+	}
+	fprintf(f, "phase15rb SPHERE_ENDPOINT_SUMMARY corrected=%llu rejected=%llu pointApproximationSkipped=%llu pdfRaised1000x=%llu\n",
+		sphereEndpoints.corrected.load(std::memory_order_relaxed),
+		sphereEndpoints.rejected.load(std::memory_order_relaxed),
+		sphereEndpoints.pointApproximation.load(std::memory_order_relaxed),
+		sphereEndpoints.pdfRaised1000x.load(std::memory_order_relaxed));
+	fprintf(f, "phase15rb CONFIG revision=r14 engine=PATHCPU scope=SPHERE_LIGHT_NORMAL_GLASS_MNEE_ROBUST_SPHERE_ENDPOINT diagnosticOnly=0 activeMNEE=%u auditOnlyDeltaFromR13=0 radianceChangedFromR13=1 transportChangedFromR13=1 samplerChangedFromR13=0 sampleDimensionsAddedFromR13=0 productionPDFChangedFromR13=1 productionMISChangedFromR13=0 filmChangedFromR13=1 activeSelectionProbability=%.9g activeSelectionCompensation=%.9g selectionSource=ALL_ELIGIBLE_SPHERE_SAMPLES unbiasedThinning=0 referenceMode=1 renderBorderRecommended=1 geometryClamp=NONE hybridLightTracingSupported=0 photonGISupported=0 MISPolicy=PROVISIONAL_RECEIVER_ONLY_CORRELATION_NOT_APPLIED maxVertices=%u maxIterations=%u solverThreshold=%.9g source=Cycles_Apache2_MNEE_adaptation\n",
+		static_cast<unsigned>(mneeEyeEnabled), mnee15rb::ACTIVE_SELECTION_PROBABILITY,
+		mnee15rb::ACTIVE_SELECTION_COMPENSATION, mnee15rb::MAX_VERTICES,
+		mnee15rb::MAX_ITERATIONS, mnee15rb::SOLVER_THRESHOLD);
+	for (unsigned i = 0; i < LIGHT_SOURCE_TYPE_COUNT; ++i) {
+		const auto &counts = mnee15rb::lightCounters[i];
+		const auto selected = counts.selected.load(std::memory_order_relaxed);
+		if (!selected)
+			continue;
+		const auto type = LightSource::LightSourceType2String(static_cast<LightSourceType>(i));
+		fprintf(f, "phase15rb LIGHT_TYPE_SUMMARY type=%s selected=%llu illuminated=%llu tested=%llu blocked=%llu nativeGlass=%llu invalidSegment=%llu\n",
+			type.c_str(), selected, counts.illuminated.load(std::memory_order_relaxed),
+			counts.tested.load(std::memory_order_relaxed), counts.blocked.load(std::memory_order_relaxed),
+			counts.nativeGlass.load(std::memory_order_relaxed),
+			counts.invalidSegment.load(std::memory_order_relaxed));
+	}
+	fprintf(f, "phase15rb CANDIDATE_SUMMARY eligibleFiniteBlocked=%llu selectionAccepted=%llu selectionSkipped=%llu seedOK=%llu solverRuns=%llu converged=%llu\n",
+		mnee15rb::Count(mnee15rb::CNT_ELIGIBLE),
+		mnee15rb::Count(mnee15rb::CNT_BUDGET_ACCEPTED),
+		mnee15rb::Count(mnee15rb::CNT_BUDGET_SKIPPED),
+		mnee15rb::Count(mnee15rb::CNT_SEED_OK), solverRuns,
+		mnee15rb::Count(mnee15rb::CNT_CONVERGED));
+	const auto activeSelected = mnee15rb::Count(mnee15rb::CNT_BUDGET_ACCEPTED);
+	const auto &active = mnee15rb::activeCounters;
+	const auto activeContributed = active.outcomes[mnee15rb::ACTIVE_CONTRIBUTED].load(std::memory_order_relaxed);
+	const auto activeSolver = active.outcomes[mnee15rb::ACTIVE_REJECT_SOLVER].load(std::memory_order_relaxed);
+	const auto activeTransfer = active.outcomes[mnee15rb::ACTIVE_REJECT_TRANSFER].load(std::memory_order_relaxed);
+	const auto activeSolution = active.outcomes[mnee15rb::ACTIVE_REJECT_SOLUTION].load(std::memory_order_relaxed);
+	const auto activeVolume = active.outcomes[mnee15rb::ACTIVE_REJECT_VOLUME].load(std::memory_order_relaxed);
+	const auto activeReceiver = active.outcomes[mnee15rb::ACTIVE_REJECT_RECEIVER].load(std::memory_order_relaxed);
+	const auto activePdf = active.outcomes[mnee15rb::ACTIVE_REJECT_PDF].load(std::memory_order_relaxed);
+	const auto activeNonFinite = active.outcomes[mnee15rb::ACTIVE_REJECT_NON_FINITE].load(std::memory_order_relaxed);
+	fprintf(f, "phase15rb ACTIVE_SUMMARY selected=%llu contributed=%llu solverRejected=%llu transferRejected=%llu solutionRejected=%llu volumeRejected=%llu receiverRejected=%llu pdfRejected=%llu nonFiniteRejected=%llu accountingPass=%u\n",
+		activeSelected, activeContributed, activeSolver, activeTransfer,
+		activeSolution, activeVolume, activeReceiver, activePdf, activeNonFinite,
+		static_cast<unsigned>(activeSelected == activeContributed + activeSolver +
+			activeTransfer + activeSolution + activeVolume + activeReceiver +
+			activePdf + activeNonFinite));
+	const auto printActiveBins = [f](const char *quantity,
+			const std::array<std::atomic<unsigned long long>, mnee15rb::VALUE_BIN_COUNT> &bins) {
+		fprintf(f, "phase15rb ACTIVE_VALUE_SUMMARY quantity=%s zero=%llu lt1e-6=%llu lt1e-3=%llu lt1=%llu lt1e3=%llu ge1e3=%llu\n",
+			quantity,
+			bins[mnee15rb::VALUE_ZERO].load(std::memory_order_relaxed),
+			bins[mnee15rb::VALUE_LT_1E_6].load(std::memory_order_relaxed),
+			bins[mnee15rb::VALUE_LT_1E_3].load(std::memory_order_relaxed),
+			bins[mnee15rb::VALUE_LT_1].load(std::memory_order_relaxed),
+			bins[mnee15rb::VALUE_LT_1E3].load(std::memory_order_relaxed),
+			bins[mnee15rb::VALUE_GE_1E3].load(std::memory_order_relaxed));
+	};
+	printActiveBins("geometryFactor", active.geometryFactor);
+	printActiveBins("estimatorFactor", active.estimatorFactor);
+	for (unsigned i = 0u; i < mnee15rb::MAX_VERTICES; ++i) {
+		const auto &audit = mnee15rbEstimatorAudit[i];
+		const auto contributed = audit.contributed.load(std::memory_order_relaxed);
+		if (!contributed)
+			continue;
+		const auto competitorPositive =
+			audit.receiverCompetitorPositive.load(std::memory_order_relaxed);
+		const auto checked = audit.estimatorChecked.load(std::memory_order_relaxed);
+		const auto mismatches = audit.estimatorMismatches.load(std::memory_order_relaxed);
+		fprintf(f, "phase15rb ESTIMATOR_IDENTITY_SUMMARY vertices=%u checked=%llu mismatches=%llu maxFiniteRelativeError=%.9g tolerance=%.9g accountingPass=%u\n",
+			i + 1u, checked, mismatches,
+			audit.estimatorMaxRelativeError.load(std::memory_order_relaxed),
+			MNEE15RB_ESTIMATOR_REL_TOLERANCE,
+			static_cast<unsigned>(checked == contributed && mismatches <= checked));
+		{
+			std::lock_guard<std::mutex> outlierLock(audit.outlierMutex);
+			for (unsigned rank = 0u; rank < audit.outliers.size(); ++rank) {
+				const auto &outlier = audit.outliers[rank];
+				if (outlier.radianceY < MNEE15RB_OUTLIER_MIN_Y)
+					break;
+				fprintf(f, "phase15rb JACOBIAN_PDF_OUTLIER vertices=%u rank=%u incomingRadianceY=%.9g rawGeometry=%.9g lightPdfA=%.9g estimatorFactor=%.9g dx1DxLight=%.9g dhDx=%.9g receiverEvalY=%.9g glassTransmissionY=%.9g lightRadianceY=%.9g relativeError=%.9g\n",
+					i + 1u, rank + 1u, outlier.radianceY, outlier.rawGeometry,
+					outlier.lightPdfA, outlier.estimatorFactor, outlier.dx1DxLight,
+					outlier.dhDx, outlier.receiverEvalY, outlier.glassTransmissionY,
+					outlier.lightRadianceY, outlier.relativeError);
+				const auto &sphere = outlier.sphere;
+				fprintf(f, "phase15rb SPHERE_PDF_OUTLIER vertices=%u rank=%u incomingRadianceY=%.9g directPdfW=%.9g directPdfA=%.9g lightPickPdf=%.9g lightPdfA=%.9g lightCos=%.9g lightDistance=%.9g sphereRadius=%.9g directionLength=%.17g doubleStatus=%s limbMarginOverRadius=%.17g seedRadialErrorOverRadius=%.17g doubleT=%.17g deltaT=%.17g doubleCos=%.17g doubleLightPdfA=%.17g originalLightCos=%.9g originalLightPdfA=%.9g\n",
+					i + 1u, rank + 1u, outlier.radianceY, outlier.directPdfW,
+					outlier.directPdfA, outlier.lightPickPdf, outlier.lightPdfA,
+					outlier.lightCos, outlier.lightDistance, sphere.radius, sphere.directionLength,
+					sphere.status, sphere.limbMarginOverRadius, sphere.seedRadialErrorOverRadius,
+					sphere.referenceT, sphere.deltaT, sphere.referenceCos, sphere.referenceLightPdfA,
+					sphere.originalLightCos, sphere.originalLightPdfA);
+			}
+		}
+		fprintf(f, "phase15rb ESTIMATOR_AUDIT_SUMMARY vertices=%u contributed=%llu receiverCompetitorPositive=%llu competitorModel=RECEIVER_BSDF_ONLY provisionalMISApplied=0 accountingPass=%u\n",
+			i + 1u, contributed, competitorPositive,
+			static_cast<unsigned>(competitorPositive <= contributed));
+		for (unsigned q = 0u; q < MNEE15RB_EST_QUANTITY_COUNT; ++q) {
+			const auto &bins = audit.values[q];
+			unsigned long long valid = 0ull;
+			for (unsigned b = 0u; b < mnee15rb::VALUE_BIN_COUNT; ++b)
+				valid += bins[b].load(std::memory_order_relaxed);
+			const auto nonFinite = audit.nonFinite[q].load(std::memory_order_relaxed);
+			fprintf(f, "phase15rb ESTIMATOR_VALUE_SUMMARY vertices=%u quantity=%s valid=%llu nonFinite=%llu zero=%llu lt1e-6=%llu lt1e-3=%llu lt1=%llu lt1e3=%llu ge1e3=%llu accountingPass=%u\n",
+				i + 1u, mnee15rbEstimatorQuantityNames[q], valid, nonFinite,
+				bins[mnee15rb::VALUE_ZERO].load(std::memory_order_relaxed),
+				bins[mnee15rb::VALUE_LT_1E_6].load(std::memory_order_relaxed),
+				bins[mnee15rb::VALUE_LT_1E_3].load(std::memory_order_relaxed),
+				bins[mnee15rb::VALUE_LT_1].load(std::memory_order_relaxed),
+				bins[mnee15rb::VALUE_LT_1E3].load(std::memory_order_relaxed),
+				bins[mnee15rb::VALUE_GE_1E3].load(std::memory_order_relaxed),
+				static_cast<unsigned>(contributed == valid + nonFinite));
+		}
+		const auto &correlation = audit.radianceRatioCorrelation;
+		unsigned long long correlationTotal = 0ull;
+		for (const auto &value : correlation)
+			correlationTotal += value.load(std::memory_order_relaxed);
+		fprintf(f, "phase15rb OUTLIER_CORRELATION_SUMMARY vertices=%u radianceLt1_ratioLt1=%llu radianceLt1_ratioLt1e3=%llu radianceLt1_ratioGe1e3=%llu radianceLt1e3_ratioLt1=%llu radianceLt1e3_ratioLt1e3=%llu radianceLt1e3_ratioGe1e3=%llu radianceGe1e3_ratioLt1=%llu radianceGe1e3_ratioLt1e3=%llu radianceGe1e3_ratioGe1e3=%llu accountingPass=%u\n",
+			i + 1u,
+			correlation[MNEE15RB_RADIANCE_LT_1 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1].load(std::memory_order_relaxed),
+			correlation[MNEE15RB_RADIANCE_LT_1 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1E3].load(std::memory_order_relaxed),
+			correlation[MNEE15RB_RADIANCE_LT_1 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_GE_1E3].load(std::memory_order_relaxed),
+			correlation[MNEE15RB_RADIANCE_LT_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1].load(std::memory_order_relaxed),
+			correlation[MNEE15RB_RADIANCE_LT_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1E3].load(std::memory_order_relaxed),
+			correlation[MNEE15RB_RADIANCE_LT_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_GE_1E3].load(std::memory_order_relaxed),
+			correlation[MNEE15RB_RADIANCE_GE_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1].load(std::memory_order_relaxed),
+			correlation[MNEE15RB_RADIANCE_GE_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_LT_1E3].load(std::memory_order_relaxed),
+			correlation[MNEE15RB_RADIANCE_GE_1E3 * MNEE15RB_RATIO_CLASS_COUNT + MNEE15RB_RATIO_GE_1E3].load(std::memory_order_relaxed),
+			static_cast<unsigned>(correlationTotal == contributed));
+		const char *const radianceNames[MNEE15RB_RADIANCE_CLASS_COUNT] = {
+			"lt1", "lt1e3", "ge1e3"
+		};
+		for (unsigned r = 0u; r < MNEE15RB_RADIANCE_CLASS_COUNT; ++r) {
+			unsigned long long count = 0ull;
+			for (unsigned ratio = 0u; ratio < MNEE15RB_RATIO_CLASS_COUNT; ++ratio)
+				count += correlation[r * MNEE15RB_RATIO_CLASS_COUNT + ratio].load(
+					std::memory_order_relaxed);
+			fprintf(f, "phase15rb RADIANCE_ENERGY_SUMMARY vertices=%u class=%s count=%llu sumY=%.17g maxY=%.9g finite=%u\n",
+				i + 1u, radianceNames[r], count,
+				audit.radianceEnergySum[r].load(std::memory_order_relaxed),
+				audit.radianceMaximum[r].load(std::memory_order_relaxed),
+				static_cast<unsigned>(std::isfinite(
+					audit.radianceEnergySum[r].load(std::memory_order_relaxed)) &&
+					std::isfinite(audit.radianceMaximum[r].load(
+						std::memory_order_relaxed))));
+		}
+		const auto &mis = audit.fineMISWeights;
+		unsigned long long misTotal = 0ull;
+		for (const auto &value : mis)
+			misTotal += value.load(std::memory_order_relaxed);
+		fprintf(f, "phase15rb MIS_WEIGHT_FINE_SUMMARY vertices=%u lt0_5=%llu lt0_9=%llu lt0_99=%llu lt0_999=%llu lt0_9999=%llu lt0_99999=%llu lt0_999999=%llu ge0_999999=%llu accountingPass=%u\n",
+			i + 1u, mis[MNEE15RB_MIS_LT_05].load(std::memory_order_relaxed),
+			mis[MNEE15RB_MIS_LT_09].load(std::memory_order_relaxed),
+			mis[MNEE15RB_MIS_LT_099].load(std::memory_order_relaxed),
+			mis[MNEE15RB_MIS_LT_0999].load(std::memory_order_relaxed),
+			mis[MNEE15RB_MIS_LT_09999].load(std::memory_order_relaxed),
+			mis[MNEE15RB_MIS_LT_099999].load(std::memory_order_relaxed),
+			mis[MNEE15RB_MIS_LT_0999999].load(std::memory_order_relaxed),
+			mis[MNEE15RB_MIS_GE_0999999].load(std::memory_order_relaxed),
+			static_cast<unsigned>(misTotal == contributed));
+		const auto &glass = audit.fineGlassTransmission;
+		unsigned long long glassTotal = 0ull;
+		for (const auto &value : glass)
+			glassTotal += value.load(std::memory_order_relaxed);
+		fprintf(f, "phase15rb GLASS_TRANSMISSION_FINE_SUMMARY vertices=%u lt1=%llu lt2=%llu lt4=%llu lt16=%llu lt64=%llu lt256=%llu ge256=%llu accountingPass=%u\n",
+			i + 1u, glass[MNEE15RB_GLASS_LT_1].load(std::memory_order_relaxed),
+			glass[MNEE15RB_GLASS_LT_2].load(std::memory_order_relaxed),
+			glass[MNEE15RB_GLASS_LT_4].load(std::memory_order_relaxed),
+			glass[MNEE15RB_GLASS_LT_16].load(std::memory_order_relaxed),
+			glass[MNEE15RB_GLASS_LT_64].load(std::memory_order_relaxed),
+			glass[MNEE15RB_GLASS_LT_256].load(std::memory_order_relaxed),
+			glass[MNEE15RB_GLASS_GE_256].load(std::memory_order_relaxed),
+			static_cast<unsigned>(glassTotal == contributed));
+	}
+	fprintf(f, "phase15rb SEED_VERTEX_SUMMARY v1=%llu v2=%llu v3=%llu v4=%llu v5=%llu v6=%llu\n",
+		mnee15rb::Count(mnee15rb::CNT_SEED_VERTICES_1),
+		mnee15rb::Count(mnee15rb::CNT_SEED_VERTICES_2),
+		mnee15rb::Count(mnee15rb::CNT_SEED_VERTICES_3),
+		mnee15rb::Count(mnee15rb::CNT_SEED_VERTICES_4),
+		mnee15rb::Count(mnee15rb::CNT_SEED_VERTICES_5),
+		mnee15rb::Count(mnee15rb::CNT_SEED_VERTICES_6));
+	for (unsigned i = 0; i < mnee15rb::MAX_VERTICES; ++i) {
+		const auto runs = mnee15rb::Count(static_cast<mnee15rb::Counter>(
+			mnee15rb::CNT_SEED_VERTICES_1 + i));
+		if (!runs)
+			continue;
+		const auto &entry = mnee15rb::solverVertexCounters[i];
+		const auto converged = entry.converged.load(std::memory_order_relaxed);
+		const auto failure = [&entry](const mnee15rb::Failure reason) {
+			return entry.failures[reason].load(std::memory_order_relaxed);
+		};
+		fprintf(f, "phase15rb SOLVER_VERTEX_SUMMARY vertices=%u solverRuns=%llu converged=%llu failed=%llu constraint=%llu matrix=%llu projection=%llu noProgress=%llu transmission=%llu stepSize=%llu iterationLimit=%llu unknown=%llu\n",
+			i + 1u, runs, converged, runs - converged,
+			failure(mnee15rb::FAIL_CONSTRAINT), failure(mnee15rb::FAIL_MATRIX),
+			failure(mnee15rb::FAIL_PROJECTION), failure(mnee15rb::FAIL_PROGRESS),
+			failure(mnee15rb::FAIL_TRANSMISSION), failure(mnee15rb::FAIL_STEP_SIZE),
+			failure(mnee15rb::FAIL_ITERATIONS), failure(mnee15rb::FAIL_NONE));
+		for (unsigned j = 0; j <= i; ++j) {
+			const auto &counts = mnee15rb::terminalProjectionCounters[i][j];
+			const auto invalidDistance = counts[mnee15rb::PROJECTION_INVALID_DISTANCE].load(std::memory_order_relaxed);
+			const auto rayMiss = counts[mnee15rb::PROJECTION_RAY_MISS].load(std::memory_order_relaxed);
+			const auto missAfterOtherMesh = counts[mnee15rb::PROJECTION_MISS_AFTER_OTHER_MESH].load(std::memory_order_relaxed);
+			const auto vertexSetup = counts[mnee15rb::PROJECTION_VERTEX_SETUP].load(std::memory_order_relaxed);
+			const auto segmentExhausted = counts[mnee15rb::PROJECTION_SEGMENT_EXHAUSTED].load(std::memory_order_relaxed);
+			const auto hitLimit = counts[mnee15rb::PROJECTION_HIT_LIMIT].load(std::memory_order_relaxed);
+			const auto total = invalidDistance + rayMiss + missAfterOtherMesh +
+				vertexSetup + segmentExhausted + hitLimit;
+			if (total)
+				fprintf(f, "phase15rb PROJECTION_FAILURE_SUMMARY vertices=%u interface=%u terminal=%llu invalidDistance=%llu rayMiss=%llu missAfterOtherMesh=%llu vertexSetup=%llu segmentExhausted=%llu hitLimit=%llu\n",
+					i + 1u, j + 1u, total, invalidDistance, rayMiss, missAfterOtherMesh,
+					vertexSetup, segmentExhausted, hitLimit);
+			if (rayMiss) {
+				const auto &plane = mnee15rb::terminalRayMissPlaneCounters[i][j];
+				fprintf(f, "phase15rb RAY_MISS_PLANE_SUMMARY vertices=%u interface=%u terminalRayMiss=%llu notEvaluated=%llu nonFinite=%llu parallel=%llu beforeMint=%llu withinSegment=%llu beyondMaxt=%llu accountingPass=%u\n",
+					i + 1u, j + 1u, rayMiss,
+					plane[mnee15rb::PROJECTION_PLANE_NOT_EVALUATED].load(std::memory_order_relaxed),
+					plane[mnee15rb::PROJECTION_PLANE_NON_FINITE].load(std::memory_order_relaxed),
+					plane[mnee15rb::PROJECTION_PLANE_PARALLEL].load(std::memory_order_relaxed),
+					plane[mnee15rb::PROJECTION_PLANE_BEFORE_MINT].load(std::memory_order_relaxed),
+					plane[mnee15rb::PROJECTION_PLANE_WITHIN_SEGMENT].load(std::memory_order_relaxed),
+					plane[mnee15rb::PROJECTION_PLANE_BEYOND_MAXT].load(std::memory_order_relaxed),
+					static_cast<unsigned>(rayMiss ==
+						plane[mnee15rb::PROJECTION_PLANE_NOT_EVALUATED].load(std::memory_order_relaxed) +
+						plane[mnee15rb::PROJECTION_PLANE_NON_FINITE].load(std::memory_order_relaxed) +
+						plane[mnee15rb::PROJECTION_PLANE_PARALLEL].load(std::memory_order_relaxed) +
+						plane[mnee15rb::PROJECTION_PLANE_BEFORE_MINT].load(std::memory_order_relaxed) +
+						plane[mnee15rb::PROJECTION_PLANE_WITHIN_SEGMENT].load(std::memory_order_relaxed) +
+						plane[mnee15rb::PROJECTION_PLANE_BEYOND_MAXT].load(std::memory_order_relaxed)));
+			}
+		}
+		const auto &transfer = mnee15rb::transferCounters[i];
+		const auto transferOK = transfer.outcomes[mnee15rb::TRANSFER_OK].load(std::memory_order_relaxed);
+		const auto invalidLight = transfer.outcomes[mnee15rb::TRANSFER_INVALID_LIGHT_SURFACE].load(std::memory_order_relaxed);
+		const auto invalidGeometry = transfer.outcomes[mnee15rb::TRANSFER_INVALID_GEOMETRY].load(std::memory_order_relaxed);
+		const auto singularMatrix = transfer.outcomes[mnee15rb::TRANSFER_SINGULAR_MATRIX].load(std::memory_order_relaxed);
+		const auto nonFinite = transfer.outcomes[mnee15rb::TRANSFER_NON_FINITE].load(std::memory_order_relaxed);
+		const auto transferRuns = transferOK + invalidLight + invalidGeometry + singularMatrix + nonFinite;
+		if (transferRuns) {
+			fprintf(f, "phase15rb TRANSFER_SUMMARY vertices=%u runs=%llu valid=%llu invalidLightSurface=%llu invalidGeometry=%llu singularMatrix=%llu nonFinite=%llu accountingPass=%u\n",
+				i + 1u, transferRuns, transferOK, invalidLight, invalidGeometry,
+				singularMatrix, nonFinite, static_cast<unsigned>(transferRuns == converged));
+			const auto printBins = [f, i](const char *quantity,
+					const std::array<std::atomic<unsigned long long>, mnee15rb::VALUE_BIN_COUNT> &bins) {
+				fprintf(f, "phase15rb TRANSFER_VALUE_SUMMARY vertices=%u quantity=%s zero=%llu lt1e-6=%llu lt1e-3=%llu lt1=%llu lt1e3=%llu ge1e3=%llu\n",
+					i + 1u, quantity,
+					bins[mnee15rb::VALUE_ZERO].load(std::memory_order_relaxed),
+					bins[mnee15rb::VALUE_LT_1E_6].load(std::memory_order_relaxed),
+					bins[mnee15rb::VALUE_LT_1E_3].load(std::memory_order_relaxed),
+					bins[mnee15rb::VALUE_LT_1].load(std::memory_order_relaxed),
+					bins[mnee15rb::VALUE_LT_1E3].load(std::memory_order_relaxed),
+					bins[mnee15rb::VALUE_GE_1E3].load(std::memory_order_relaxed));
+			};
+			printBins("dx1DxLight", transfer.dx1DxLight);
+			printBins("dhDx", transfer.dhDx);
+			printBins("rawGeometry", transfer.rawGeometry);
+			fprintf(f, "phase15rb GEOMETRY_CLAMP_SUMMARY vertices=%u valid=%llu aboveClamp2=%llu withinClamp=%llu\n",
+				i + 1u, transferOK,
+				transfer.geometryClamped.load(std::memory_order_relaxed),
+				transferOK - transfer.geometryClamped.load(std::memory_order_relaxed));
+		}
+		const auto &solution = mnee15rb::solutionPathCounters[i];
+		const auto audited = solution.audited.load(std::memory_order_relaxed);
+		if (audited) {
+			const auto lightClear = solution.light[mnee15rb::LIGHT_SEGMENT_CLEAR].load(std::memory_order_relaxed);
+			const auto lightPrematureLastMesh = solution.light[mnee15rb::LIGHT_SEGMENT_PREMATURE_LAST_MESH].load(std::memory_order_relaxed);
+			const auto lightOtherBlocker = solution.light[mnee15rb::LIGHT_SEGMENT_OTHER_BLOCKER].load(std::memory_order_relaxed);
+			const auto lightInvalid = solution.light[mnee15rb::LIGHT_SEGMENT_INVALID].load(std::memory_order_relaxed);
+			fprintf(f, "phase15rb SOLUTION_PATH_SUMMARY vertices=%u audited=%llu geometryComplete=%llu materialComplete=%llu fullyValid=%llu lightClear=%llu lightPrematureLastMesh=%llu lightOtherBlocker=%llu lightInvalid=%llu accountingPass=%u\n",
+				i + 1u, audited,
+				solution.geometryComplete.load(std::memory_order_relaxed),
+				solution.materialComplete.load(std::memory_order_relaxed),
+				solution.fullyValid.load(std::memory_order_relaxed),
+				lightClear, lightPrematureLastMesh, lightOtherBlocker, lightInvalid,
+				static_cast<unsigned>(audited == converged &&
+					audited == lightClear + lightPrematureLastMesh + lightOtherBlocker + lightInvalid));
+			for (unsigned j = 0; j <= i; ++j) {
+				const auto &segment = mnee15rb::solutionSegmentCounters[i][j].outcomes;
+				const auto exact = segment[mnee15rb::SOLUTION_SEGMENT_EXACT_TRIANGLE].load(std::memory_order_relaxed);
+				const auto adjacent = segment[mnee15rb::SOLUTION_SEGMENT_ADJACENT_TRIANGLE].load(std::memory_order_relaxed);
+				const auto premature = segment[mnee15rb::SOLUTION_SEGMENT_PREMATURE_TARGET_MESH].load(std::memory_order_relaxed);
+				const auto other = segment[mnee15rb::SOLUTION_SEGMENT_OTHER_BLOCKER].load(std::memory_order_relaxed);
+				const auto miss = segment[mnee15rb::SOLUTION_SEGMENT_MISS].load(std::memory_order_relaxed);
+				const auto invalid = segment[mnee15rb::SOLUTION_SEGMENT_INVALID].load(std::memory_order_relaxed);
+				fprintf(f, "phase15rb SOLUTION_SEGMENT_SUMMARY vertices=%u segment=%u exactTriangle=%llu adjacentTriangle=%llu prematureTargetMesh=%llu otherBlocker=%llu miss=%llu invalid=%llu accountingPass=%u\n",
+					i + 1u, j + 1u, exact, adjacent, premature, other, miss, invalid,
+					static_cast<unsigned>(audited == exact + adjacent + premature + other + miss + invalid));
+				const auto &material = mnee15rb::materialInterfaceCounters[i][j];
+				const auto materialOK = material.outcomes[mnee15rb::MATERIAL_OK].load(std::memory_order_relaxed);
+				const auto invalidWavelength = material.outcomes[mnee15rb::MATERIAL_INVALID_WAVELENGTH].load(std::memory_order_relaxed);
+				const auto helperRejected = material.outcomes[mnee15rb::MATERIAL_HELPER_REJECTED].load(std::memory_order_relaxed);
+				const auto tir = material.outcomes[mnee15rb::MATERIAL_TIR].load(std::memory_order_relaxed);
+				const auto materialNonFinite = material.outcomes[mnee15rb::MATERIAL_NON_FINITE].load(std::memory_order_relaxed);
+				const auto outOfRange = material.outcomes[mnee15rb::MATERIAL_OUT_OF_RANGE].load(std::memory_order_relaxed);
+				const auto zeroTransmission = material.outcomes[mnee15rb::MATERIAL_ZERO_TRANSMISSION].load(std::memory_order_relaxed);
+				const auto delta1e4 = material.directionDelta[mnee15rb::DIRECTION_DELTA_LE_1E_4].load(std::memory_order_relaxed);
+				const auto delta1e3 = material.directionDelta[mnee15rb::DIRECTION_DELTA_LE_1E_3].load(std::memory_order_relaxed);
+				const auto delta1e2 = material.directionDelta[mnee15rb::DIRECTION_DELTA_LE_1E_2].load(std::memory_order_relaxed);
+				const auto deltaLarge = material.directionDelta[mnee15rb::DIRECTION_DELTA_GT_1E_2].load(std::memory_order_relaxed);
+				fprintf(f, "phase15rb MATERIAL_INTERFACE_SUMMARY vertices=%u interface=%u runs=%llu valid=%llu invalidWavelength=%llu helperRejected=%llu tir=%llu nonFinite=%llu outOfRange=%llu zeroTransmission=%llu directionDeltaLe1e4=%llu directionDeltaLe1e3=%llu directionDeltaLe1e2=%llu directionDeltaGt1e2=%llu accountingPass=%u directionAccountingPass=%u\n",
+					i + 1u, j + 1u, audited, materialOK, invalidWavelength,
+					helperRejected, tir, materialNonFinite, outOfRange, zeroTransmission,
+					delta1e4, delta1e3, delta1e2, deltaLarge,
+					static_cast<unsigned>(audited == materialOK + invalidWavelength +
+						helperRejected + tir + materialNonFinite + outOfRange + zeroTransmission),
+					static_cast<unsigned>(materialOK == delta1e4 + delta1e3 + delta1e2 + deltaLarge));
+			}
+		}
+	}
+	fprintf(f, "phase15rb SOLVER_SUMMARY totalIterations=%llu maxIterations=%u averageIterations=%.9g averageFinalResidual=%.9g threshold=%.9g\n",
+		totalIterations, mnee15rb::maxIterations.load(std::memory_order_relaxed),
+		averageIterations, averageFinalResidual, mnee15rb::SOLVER_THRESHOLD);
+	fprintf(f, "phase15rb FAILURE_SUMMARY noGlass=%llu nonGlassBlocker=%llu vertexOverflow=%llu vertexSetup=%llu constraint=%llu matrix=%llu projection=%llu noProgress=%llu transmission=%llu stepSize=%llu iterationLimit=%llu\n",
+		mnee15rb::Count(mnee15rb::CNT_FAIL_NO_GLASS),
+		mnee15rb::Count(mnee15rb::CNT_FAIL_NON_GLASS_BLOCKER),
+		mnee15rb::Count(mnee15rb::CNT_FAIL_VERTEX_OVERFLOW),
+		mnee15rb::Count(mnee15rb::CNT_FAIL_VERTEX_SETUP),
+		mnee15rb::Count(mnee15rb::CNT_FAIL_CONSTRAINT),
+		mnee15rb::Count(mnee15rb::CNT_FAIL_MATRIX),
+		mnee15rb::Count(mnee15rb::CNT_FAIL_PROJECTION),
+		mnee15rb::Count(mnee15rb::CNT_FAIL_PROGRESS),
+		mnee15rb::Count(mnee15rb::CNT_FAIL_TRANSMISSION),
+		mnee15rb::Count(mnee15rb::CNT_FAIL_STEP_SIZE),
+		mnee15rb::Count(mnee15rb::CNT_FAIL_ITERATIONS));
+	fclose(f);
+}
+// 15rb END
 
 void PathTracer::InitPixelFilterDistribution(const FilterUPtr& pixelFilter) {
 	// Compile sample distribution
@@ -1501,7 +4498,9 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 		const EyePathInfo &pathInfo, const Spectrum &pathThroughput,
 		const BSDF &bsdf, SampleResult *sampleResult,
 		const bool useBSDFEVal, const Spectrum *mlHeroLaneThroughput,
-		const u_int mlHeroLaneCount, const bool mlHeroPacketValid) const {
+		const u_int mlHeroLaneCount, const bool mlHeroPacketValid,
+		const Ray *mneePrimaryCameraRay, const bool mneeAfterDispersionSnapshot,
+		const bool mneeMeshFilmReceiver) const {
 	if (!bsdf.IsDelta()) {
 		// Select the light strategy to use
 		auto& lightStrategy =
@@ -1522,6 +4521,13 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 		);
 
 		if (light) {
+			auto *mneeLight = mlHeroMNEEAvailable15rb && useBSDFEVal &&
+					(hybridBackForwardEnable ? (mlHeroMNEEDiagnostic15rb && mlHeroMNEEHybridAudit15rb) :
+						mlHeroMNEEEye15rb) && !photonGICache &&
+					(light->GetType() == TYPE_SPHERE) ?
+				&mnee15rb::lightCounters[light->GetType()] : nullptr;
+			if (mneeLight)
+				mneeLight->selected.fetch_add(1, std::memory_order_relaxed);
 			Ray shadowRay;
 			float directPdfW;
 			Spectrum lightRadiance = light->Illuminate(
@@ -1530,6 +4536,8 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 			verify (!lightRadiance.IsNaN() && !lightRadiance.IsInf());
 
 			if (!lightRadiance.Black()) {
+				if (mneeLight)
+					mneeLight->illuminated.fetch_add(1, std::memory_order_relaxed);
 				verify (!isnan(directPdfW) && !isinf(directPdfW));
 
 				BSDFEvent event;
@@ -1560,10 +4568,205 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 					Spectrum connectionThroughput;
 					// Create a new PathVolumeInfo for the path to the light source
 					PathVolumeInfo volInfo = pathInfo.volume;
+					// 15rb: preserve the untouched finite-light sample. Scene::Intersect()
+					// shortens shadowRay.maxt at the native blocker.
+					const Ray mneeSeedRay15rb(shadowRay);
+					mnee15rb::ActiveResult mneeActiveResult15rb;
+					MNEE15rbSphereReference mneeSphereEndpoint15rb;
+					bool mneeActiveContribution15rb = false;
 					// Check if the light source is visible
-					if (!scene.Intersect(device, EYE_RAY | SHADOW_RAY, &volInfo, u4, &shadowRay,
+					const bool shadowed15rb = scene.Intersect(device, EYE_RAY | SHADOW_RAY,
+							&volInfo, u4, &shadowRay,
 							&shadowRayHit, &shadowBsdf, &connectionThroughput, nullptr,
-							nullptr, true)) {
+							nullptr, true);
+					// The guarded constant emitter does not use u3 for its sampled position or radiance.
+					if (mneeMeshFilmReceiver && shadowed15rb && shadowBsdf.GetMaterialType() == GLASS &&
+							light->GetType() == TYPE_TRIANGLE && u3 < MNEE_MESH_FILM_SELECTION15rb) {
+						const bool throughGlassReceiver = pathInfo.depth.depth == 2u;
+						auto &meshFilm = mnee15rbMeshFilmCounters[throughGlassReceiver];
+						const Spectrum *filmThroughput = throughGlassReceiver ?
+							mlHeroContinuation15ev.tp : mlHeroLaneThroughput;
+						if (mlHeroMNEEDiagnostic15rb)
+							meshFilm.selected.fetch_add(1, std::memory_order_relaxed);
+						const bool added = AddMNEE15rbMeshFilmSample(device, scene, bsdf,
+							static_cast<const TriangleLight &>(*light), time, u1, u2, lightPickPdf,
+							filmThroughput, mlHeroLaneCount, pathInfo.depth.depth, *sampleResult);
+						if (added && mlHeroMNEEDiagnostic15rb)
+							meshFilm.added.fetch_add(1, std::memory_order_relaxed);
+					}
+					if (shadowed15rb && mlHeroMNEEDiagnostic15rb && mlHeroMNEEEye15rb &&
+							useBSDFEVal && !hybridBackForwardEnable && !photonGICache &&
+							light->GetType() == TYPE_TRIANGLE && shadowBsdf.GetMaterialType() == GLASS) {
+						using Audit = MNEE15rbTriangleEndpointAudit;
+						auto prefixExclusion = Audit::PDF_NOT_TESTED;
+						if (pathInfo.depth.depth != 0u)
+							prefixExclusion = Audit::PDF_INDIRECT;
+						else if (bsdf.GetMaterialType() != MATTE)
+							prefixExclusion = Audit::PDF_NON_MATTE;
+						else if (bsdf.hitPoint.throughShadowTransparency)
+							prefixExclusion = Audit::PDF_TRANSPARENT_PREFIX;
+						else if (maxPathDepth.depth <= 3u || maxPathDepth.diffuseDepth <= 1u ||
+								maxPathDepth.specularDepth <= 2u)
+							prefixExclusion = Audit::PDF_DEPTH_LIMIT;
+						const bool glassRR = mlHeroRRGlassEtaExperiment && mlHeroWavelengthCount > 1;
+						const bool nativeRRInactive = MNEE15rbTwoGlassRRInactive(rrDepth, glassRR);
+						RecordMNEE15rbTriangleEndpoint(device, scene, pathInfo.volume, bsdf,
+							static_cast<const TriangleLight &>(*light), u1, u2, mneeSeedRay15rb,
+							directPdfW, lightPickPdf, prefixExclusion, nativeRRInactive);
+					}
+					if (mneeLight) {
+						mneeLight->tested.fetch_add(1, std::memory_order_relaxed);
+						if (shadowed15rb) {
+							mneeLight->blocked.fetch_add(1, std::memory_order_relaxed);
+							if (shadowBsdf.GetMaterialType() == GLASS)
+								mneeLight->nativeGlass.fetch_add(1, std::memory_order_relaxed);
+							if (std::isfinite(mneeSeedRay15rb.maxt) &&
+									mneeSeedRay15rb.maxt > mneeSeedRay15rb.mint)
+							{
+								const auto &sphereLight = *static_cast<const SphereLight *>(light.get());
+								float centerData[3];
+								sphereLight.GetPreprocessedData(nullptr, centerData, nullptr);
+								const Point center(centerData);
+								const float centerDistanceSquared = (center - bsdf.hitPoint.p).LengthSquared();
+								const float radiusSquared = sphereLight.radius * sphereLight.radius;
+								const float cosThetaMax = sqrtf(luxrays::Max(0.f,
+									1.f - radiusSquared / centerDistanceSquared));
+								auto &counters = mnee15rbSphereEndpointCounters;
+								// Match SphereLight::Illuminate's point approximation. Its
+								// distance-squared weight is not a solid-angle density.
+								if (cosThetaMax > 1.f - DEFAULT_EPSILON_STATIC) {
+									counters.pointApproximation.fetch_add(1ull, std::memory_order_relaxed);
+								} else {
+									auto &sphere = mneeSphereEndpoint15rb;
+									sphere = CheckMNEE15rbSphereEndpoint(mneeSeedRay15rb, center,
+										sphereLight.radius, directPdfW, lightPickPdf);
+									Ray correctedSeedRay(mneeSeedRay15rb);
+									correctedSeedRay.maxt = static_cast<float>(sphere.referenceT);
+									const float correctedPdfA = static_cast<float>(sphere.referenceDirectPdfA);
+									if (sphere.nearHit && std::isfinite(correctedSeedRay.maxt) &&
+											correctedSeedRay.maxt > correctedSeedRay.mint &&
+											std::isfinite(correctedPdfA) && correctedPdfA > 0.f) {
+										const float originalT = mneeSeedRay15rb.maxt;
+										const Vector originalOffset = mneeSeedRay15rb(originalT) - center;
+										const float originalLength = originalOffset.Length();
+										if (std::isfinite(originalLength) && originalLength > mnee15rb::MIN_DISTANCE) {
+											sphere.originalLightCos = fabsf(Dot(originalOffset / originalLength,
+												-mneeSeedRay15rb.d));
+											sphere.originalLightPdfA = (directPdfW * sphere.originalLightCos /
+												(originalT * originalT)) * lightPickPdf;
+											if (sphere.referenceLightPdfA >= 1000. * sphere.originalLightPdfA)
+												counters.pdfRaised1000x.fetch_add(1ull, std::memory_order_relaxed);
+										}
+										counters.corrected.fetch_add(1ull, std::memory_order_relaxed);
+										mneeActiveContribution15rb = mnee15rb::Run(
+											device, scene, pathInfo.volume, bsdf, sphereLight,
+											correctedSeedRay, sphere.normal,
+											static_cast<float>(sphere.referenceCos), correctedPdfA,
+											true, GetMLHeroWaveLengthAt(0u), u3, directPdfW,
+											lightPickPdf, lightRadiance,
+											(mlHeroMNEEDiagnostic15rb && pathInfo.depth.depth == 0 &&
+												!bsdf.IsShadowCatcher()) ?
+												maxPathDepth.depth : 0u,
+											&mneeActiveResult15rb, mnee15rbCurrentFilmRegion ?
+												&mnee15rbCurrentFilmRegion->noProgressAudit : nullptr,
+											mneePrimaryCameraRay);
+										if (auto *region = mnee15rbCurrentFilmRegion) {
+											region->solverAttempts.fetch_add(1, std::memory_order_relaxed);
+											if (mneeActiveResult15rb.solverConverged)
+												region->converged.fetch_add(1, std::memory_order_relaxed);
+											if (mneeActiveResult15rb.solverNoProgress)
+												region->noProgress.fetch_add(1, std::memory_order_relaxed);
+										}
+									} else {
+										counters.rejected.fetch_add(1ull, std::memory_order_relaxed);
+									}
+								}
+							}
+							else
+								mneeLight->invalidSegment.fetch_add(1, std::memory_order_relaxed);
+						}
+					}
+					if (shadowed15rb && mneeActiveContribution15rb &&
+							!bsdf.IsShadowCatcher()) {
+						if (mlHeroMNEEDiagnostic15rb)
+							RecordMNEE15rbLTSupport(mneeActiveResult15rb, pathInfo, bsdf, maxPathDepth.depth);
+						if (hybridBackForwardEnable) {
+							mnee15rbCoverage[mneeActiveResult15rb.vertexCount - 1].hybridEyeCandidates.fetch_add(
+								1ull, std::memory_order_relaxed);
+						} else {
+							if (mlHeroMNEEDiagnostic15rb) {
+								RecordMNEE15rbEyeCoverage(mneeActiveResult15rb.vertexCount, pathInfo);
+								RecordMNEE15rbEstimatorAudit(mneeActiveResult15rb, mneeSphereEndpoint15rb);
+								if (sampleResult->firstPathVertex && bsdf.GetMaterialType() == MATTE)
+									RecordMNEE15rbGlassColorProbe(mneeActiveResult15rb);
+							}
+							Spectrum spectralFilm;
+							unsigned tintedInterfaces = 0;
+							const auto spectralOutcome = EvaluateMNEE15rbSpectralFilm(mneeActiveResult15rb,
+								bsdf, pathInfo, sampleResult->firstPathVertex, mneeAfterDispersionSnapshot,
+								pathThroughput, lightRadiance, spectralFilm, tintedInterfaces, mlHeroMNEEDiagnostic15rb);
+							const bool spectralApplied = spectralOutcome == MNEE_SPECTRAL_APPLIED;
+							const auto pathClass = pathInfo.depth.depth < 4u ? MNEE_SPLIT_DEPTH2_REFLECTION :
+								(mlHeroContinuation15ev.collapsed ? MNEE_SPLIT_DEEP_COLLAPSED : MNEE_SPLIT_DEEP_PACKET);
+							if (spectralApplied) {
+								sampleResult->AddDirectLight(light->GetID(), mneeActiveResult15rb.receiverEvent,
+									Spectrum(1.f), spectralFilm, 1.f);
+								// A later snapshot will already contain any contribution made
+								// before it. Only register CIE additions made after the snapshot.
+								if (mneeAfterDispersionSnapshot) {
+									const unsigned group = light->GetID();
+									auto *probe = ClaimMNEE15rbSplitProbe(group, pathClass);
+									const auto &cie = mlHeroContinuation15ev.cieRadiance;
+									const Spectrum cieBefore = probe && group < cie.size() ? cie[group] : Spectrum();
+									MLHeroPathContinuationRecord15ev(light->GetID(), spectralFilm);
+									if (probe) {
+										++probe->contributions;
+										probe->mneeRgb += spectralFilm;
+										for (unsigned c = 0; c < 3; ++c) {
+											const double inserted = static_cast<double>(cie[group].c[c]) - cieBefore.c[c];
+											probe->maxCieInsertError = std::max(probe->maxCieInsertError,
+												std::abs(inserted - spectralFilm.c[c]));
+										}
+									}
+								}
+							} else {
+								sampleResult->AddDirectLight(light->GetID(), mneeActiveResult15rb.receiverEvent,
+									pathThroughput, mneeActiveResult15rb.incomingRadiance, 1.f);
+							}
+							if (auto *region = mnee15rbCurrentFilmRegion) {
+								region->contributed.fetch_add(1, std::memory_order_relaxed);
+								region->spectralOutcomes[spectralOutcome].fetch_add(1, std::memory_order_relaxed);
+								const Spectrum legacy = pathThroughput * mneeActiveResult15rb.incomingRadiance;
+								const float legacyY = legacy.Y();
+								const float filmY = spectralApplied ? spectralFilm.Y() : legacyY;
+								AtomicAddMNEE15rb(region->mneeY, filmY);
+								if (spectralOutcome == MNEE_SPECTRAL_INDIRECT)
+									RecordMNEE15rbIndirectPrefix(*region, pathInfo, bsdf, mneeActiveResult15rb,
+										mlHeroLaneThroughput, mlHeroLaneCount, mlHeroPacketValid, legacyY);
+								if (spectralApplied) {
+									if (tintedInterfaces)
+										region->tintedGlassApplied.fetch_add(1, std::memory_order_relaxed);
+									if (pathClass == MNEE_SPLIT_DEEP_PACKET) {
+										region->indirectDeepPacketReflect.fetch_add(1, std::memory_order_relaxed);
+									} else if (pathClass == MNEE_SPLIT_DEEP_COLLAPSED) {
+										auto &counter = (pathInfo.lastBSDFEvent & TRANSMIT) ?
+											region->indirectDeepCollapsedTransmit : region->indirectDeepCollapsedReflect;
+										counter.fetch_add(1, std::memory_order_relaxed);
+									} else if (!sampleResult->firstPathVertex) {
+										auto &counter = mneeAfterDispersionSnapshot ?
+											region->indirectReflectionAfterSnapshot : region->indirectReflectionBeforeSnapshot;
+										counter.fetch_add(1, std::memory_order_relaxed);
+									}
+									auto &band = region->pairedBands[MNEE15rbSpectralBandIndex(GetMLHeroWaveLengthAt(0u))];
+									band.samples.fetch_add(1, std::memory_order_relaxed);
+									AtomicAddMNEE15rb(band.rgbY, legacyY);
+									AtomicAddMNEE15rb(band.spectralY, filmY);
+								}
+							}
+							return ILLUMINATED;
+						}
+					}
+					if (!shadowed15rb) {
 						// Add the light contribution only if it is not a shadow catcher
 						// (because, if the light is visible, the material will be
 						// transparent in the case of a shadow catcher).
@@ -1773,12 +4976,13 @@ bool PathTracer::CheckDirectHitVisibilityFlags(LightSourceConstRef lightSource, 
 	return false;
 }
 
-void PathTracer::DirectHitFiniteLight(SceneConstRef scene,
+void PathTracer::DirectHitFiniteLight(IntersectionDevice *device, SceneConstRef scene,
 		const EyePathInfo &pathInfo,
 		const Spectrum &pathThroughput, const Ray &ray,
 		const float distance, const BSDF &bsdf,
 		SampleResult *sampleResult, const Spectrum *mlHeroLaneThroughput,
-		const u_int mlHeroLaneCount, const bool mlHeroPacketValid) const {
+		const u_int mlHeroLaneCount, const bool mlHeroPacketValid,
+		const MNEE15rbNativeMeshPrefix *nativeMeshPrefix) const {
 
 	auto lightSource = bsdf.GetLightSource();
 
@@ -1828,6 +5032,19 @@ void PathTracer::DirectHitFiniteLight(SceneConstRef scene,
 		} else
 			weight = 1.f;
 
+        if (nativeMeshPrefix && nativeMeshPrefix->filmEligible &&
+                lightSource->GetType() == TYPE_TRIANGLE && (pathInfo.lastBSDFEvent & SPECULAR) &&
+                mlHeroContinuation15ev.active && mlHeroContinuation15ev.valid &&
+                !mlHeroContinuation15ev.collapsed && mlHeroContinuation15ev.count == mlHeroLaneCount) {
+            auto &meshFilm = mnee15rbMeshFilmCounters[nativeMeshPrefix->receiverDepth == 2u];
+            if (mlHeroMNEEDiagnostic15rb)
+                meshFilm.nativeEligible.fetch_add(1, std::memory_order_relaxed);
+            weight = MNEE15rbNativeMeshFilmWeight(device, scene, *nativeMeshPrefix, bsdf,
+                static_cast<const TriangleLight &>(*lightSource));
+            if (weight < 1.f && mlHeroMNEEDiagnostic15rb)
+                meshFilm.nativeWeighted.fetch_add(1, std::memory_order_relaxed);
+        }
+
         const Spectrum classicContribution15ev = pathThroughput * (weight * emittedRadiance);
         Spectrum continuationContribution15ev;
         const bool useContinuation15ev = MLHeroPathContinuationEndpoint15ev("FINITE", pathInfo.depth.depth,
@@ -1856,10 +5073,14 @@ void PathTracer::DirectHitFiniteLight(SceneConstRef scene,
             sampleResult->AddEmission(bsdf.GetLightID(), Spectrum(1.f), packetContribution15ev);
         else
             sampleResult->AddEmission(bsdf.GetLightID(), pathThroughput, weight * emittedRadiance);
+        const Spectrum &contribution = useContinuation15ev ? continuationContribution15ev :
+            (usePacketContribution15ev ? packetContribution15ev : classicContribution15ev);
+        if (mlHeroMNEEDiagnostic15rb && nativeMeshPrefix && nativeMeshPrefix->receiverDepth == 0u &&
+                lightSource->GetType() == TYPE_TRIANGLE)
+            RecordMNEE15rbNativeMeshHit(device, scene, *nativeMeshPrefix, bsdf,
+                static_cast<const TriangleLight &>(*lightSource), directPdfA, *sampleResult, contribution);
 // 15fh BEGIN diagnostic-only
-        MLHeroRecord15fh(MLHeroHitBucket15fh(pathInfo.depth.depth),
-            useContinuation15ev?continuationContribution15ev:
-                (usePacketContribution15ev?packetContribution15ev:classicContribution15ev),
+        MLHeroRecord15fh(MLHeroHitBucket15fh(pathInfo.depth.depth), contribution,
             useContinuation15ev||usePacketContribution15ev,pathInfo.depth.depth);
 // 15fh END
 
@@ -1961,6 +5182,19 @@ void PathTracer::GenerateEyeRay(CameraConstRef camera, FilmConstRef film, Ray &e
 	assert (sampleResult.pixelX <= subRegion[1]);
 	assert (sampleResult.pixelY >= subRegion[2]);
 	assert (sampleResult.pixelY <= subRegion[3]);
+	mnee15rbCurrentFilmRegion = nullptr;
+	mnee15rbCurrentSplitProbes.fill(nullptr);
+	if (mlHeroMNEEDiagnostic15rb && mlHeroMNEEEye15rb && !hybridBackForwardEnable && !photonGICache) {
+		const double x = (sampleResult.pixelX + .5) / film.GetWidth();
+		const double y = (sampleResult.pixelY + .5) / film.GetHeight();
+		for (auto &region : mnee15rbFilmRegions) {
+			if (x >= region.minX && x < region.maxX && y >= region.minY && y < region.maxY) {
+				mnee15rbCurrentFilmRegion = &region;
+				region.cameraSamples.fetch_add(1, std::memory_order_relaxed);
+				break;
+			}
+		}
+	}
 
 	const float uSubPixelX = filmX - sampleResult.pixelX;
 	const float uSubPixelY = filmY - sampleResult.pixelY;
@@ -1991,9 +5225,13 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		vector<SampleResult> &sampleResults) const {
 	mlHeroContinuation15ev = MLHeroPathContinuation15ev();
     mlHeroHybridPrevious15pw=MLHeroHybridPrevious15pw();
-    const bool spectralRR15fz=mlHeroRRCPUPath15fz && !hybridBackForwardEnable &&
-        mlHeroEnabled && mlHeroWavelengthCount>1 &&
-        (mlHeroRRGlassEtaExperiment || mlHeroRRMaterialExperiment);
+    // 15qk: the existing Camera / Eye Paths switch follows the selected engine.
+    // Hybrid enables only ideal-Glass eye RR; Material and RoughGlass stay off.
+    const bool hybridEyeGlassRR15qk=mlHeroRRCPUPath15fz && hybridBackForwardEnable &&
+        mlHeroRRGlassEtaExperiment && mlHeroEnabled && mlHeroWavelengthCount>1;
+    const bool spectralRR15fz=mlHeroRRCPUPath15fz && mlHeroEnabled &&
+        mlHeroWavelengthCount>1 && ((!hybridBackForwardEnable &&
+        (mlHeroRRGlassEtaExperiment || mlHeroRRMaterialExperiment)) || hybridEyeGlassRR15qk);
     const bool eyeHybridAudit15pv=mlHeroState15fh.enabled && mlHeroRRCPUPath15fz &&
         hybridBackForwardEnable && mlHeroEnabled && mlHeroWavelengthCount>1;
     bool etaValid15fz=true;
@@ -2001,7 +5239,7 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 // 15fg BEGIN
     mlHeroPathComp15fg=mlHeroGenericReflectanceCompensation;
     mlHeroPathDiag15fg=mlHeroDiagnostics15fg;
-    mlHeroPathRoughConsistencyEnabled15gf=mlHeroDiagnostics15fg && mlHeroPathHeavyDiagnostics15gf.load(std::memory_order_relaxed);
+    mlHeroPathRoughConsistencyEnabled15gf=mlHeroPathHeavyDiagnostics15gf.load(std::memory_order_relaxed);
     mlHeroPathNativeSample15fg=false;
 // 15fg END
 
@@ -2034,6 +5272,18 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 	// neutral. Only radiance added after that event is HERO-colored.
 	bool mlDispersionSnapshotTaken = false;
 	std::vector<Spectrum> mlRadianceBeforeDispersion;
+	const bool trackNativeMesh = (mlHeroMNEEDiagnostic15rb || mlHeroMNEEMeshFilm15rb) && mlHeroMNEEEye15rb &&
+		!hybridBackForwardEnable && !photonGICache;
+	MNEE15rbNativeMeshPrefix nativeMeshPrefix;
+	const bool glassRR = mlHeroRRGlassEtaExperiment && mlHeroWavelengthCount > 1;
+	nativeMeshPrefix.rrInactive = MNEE15rbTwoGlassRRInactive(rrDepth, glassRR);
+	const bool meshFilmCameraEnabled = mlHeroMNEEMeshFilm15rb && trackNativeMesh &&
+		nativeMeshPrefix.rrInactive && maxPathDepth.depth > 3u && maxPathDepth.diffuseDepth > 1u &&
+		maxPathDepth.specularDepth > 2u && mlHeroLaneCount15ev > 1u;
+	bool cameraGlassPrefix = meshFilmCameraEnabled && maxPathDepth.depth > 5u &&
+		maxPathDepth.specularDepth > 4u && MNEE15rbTwoGlassRRInactive(rrDepth, glassRR, 2u);
+	unsigned cameraGlassMesh = 0u;
+	Normal cameraGlassEntryNormal;
 
 	BSDF bsdf;
 	for (;;) {
@@ -2043,11 +5293,19 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		RayHit eyeRayHit;
 		Spectrum connectionThroughput;
 		const float passThrough = sampler.GetSample(sampleOffset);
+		const float originalMinT = eyeRay.mint;
 		const bool hit = scene.Intersect(device,
 				EYE_RAY | (sampleResult.firstPathVertex ? CAMERA_RAY : INDIRECT_RAY),
 				&pathInfo.volume, passThrough,
 				&eyeRay, &eyeRayHit, &bsdf, &connectionThroughput,
 				&pathThroughput, &sampleResult);
+		const bool cleanNativeMeshSegment = trackNativeMesh && hit &&
+			eyeRay.mint == originalMinT && connectionThroughput == Spectrum(1.f) &&
+			!bsdf.IsVolume() && !pathInfo.volume.HasCurrentVolume() && pathInfo.volume.GetListSize() == 0u;
+		if (!cleanNativeMeshSegment) {
+			nativeMeshPrefix.valid = false;
+			cameraGlassPrefix = false;
+		}
 		pathThroughput *= connectionThroughput;
 		MLHeroPathContinuationConnection15ev(connectionThroughput, pathInfo.depth.depth);
 		if (mlHeroPacketTransportValid15ev) {
@@ -2136,8 +5394,11 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		//----------------------------------------------------------------------
 
 		if (bsdf.IsLightSource() && checkDirectLightHit) {
-			DirectHitFiniteLight(scene, pathInfo, pathThroughput,
-					eyeRay, eyeRayHit.t, bsdf, &sampleResult, mlHeroLaneThroughput15ev, mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev);
+			DirectHitFiniteLight(device, scene, pathInfo, pathThroughput,
+					eyeRay, eyeRayHit.t, bsdf, &sampleResult, mlHeroLaneThroughput15ev,
+					mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev,
+					nativeMeshPrefix.valid && pathInfo.depth.depth == nativeMeshPrefix.receiverDepth + 3u ?
+						&nativeMeshPrefix : nullptr);
 		}
 
 		//----------------------------------------------------------------------
@@ -2224,6 +5485,13 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
                 mlHeroLaneThroughput15ev, pathInfo.depth.depth);
 		float lightU0, lightU1;
 		sampler.GetSample2D(sampleOffset + 2u, &lightU0, &lightU1);
+		const bool meshFilmPrimary = sampleResult.firstPathVertex && mlHeroPacketTransportValid15ev &&
+			MLHeroPathIsScalarSpectrum15ev(pathThroughput, 0.f);
+		const bool meshFilmThroughGlass = cameraGlassPrefix && pathInfo.depth.depth == 2u &&
+			mlHeroContinuation15ev.active && mlHeroContinuation15ev.valid &&
+			!mlHeroContinuation15ev.collapsed && mlHeroContinuation15ev.count == mlHeroLaneCount15ev;
+		const bool meshFilmReceiver = meshFilmCameraEnabled && cleanNativeMeshSegment &&
+			(meshFilmPrimary || meshFilmThroughGlass) && MNEE15rbMeshFilmMatte(bsdf);
 		const DirectLightResult directLightResult = DirectLightSampling(
 				device, scene,
 				eyeRay.time,
@@ -2234,7 +5502,10 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				sampler.GetSample(sampleOffset + 5),
 				pathInfo, 
 				pathThroughput, bsdf, &sampleResult, true,
-				mlHeroLaneThroughput15ev, mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev);
+				mlHeroLaneThroughput15ev, mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev,
+				(sampleResult.firstPathVertex && bsdf.GetMaterialType() == MATTE &&
+					!bsdf.hitPoint.throughShadowTransparency) ? &eyeRay : nullptr,
+				mlDispersionSnapshotTaken, meshFilmReceiver);
 
 		if (sampleResult.lastPathVertex)
 			break;
@@ -2362,10 +5633,13 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
         const bool materialScope15fz=bsdf.GetMaterialType()==MATTE ||
             bsdf.GetMaterialType()==METAL2 || bsdf.GetMaterialType()==GLOSSY2;
         const bool nativeRR15fz=pathInfo.UseRR(rrDepth);
-        const bool glassRR15fz=spectralRR15fz && mlHeroRRGlassEtaExperiment &&
+        const bool glassRR15fz=spectralRR15fz &&
+            ((!hybridBackForwardEnable && mlHeroRRGlassEtaExperiment) || hybridEyeGlassRR15qk) &&
             idealGlass15fz && pathInfo.depth.depth>=rrDepth;
+        const bool materialRR15fz=spectralRR15fz && !hybridBackForwardEnable &&
+            nativeRR15fz && mlHeroRRMaterialExperiment && materialScope15fz;
         const bool deferRR15fz=spectralRR15fz && mlHeroPathNativeSample15fg &&
-            (glassRR15fz || (nativeRR15fz && mlHeroRRMaterialExperiment && materialScope15fz));
+            (glassRR15fz || materialRR15fz);
 
 		// Russian Roulette
 
@@ -2618,6 +5892,47 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		pathThroughput *= bsdfSample;
 		verify (!pathThroughput.IsNaN() && !pathThroughput.IsInf());
 
+		const unsigned meshDepth = pathInfo.depth.depth;
+		if (cameraGlassPrefix && meshDepth <= 2u) {
+			const bool entering = meshDepth == 1u;
+			const auto &hitPoint = bsdf.hitPoint;
+			cameraGlassPrefix = mlHeroPathNativeSample15fg && rrProb == 1.f &&
+				bsdf.GetMaterialType() == GLASS && bsdfEvent == (SPECULAR | TRANSMIT) &&
+				hitPoint.intoObject == entering &&
+				(entering || (eyeRayHit.meshIndex == cameraGlassMesh &&
+					Dot(hitPoint.geometryN, cameraGlassEntryNormal) <= -1.f + 1e-5f)) &&
+				MNEE15rbMeshFilmGlass(static_cast<const GlassMaterial &>(bsdf.GetSceneObject().GetMaterial()),
+					hitPoint);
+			if (cameraGlassPrefix && entering) {
+				cameraGlassMesh = eyeRayHit.meshIndex;
+				cameraGlassEntryNormal = hitPoint.geometryN;
+			}
+		}
+		if (cleanNativeMeshSegment && (meshDepth == 1u || (meshDepth == 3u && meshFilmReceiver)) &&
+				mlHeroPathNativeSample15fg && bsdf.GetMaterialType() == MATTE &&
+				!bsdf.IsShadowCatcher() && bsdfEvent == (DIFFUSE | REFLECT)) {
+			nativeMeshPrefix.valid = true;
+			nativeMeshPrefix.filmEligible = meshFilmReceiver;
+			nativeMeshPrefix.receiverDepth = meshDepth - 1u;
+			nativeMeshPrefix.receiverRay = eyeRay;
+			nativeMeshPrefix.receiverHit = eyeRayHit;
+			nativeMeshPrefix.receiver = bsdf.hitPoint.p;
+			nativeMeshPrefix.receiverSamplingNormal =
+				bsdf.hitPoint.intoObject ? bsdf.hitPoint.shadeN : -bsdf.hitPoint.shadeN;
+			nativeMeshPrefix.receiverPdfW = bsdfPdfW;
+			nativeMeshPrefix.receiverRR = rrProb;
+			nativeMeshPrefix.receiverPassThrough = bsdf.hitPoint.passThroughEvent;
+		} else if (nativeMeshPrefix.valid) {
+			const unsigned depth = meshDepth - nativeMeshPrefix.receiverDepth;
+			nativeMeshPrefix.valid = depth >= 2u && depth <= 3u && mlHeroPathNativeSample15fg &&
+				bsdf.GetMaterialType() == GLASS && bsdfEvent == (SPECULAR | TRANSMIT) &&
+				bsdf.hitPoint.intoObject == (depth == 2u) &&
+				(depth == 2u || eyeRayHit.meshIndex == nativeMeshPrefix.glass[0].hit.meshIndex);
+			if (nativeMeshPrefix.valid)
+				nativeMeshPrefix.glass[depth - 2u] = {
+					eyeRay, eyeRayHit, bsdf.hitPoint.geometryN, bsdf.hitPoint.passThroughEvent, bsdfPdfW, rrProb};
+		}
+
 		// This is valid for irradiance AOV only if it is not a SPECULAR material and
 		// first path vertex. Set or update sampleResult.irradiancePathThroughput
 		if (sampleResult.firstPathVertex) {
@@ -2640,8 +5955,14 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		for (u_int i = 0; i < sampleResult.radiance.Size(); ++i) {
 			const Spectrum cie15ev = (i < mlHeroContinuation15ev.cieRadiance.size()) ?
                 mlHeroContinuation15ev.cieRadiance[i] : Spectrum();
-            sampleResult.radiance[i] = MLHeroPathContinuationSplit15ev(
-                mlRadianceBeforeDispersion[i], sampleResult.radiance[i], cie15ev, mlDispersionColor);
+            const Spectrum total = sampleResult.radiance[i];
+            const Spectrum finalRgb = MLHeroPathContinuationSplit15ev(
+                mlRadianceBeforeDispersion[i], total, cie15ev, mlDispersionColor);
+            sampleResult.radiance[i] = finalRgb;
+            for (auto *probe : mnee15rbCurrentSplitProbes)
+                if (probe && probe->lightGroup == i)
+                    FinishMNEE15rbSplitProbe(*probe, mlRadianceBeforeDispersion[i], total,
+                        cie15ev, mlDispersionColor, finalRgb);
 		}
 	}
 
@@ -2682,7 +6003,7 @@ void PathTracer::RenderEyeSample(
 	vector<SampleResult> &sampleResults
 ) const {
 	ResetEyeSampleResults(sampleResults);
-	SetMLHeroEnabled(mlHeroEnabled);
+	::SetMLHeroEnabled(mlHeroEnabled);
 	mlHeroRoughGlassFresnelImportance = mlHeroRoughGlassFresnelImportanceConfig;
 	const unsigned long long mlHeroPathSampleOrdinal15ev =
 		mlHeroPathEyeSamples15ev.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
@@ -2760,7 +6081,7 @@ void PathTracer::RenderEyeSample(
 				mlWaveLength = Lerp(mlU, 380.f, 780.f);
 
 			if (lane == 0u)
-				SetMLDispersionWaveLength(mlWaveLength, mlSampleWeight);
+				::SetMLDispersionWaveLength(mlWaveLength, mlSampleWeight);
 			else
 				SetMLHeroWaveLengthAt(lane, mlWaveLength, mlSampleWeight);
 		}
@@ -2910,7 +6231,7 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 		Sampler& sampler, vector<SampleResult> &sampleResults,
 		const ConnectToEyeCallBackType &ConnectToEyeCallBack) const {
 	sampleResults.clear();
-	SetMLHeroEnabled(mlHeroEnabled);
+	::SetMLHeroEnabled(mlHeroEnabled);
 	mlHeroRoughGlassFresnelImportance = mlHeroRoughGlassFresnelImportanceConfig;
 	MLHeroLightBegin15pq();
 	MLHeroPathLightRRBegin15pt();
@@ -2923,13 +6244,13 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 		if (mlHeroSamplingMode == 3) {
 			float mlSampleWeight;
 			const float mlWaveLength = MLHeroSampling3Sample(mlLightU, &mlSampleWeight);
-			SetMLDispersionWaveLength(mlWaveLength, mlSampleWeight);
+			::SetMLDispersionWaveLength(mlWaveLength, mlSampleWeight);
 		} else if (mlHeroSamplingMode == 2) {
 			float mlSampleWeight;
 			const float mlWaveLength = MLHeroSampling2Sample(mlLightU, &mlSampleWeight);
-			SetMLDispersionWaveLength(mlWaveLength, mlSampleWeight);
+			::SetMLDispersionWaveLength(mlWaveLength, mlSampleWeight);
 		} else
-			SetMLDispersionWaveLength(Lerp(mlLightU, 380.f, 780.f));
+			::SetMLDispersionWaveLength(Lerp(mlLightU, 380.f, 780.f));
 	}
 
 	Spectrum lightPathFlux;
@@ -2960,15 +6281,24 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 				nextEventRay, lightEmitPdfW);
 		MLHeroLightEmission15pq(lightPathFlux, lightEmitPdfW);
 
-		if (lightPathFlux.Black()) {
+		const float launchPdf = lightEmitPdfW * lightPickPdf;
+		if (lightPathFlux.Black() || lightPathFlux.IsNaN() || lightPathFlux.IsInf() ||
+				!(lightEmitPdfW > 0.f) || !(lightPickPdf > 0.f) ||
+				!(launchPdf > 0.f) || !std::isfinite(launchPdf)) {
 			MLHeroLightFinish15pq(sampleResults);
 			return;
 		}
 
-		lightPathFlux /= lightEmitPdfW * lightPickPdf;
-		assert (!lightPathFlux.IsNaN() && !lightPathFlux.IsInf());
+		lightPathFlux /= launchPdf;
+		if (lightPathFlux.IsNaN() || lightPathFlux.IsInf()) {
+			MLHeroLightFinish15pq(sampleResults);
+			return;
+		}
 
 		LightPathInfo pathInfo;
+		bool trackGlassPrefix = mlHeroMNEEDiagnostic15rb && hybridBackForwardEnable &&
+			!ConnectToEyeCallBack && light->GetType() == TYPE_SPHERE;
+		unsigned glassTransmissions = 0;
 
 		/*
 		// Sample a point on the camera lens
@@ -3031,6 +6361,9 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 						*light, bsdf, lightPathFlux, pathInfo, sampleResults);
 			}
 			MLHeroLightConnect15pq(pathInfo.depth.depth, sampleResultCountBefore, sampleResults.size());
+			if (trackGlassPrefix)
+				RecordMNEE15rbLightCoverage(glassTransmissions, bsdf,
+					sampleResults.size() > sampleResultCountBefore);
 
 			if (pathInfo.depth.depth == maxPathDepth.depth - 1) {
 				MLHeroLightDepthStop15pq();
@@ -3061,6 +6394,14 @@ void PathTracer::RenderLightSample(IntersectionDevice *device,
 			const bool transmit15ps=(bsdfEvent & TRANSMIT)!=0;
 			const bool idealGlass15ps=bsdf.GetMaterialType()==GLASS &&
 				(bsdfEvent & SPECULAR)!=0;
+			// Classify only the sampled BSDF vertices. This is coverage
+			// evidence, not an equivalence test of the two estimators.
+			if (trackGlassPrefix) {
+				trackGlassPrefix = !bsdf.IsVolume() && idealGlass15ps && transmit15ps &&
+					!(bsdfEvent & REFLECT) && glassTransmissions < mnee15rb::MAX_VERTICES;
+				if (trackGlassPrefix)
+					++glassTransmissions;
+			}
 			bool etaHelperValid15ps=false;
 			double eta2_15ps=1.;
 			if(transmit15ps&&idealGlass15ps) {
@@ -3307,9 +6648,22 @@ void PathTracer::ParseOptions(
 
 // 15fg BEGIN
     mlHeroGenericReflectanceCompensation=cfg.Get(defaultProps.Get("path.mlhero.genericreflectancecompensation")).Get<bool>();
-    mlHeroDiagnostics15fg=cfg.Get(defaultProps.Get("path.mlhero.diagnostics")).Get<bool>() &&
+    const bool diagnosticsEnabled = cfg.Get(defaultProps.Get("path.mlhero.diagnostics")).Get<bool>();
+    mlHeroDiagnostics15fg=diagnosticsEnabled &&
         cfg.Get(defaultProps.Get("path.mlhero.currentdiagnostics")).Get<bool>();
-    mlHeroPathHeavyDiagnostics15gf.store(cfg.Get(defaultProps.Get("path.mlhero.heavydiagnostics")).Get<bool>(), std::memory_order_relaxed);
+    mlHeroPathHeavyDiagnostics15gf.store(diagnosticsEnabled &&
+        cfg.Get(defaultProps.Get("path.mlhero.heavydiagnostics")).Get<bool>(), std::memory_order_relaxed);
+	// The prototype availability property also predates the separate Eye switch.
+	mlHeroMNEEAvailable15rb = mlHeroEnabled && mlHeroRRCPUPath15fz &&
+		cfg.Get(defaultProps.Get("path.mlhero.mnee.diagnostic15rb.enable")).Get<bool>();
+	mlHeroMNEEDiagnostic15rb = diagnosticsEnabled && mlHeroMNEEAvailable15rb;
+	mlHeroMNEEHybridAudit15rb = cfg.Get(
+		defaultProps.Get("path.mlhero.mnee.hybridaudit.enable")).Get<bool>();
+	mlHeroMNEEEye15rb = cfg.Get(defaultProps.Get("path.mlhero.mnee.eye.enable")).Get<bool>();
+	const char *meshFilmOverride = std::getenv("MLHERO_MESH_MIS_EXPERIMENT");
+	mlHeroMNEEMeshFilm15rb = mlHeroMNEEAvailable15rb && mlHeroMNEEEye15rb &&
+		((meshFilmOverride && std::string_view(meshFilmOverride) == "1") ||
+			cfg.Get(defaultProps.Get("path.mlhero.mnee.meshmis.enable")).Get<bool>());
 // 15fg END
 	MLHeroPathResetDiagnostics15ev(mlHeroEnabled, mlHeroSamplingMode, mlHeroWavelengthCount, mlHeroQuarterCycling,
         mlHeroGenericReflectanceCompensation,mlHeroDiagnostics15fg,
@@ -3400,6 +6754,10 @@ PropertiesUPtr PathTracer::ToProperties(const Properties &cfg) {
             cfg.Get(GetDefaultProps()->Get("path.mlhero.diagnostics")) <<
             cfg.Get(GetDefaultProps()->Get("path.mlhero.currentdiagnostics")) <<
             cfg.Get(GetDefaultProps()->Get("path.mlhero.heavydiagnostics")) <<
+			cfg.Get(GetDefaultProps()->Get("path.mlhero.mnee.diagnostic15rb.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.mlhero.mnee.hybridaudit.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.mlhero.mnee.eye.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.mlhero.mnee.meshmis.enable")) <<
 // 15fg END
 
 			cfg.Get(GetDefaultProps()->Get("path.hybridbackforward.enable")) <<
@@ -3435,6 +6793,10 @@ PropertiesUPtr PathTracer::GetDefaultProps() {
             Property("path.mlhero.diagnostics")(false) <<
             Property("path.mlhero.currentdiagnostics")(true) <<
             Property("path.mlhero.heavydiagnostics")(false) <<
+			Property("path.mlhero.mnee.diagnostic15rb.enable")(true) <<
+			Property("path.mlhero.mnee.hybridaudit.enable")(false) <<
+			Property("path.mlhero.mnee.eye.enable")(true) <<
+			Property("path.mlhero.mnee.meshmis.enable")(false) <<
 // 15fg END
 
 			Property("path.hybridbackforward.enable")(false) <<

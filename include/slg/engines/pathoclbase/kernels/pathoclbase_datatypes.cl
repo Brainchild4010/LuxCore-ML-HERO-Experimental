@@ -157,5 +157,14 @@ typedef struct {
 
 typedef struct {
 	unsigned int sampleCount;
+	// Diagnostic build: group 0 glass, 1 rough glass, 2 other. Counters
+	// belong to one GPU task, so no cross-thread atomics are needed.
+	unsigned int rrVisited[3];
+	unsigned int rrSpecular[3];
+	unsigned int rrActive[3];
+	unsigned int rrKilled[3];
+	unsigned int rrProbabilitySum[3]; // sum of floor(1024 * probability)
+	unsigned int rrInvalid[3];
+	unsigned int rrMaxDepth[3];
 } GPUTaskStats;
 // vim: autoindent noexpandtab tabstop=4 shiftwidth=4
