@@ -1,0 +1,52 @@
+--- a/properties/config.py
++++ b/properties/config.py
+@@ -544,6 +544,16 @@
+         description="Sample refractive caustics with HERO on CPU PATH without Hybrid Light Tracing or PhotonGI",
+     )
+
++    ml_hero_mnee_mis: BoolProperty(
++        name="MNEE MIS",
++        default=False,
++        description=(
++            "Enable experimental MNEE light contributions with multiple importance sampling "
++            "on CPU PATH. Currently supports emissive meshes. This affects the rendered image "
++            "even when diagnostic logging is disabled"
++        ),
++    )
++
+     ml_hero_mnee_hybrid_audit: BoolProperty(
+         name="Hybrid MNEE Audit",
+         default=False,
+--- a/export/config.py
++++ b/export/config.py
+@@ -92,6 +92,11 @@
+         definitions["path.mlhero.enable"] = config.ml_hero_enable
+         definitions["path.mlhero.mnee.eye.enable"] = bool(
+             luxcore_engine == "PATHCPU" and config.ml_hero_enable and config.ml_hero_mnee_eye
++        )
++        definitions["path.mlhero.mnee.meshmis.enable"] = bool(
++            definitions["path.mlhero.mnee.eye.enable"]
++            and not definitions.get("path.hybridbackforward.enable", False)
++            and config.ml_hero_mnee_mis
+         )
+         definitions["path.mlhero.mnee.hybridaudit.enable"] = bool(
+             luxcore_engine == "PATHCPU"
+--- a/ui/render/config.py
++++ b/ui/render/config.py
+@@ -126,6 +126,16 @@
+         col.prop(config, "ml_hero_legacy_diagnostics", text="Legacy Diagnostics")
+         col.prop(config, "ml_hero_heavy_diagnostics", text="Heavy Diagnostics")
+
++        row = layout.row()
++        row.enabled = (
++            config.engine == "PATH"
++            and config.device == "CPU"
++            and config.ml_hero_enable
++            and config.ml_hero_mnee_eye
++            and not config.path.hybridbackforward_enable
++        )
++        row.prop(config, "ml_hero_mnee_mis")
++
+         info = layout.box()
+         info.label(text="Current: lightweight active research checks", icon="INFO")
+         info.label(text="Legacy: older diagnostics kept for regression", icon="INFO")
