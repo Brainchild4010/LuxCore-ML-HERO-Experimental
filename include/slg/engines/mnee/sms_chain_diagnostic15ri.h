@@ -13,6 +13,9 @@
 // 15rl BEGIN regional replay include
 #include "slg/engines/mnee/sms_region_diagnostic15rl.h"
 // 15rl END regional replay include
+// 15rt BEGIN fixed-endpoint spectral comparison include
+#include "slg/engines/mnee/sms_dispersion_diagnostic15rt.h"
+// 15rt END fixed-endpoint spectral comparison include
 
 // 15ri BEGIN exact-length SMS transmission probe
 namespace slg::sms15ri {
@@ -54,6 +57,7 @@ struct Probe {
 	// 15rl BEGIN regional replay state
 	sms15rl::Comparison regionReplay;
 	// 15rl END regional replay state
+	sms15rt::DispersionAudit dispersion;
 	std::vector<Interface> exampleInterfaces;
 	float exampleWavelength = 0.f, exampleResidual = 0.f, exampleGeometry = 0.f, exampleTransmission = 0.f;
 
@@ -69,6 +73,7 @@ struct Probe {
 				&solverFailed, &solved, &invalidPath, &transferFailed, &valid})
 			counter->store(0u, std::memory_order_relaxed);
 		exampleInterfaces.clear();
+		dispersion = {};
 		// 15rk BEGIN replay reset
 		replay = {};
 		// 15rk END replay reset
@@ -184,6 +189,9 @@ struct Probe {
 			for (const auto &vertex : vertices)
 				exampleInterfaces.push_back({vertex.meshIndex, vertex.triangleIndex,
 					vertex.materialHitPoint.intoObject});
+			// 15rt BEGIN compare alternate wavelengths at the same endpoints
+			dispersion.Run(device, scene, volume, receiver, endpoint, lightNormal, seed, vertices);
+			// 15rt END compare alternate wavelengths at the same endpoints
 			// 15rk BEGIN run replay for the first validated four-slab path
 			if (length == 8u)
 				replay.Run(device, scene, volume, receiver, endpoint, light.meshIndex,
@@ -226,6 +234,7 @@ struct Probe {
 		if (length == 8u)
 			regionReplay.Log(file);
 		// 15rl END regional replay log
+		dispersion.Log(file);
 		if (exampleInterfaces.empty())
 			return;
 		fprintf(file, "phase15ri SMS_CHAIN_SAMPLE wavelengthNm=%.9g residual=%.9g geometry=%.9g transmissionY=%.9g\n",

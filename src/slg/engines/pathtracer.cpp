@@ -44,12 +44,19 @@
 #include "luxrays/core/color/spds/data/rgbD65_MLHERO_380_780.h"
 #include "slg/lights/light.h"
 #include "slg/lights/spherelight.h"
+#include "slg/materials/glossy2.h"
+
+#include <span>
 #include "slg/materials/matte.h"
 #include "slg/usings.h"
 #include "slg/engines/pathtracer.h"
 #include "slg/engines/mnee/mnee_diagnostic15rb.h"
 // 15ri BEGIN exact-length SMS probe header
 #include "slg/engines/mnee/sms_chain_diagnostic15ri.h"
+// 15ro BEGIN SMS/PATH balance audit include
+#include "slg/engines/mnee/sms_balance_diagnostic15ro.h"
+// 15ro END SMS/PATH balance audit include
+#include "slg/engines/mnee/sms_combined15rq.h"
 // 15ri END exact-length SMS probe header
 #include "slg/engines/caches/photongi/photongicache.h"
 #include "slg/samplers/metropolis.h"
@@ -81,6 +88,15 @@ bool GetMLHeroPacketFallbackUsed();
 using namespace std;
 using namespace luxrays;
 using namespace slg;
+
+// 15sc BEGIN carry matched HDRI path data into infinite-light MIS
+struct slg::SMS15scEnvironmentMis {
+	const BSDF *receiver = nullptr;
+	double nativePdfW = 0.;
+	unsigned cameraInterfaces = 0u, lightInterfaces = 0u;
+	bool dispersiveMatte = false, cameraCollapsed = false, glossy2 = false;
+};
+// 15sc END carry matched HDRI path data into infinite-light MIS
 
 // 15fl: restrict paired endpoint reconstruction to ordinary flat area emitters.
 static unsigned MLHeroTerminalLightGuard15fl(LightSourceConstRef light,const float time) {
@@ -2900,6 +2916,697 @@ static bool AddMNEE15rbMeshFilmSample(IntersectionDevice *device, SceneConstRef 
 	return true;
 }
 
+// 15rn BEGIN isolated SMS film contribution for four flat clear slabs
+using SMS15rnChain = std::array<mnee15rb::Vertex, 8u>;
+static constexpr float SMS15rnSelectionProbability = .125f;
+
+static bool SMS15ruSupportedGlass(const GlassMaterial &glass, const HitPoint &hitPoint) {
+	const auto film = glass.GetFilmThickness();
+	return MNEE15rbMeshFilmGlass(glass, hitPoint, true) && (!film || film->GetFloatValue(hitPoint) <= 0.f);
+}
+
+static bool FindSMS15rnPath(IntersectionDevice *device, SceneConstRef scene, const BSDF &receiver,
+		const PathVolumeInfo &volume, const unsigned endpointMesh, const Point &endpoint,
+		const Ray &seed, const float wavelength, std::span<mnee15rb::Vertex> &vertices, Spectrum &transmission,
+		double *nativeEventProduct = nullptr, const bool variableLength = false) {
+	const Point &origin = receiver.hitPoint.p;
+	mnee15rb::Result result;
+	if (!mnee15rb::BuildSeed(device, scene, volume, seed, wavelength, vertices.data(),
+			&result, vertices.size(), endpointMesh) || result.vertexCount % 2u != 0u ||
+			(!variableLength && result.vertexCount != vertices.size()))
+		return false;
+	vertices = vertices.first(result.vertexCount);
+	for (unsigned i = 0u; i < vertices.size(); i += 2u) {
+		const auto &enter = vertices[i];
+		const auto &exit = vertices[i + 1u];
+		if (!enter.materialHitPoint.intoObject || exit.materialHitPoint.intoObject ||
+				enter.meshIndex != exit.meshIndex || enter.glassMaterial != exit.glassMaterial ||
+				Dot(enter.ng, vertices.front().ng) < 1.f - 1e-5f ||
+				Dot(enter.ng, exit.ng) > -1.f + 1e-5f ||
+				!SMS15ruSupportedGlass(*enter.glassMaterial, enter.materialHitPoint) ||
+				!SMS15ruSupportedGlass(*exit.glassMaterial, exit.materialHitPoint))
+			return false;
+	}
+	return mnee15rb::NewtonSolve(device, scene, volume, receiver, endpoint, seed.time, vertices.data(),
+			&result, wavelength, nullptr, 1e-5f, false, nullptr, true) &&
+		mnee15rb::AuditSolutionPath(device, vertices.size(), vertices.data(), origin, endpoint,
+			wavelength, seed.time, &transmission, nullptr, false, nativeEventProduct);
+}
+
+static bool SameSMS15rnPath(const std::span<const mnee15rb::Vertex> reference,
+		const std::span<const mnee15rb::Vertex> replay, const float tolerance) {
+	return std::equal(reference.begin(), reference.end(), replay.begin(), replay.end(), [&](const auto &a, const auto &b) {
+		return a.meshIndex == b.meshIndex &&
+			a.materialHitPoint.intoObject == b.materialHitPoint.intoObject &&
+			Dot(a.ng, b.ng) > 1.f - 1e-5f && Distance(a.p, b.p) <= tolerance;
+	});
+}
+
+// 15rs BEGIN transport the camera-side spectral packet to the SMS receiver
+static bool SMS15rsValidCameraLanes(const Spectrum *throughput, const unsigned lanes) {
+	return lanes > 0u && lanes <= 8u && std::all_of(throughput, throughput + lanes, [](const Spectrum &lane) {
+		return !lane.IsNaN() && !lane.IsInf() && !lane.IsNeg() &&
+			MLHeroPathIsScalarSpectrum15ev(lane, 0.f);
+	});
+}
+// 15rs END transport the camera-side spectral packet to the SMS receiver
+
+// 15ru BEGIN spectral support shared by the SMS and native PATH proposals
+static bool SMS15ruDispersive(const std::span<const mnee15rb::Vertex> vertices) {
+	return std::any_of(vertices.begin(), vertices.end(), [](const mnee15rb::Vertex &vertex) {
+		return vertex.glassMaterial->HasMLHeroDispersion(vertex.materialHitPoint);
+	});
+}
+
+static bool SMS15ruMatteFactors(const BSDF &receiver, const Spectrum &response,
+		const unsigned lanes, std::array<float, 8> &factors) {
+	if (MLHeroPathIsScalarSpectrum15ev(response, 0.f)) {
+		std::fill_n(factors.begin(), lanes, response.c[0]);
+		return true;
+	}
+	const Spectrum kd = receiver.Albedo();
+	for (unsigned i = 0u; i < lanes; ++i) {
+		if (!MLHeroPathMatteLaneMultiplier15ev(kd, response, GetMLHeroWaveLengthAt(i), &factors[i]))
+			return false;
+	}
+	return true;
+}
+// 15ru END spectral support shared by the SMS and native PATH proposals
+
+// 15sa BEGIN HDRI sampling through clear, plane-parallel slabs
+// 15sb BEGIN HDRI chain lengths from two to eight interfaces
+struct SMS15sbEnvironmentCounters {
+	std::atomic<unsigned long long> added{0u}, nativeWeighted{0u};
+};
+
+static std::array<SMS15sbEnvironmentCounters, 4> sms15sbEnvironmentCounters;
+
+// 15sc BEGIN count contributions by camera-side and light-side chain length
+static std::array<std::array<SMS15sbEnvironmentCounters, 4>, 4> sms15scCameraCounters;
+// 15sc END count contributions by camera-side and light-side chain length
+// 15sb END HDRI chain lengths from two to eight interfaces
+
+// 15sd BEGIN diagnostics for dispersive HDRI paths on colored Matte
+static std::array<SMS15sbEnvironmentCounters, 2> sms15sdSpectralCounters;
+static constexpr unsigned long long SMS15sdPairBudget = 64u;
+static std::atomic<unsigned long long> sms15sdRemaining{0u}, sms15sdCompared{0u};
+static std::atomic<double> sms15sdTransportError{0.}, sms15sdEventMassError{0.};
+// 15sd END diagnostics for dispersive HDRI paths on colored Matte
+
+// 15se BEGIN HDRI Glossy2 with a spectral base and achromatic coating
+static std::array<SMS15sbEnvironmentCounters, 2> sms15seGlossy2Counters;
+static std::atomic<double> sms15seReceiverPdfError{0.};
+
+static bool SMS15seGlossy2Receiver(const BSDF &receiver) {
+	if (receiver.GetMaterialType() != GLOSSY2 || receiver.IsShadowCatcher() ||
+			receiver.hitPoint.throughShadowTransparency || !receiver.hitPoint.intoObject ||
+			receiver.hitPoint.interiorVolume || receiver.hitPoint.exteriorVolume)
+		return false;
+	const auto &glossy = static_cast<const Glossy2Material &>(receiver.GetSceneObject().GetMaterial());
+	const auto &hit = receiver.hitPoint;
+	return MNEE15rbMeshFilmOpaque(glossy, hit) &&
+		MNEE15rbConstantTexture(glossy.GetKd()) && MNEE15rbConstantTexture(glossy.GetKs()) &&
+		MNEE15rbConstantTexture(glossy.GetKa()) && MNEE15rbConstantTexture(glossy.GetDepth()) &&
+		MNEE15rbConstantTexture(glossy.GetNu()) && MNEE15rbConstantTexture(glossy.GetNv()) &&
+		MNEE15rbConstantTexture(glossy.GetIndex()) &&
+		MLHeroPathIsScalarSpectrum15ev(glossy.GetKs()->GetSpectrumValue(hit), 0.f) &&
+		MLHeroPathIsScalarSpectrum15ev(glossy.GetKa()->GetSpectrumValue(hit), 0.f) &&
+		!receiver.Albedo().Black();
+}
+
+static bool SMS15seEnvironmentFactors(const BSDF &receiver, const Vector &direction,
+		const BSDFEvent event, const Spectrum &response, const unsigned lanes, std::array<float, 8> &factors) {
+	if (response.Black())
+		return false;
+	if (receiver.GetMaterialType() == MATTE)
+		return event == (DIFFUSE | REFLECT) && SMS15ruMatteFactors(receiver, response, lanes, factors);
+	if (event != (GLOSSY | REFLECT))
+		return false;
+	// Evaluate returns f*cos. The shared Glossy2 helper takes a unit PDF
+	// here, whereas PATH's sampled continuation supplies the mixture PDF.
+	for (unsigned i = 0u; i < lanes; ++i) {
+		if (!MLHeroPathGlossy2LaneMultiplier15ev(receiver, direction, 1.f, event,
+				response, GetMLHeroWaveLengthAt(i), &factors[i]))
+			return false;
+	}
+	return true;
+}
+// 15se END HDRI Glossy2 with a spectral base and achromatic coating
+
+static bool SMS15sbTraceEnvironmentSlabs(IntersectionDevice *device, SceneConstRef scene,
+		const BSDF &receiver, const Vector &direction, const float time,
+		std::span<mnee15rb::Vertex> &vertices, Spectrum &transmission, double &eventMass) {
+	struct SpectralScope {
+		SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
+		~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
+	} spectralScope;
+	PathVolumeInfo volume;
+	const float wavelength = GetMLHeroWaveLengthAt(0u);
+	const float infinite = std::numeric_limits<float>::infinity();
+	Ray ray(receiver.GetRayOrigin(direction), direction, 0.f, infinite, time);
+	RayHit hit;
+	unsigned vertexCount = 0u;
+	while (device->TraceRay(&ray, &hit)) {
+		if (vertexCount + 2u > vertices.size())
+			return false;
+		const BSDF entry(false, false, scene, ray, hit, .5f, &volume);
+		auto &front = vertices[vertexCount];
+		if (!entry.hitPoint.intoObject || entry.GetSceneObject().GetExtMesh().GetBevelRadius() > 0.f ||
+				!mnee15rb::SetupVertex(entry, hit.meshIndex, wavelength, &front) ||
+				!SMS15ruSupportedGlass(*front.glassMaterial, front.materialHitPoint))
+			return false;
+
+		// Each complete pair restores the original direction. Only the ray
+		// origin changes, so the endpoint solid-angle Jacobian is one.
+		const float cosIn = -Dot(direction, front.ng);
+		const Vector tangent = (direction + cosIn * front.ng) / front.eta;
+		const float cosSquared = 1.f - tangent.LengthSquared();
+		if (!(cosIn > DEFAULT_COS_EPSILON_STATIC) || !(cosSquared > 0.f))
+			return false;
+		const Vector inside = Normalize(tangent - sqrtf(cosSquared) * front.ng);
+		volume.Update(static_cast<BSDFEvent>(SPECULAR | TRANSMIT), entry);
+		ray = Ray(entry.GetRayOrigin(inside), inside, 0.f, infinite, time);
+		if (!device->TraceRay(&ray, &hit) || hit.meshIndex != front.meshIndex)
+			return false;
+		const BSDF exit(false, false, scene, ray, hit, .5f, &volume);
+		auto &back = vertices[vertexCount + 1u];
+		if (exit.hitPoint.intoObject || !mnee15rb::SetupVertex(exit, hit.meshIndex, wavelength, &back) ||
+				back.glassMaterial != front.glassMaterial || (front.ng + back.ng).LengthSquared() > 1e-10f ||
+				!SMS15ruSupportedGlass(*back.glassMaterial, back.materialHitPoint))
+			return false;
+
+		volume.Update(static_cast<BSDFEvent>(SPECULAR | TRANSMIT), exit);
+		ray = Ray(exit.GetRayOrigin(direction), direction, 0.f, infinite, time);
+		vertexCount += 2u;
+	}
+	if (!vertexCount)
+		return false;
+	vertices = vertices.first(vertexCount);
+
+	transmission = Spectrum(1.f);
+	eventMass = 1.;
+	const Point endpoint = vertices.back().p + direction;
+	for (unsigned i = 0u; i < vertices.size(); ++i) {
+		Spectrum factor;
+		float delta;
+		mnee15rb::GlassInterfaceAudit audit;
+		if (mnee15rb::AuditMaterialInterface(vertices.size(), i, vertices.data(),
+				receiver.hitPoint.p, endpoint, wavelength, &factor, &delta, &audit) != mnee15rb::MATERIAL_OK ||
+				!(delta <= mnee15rb::SOLVER_THRESHOLD) || !MLHeroPathIsScalarSpectrum15ev(factor, 0.f))
+			return false;
+		transmission *= factor;
+		eventMass *= audit.nativeEventMass;
+	}
+	return true;
+}
+
+static void SMS15saAddEnvironment(IntersectionDevice *device, SceneConstRef scene,
+		const BSDF &receiver, const LightSource &light, const float lightPickPdf, const float time,
+		const float u0, const float u1, const Spectrum *cameraThroughput, const unsigned lanes,
+		SampleResult &sample, const bool diagnostics, const unsigned vertexBudget,
+		const unsigned cameraInterfaces, const bool afterDispersionSnapshot) {
+	if (!light.IsVisibleIndirectSpecular())
+		return;
+	Ray proposal;
+	float environmentPdfW;
+	const Spectrum emission = light.Illuminate(scene, receiver, time, u0, u1, .5f, proposal, environmentPdfW);
+	if (emission.Black() || !(environmentPdfW > 0.f) || !std::isfinite(environmentPdfW))
+		return;
+	SMS15rnChain storage;
+	std::span<mnee15rb::Vertex> slab(storage.data(), vertexBudget);
+	Spectrum transmission;
+	double eventMass;
+	if (!SMS15sbTraceEnvironmentSlabs(device, scene, receiver, proposal.d, time, slab, transmission, eventMass))
+		return;
+
+	BSDFEvent event;
+	float receiverPdfW;
+	const Spectrum response = receiver.Evaluate(proposal.d, &event, &receiverPdfW);
+	// 15sd BEGIN keep one wavelength for dispersive geometry and film
+	const bool lightDispersive = SMS15ruDispersive(slab);
+	const unsigned activeLanes = lightDispersive ? 1u : lanes;
+	std::array<float, 8> receiverFactors;
+	if (!SMS15seEnvironmentFactors(receiver, proposal.d, event, response, activeLanes, receiverFactors))
+		return;
+	const double smsPdfW = static_cast<double>(environmentPdfW) * lightPickPdf * SMS15rnSelectionProbability;
+	const double nativePdfW = receiverPdfW * eventMass;
+	const double factor = transmission.c[0] * MNEE15rbPowerWeight(smsPdfW, nativePdfW) / smsPdfW;
+	float values[8]{};
+	for (unsigned i = 0u; i < activeLanes; ++i)
+		values[i] = cameraThroughput[i].c[0] * receiverFactors[i] * factor *
+			MLHeroPathRGBIllumSample15ev(emission, GetMLHeroWaveLengthAt(i));
+	const auto rgb = MLHeroPathReconstructEndpoint15ev(activeLanes, values, true);
+	// 15sd END keep one wavelength for dispersive geometry and film
+	if (!rgb.IsNaN() && !rgb.IsInf()) {
+		sample.AddDirectLight(light.GetID(), event, Spectrum(1.f), rgb, 1.f);
+		// 15sd BEGIN preserve CIE radiance after a camera-side collapse
+		if (afterDispersionSnapshot)
+			MLHeroPathContinuationRecord15ev(light.GetID(), rgb);
+		if (diagnostics && receiver.GetMaterialType() == MATTE && (lightDispersive || afterDispersionSnapshot) &&
+				!MLHeroPathIsScalarSpectrum15ev(response, 0.f))
+			sms15sdSpectralCounters[afterDispersionSnapshot].added.fetch_add(1u, std::memory_order_relaxed);
+		// 15sd END preserve CIE radiance after a camera-side collapse
+		if (diagnostics) {
+			if (receiver.GetMaterialType() == GLOSSY2)
+				sms15seGlossy2Counters[afterDispersionSnapshot].added.fetch_add(1u, std::memory_order_relaxed);
+			const auto lightIndex = slab.size() / 2u - 1u;
+			sms15sbEnvironmentCounters[lightIndex].added.fetch_add(1u, std::memory_order_relaxed);
+			if (cameraInterfaces)
+				sms15scCameraCounters[cameraInterfaces / 2u - 1u][lightIndex].added.fetch_add(1u, std::memory_order_relaxed);
+		}
+	}
+}
+// 15sa END HDRI sampling through clear, plane-parallel slabs
+
+static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene,
+		const BSDF &receiver, const PathVolumeInfo &volume, const float time,
+		const float lightU, const float u0, const float u1, const float seedU,
+		const float selectU, const Spectrum *cameraThroughput, const unsigned lanes,
+		SampleResult &sample, const bool auditNativePdf, const bool combined = false,
+		const bool recordCombined = false, const unsigned receiverDepth = 0u,
+		const bool afterDispersionSnapshot = false, const unsigned vertexBudget = 8u,
+		const bool allowFixedEight = true, const bool allowShortSphere = false,
+		const unsigned meshVertexBudget = 8u, const bool allowShortMesh = false) {
+	if (selectU >= SMS15rnSelectionProbability || !SMS15rsValidCameraLanes(cameraThroughput, lanes))
+		return;
+	const bool matteReceiver = MNEE15rbMeshFilmMatte(receiver);
+	if (!matteReceiver && !(combined && SMS15seGlossy2Receiver(receiver)))
+		return;
+
+	const Point origin = receiver.hitPoint.p;
+	const Normal landingNormal = receiver.hitPoint.intoObject ? receiver.hitPoint.shadeN : -receiver.hitPoint.shadeN;
+	float lightPickPdf;
+	const auto source = scene.GetLightSources().GetIlluminateLightStrategy().SampleLights(
+		scene, lightU, origin, landingNormal, false, &lightPickPdf);
+	if (!source || !(lightPickPdf > 0.f))
+		return;
+
+	// 15rv BEGIN sample the analytic emitter in its own measure
+	const auto type = source->GetType();
+	// 15sa BEGIN dispatch the directional HDRI proposal
+	if (type == TYPE_IL) {
+		if (combined && meshVertexBudget >= 2u)
+			SMS15saAddEnvironment(device, scene, receiver, *source, lightPickPdf, time,
+				u0, u1, cameraThroughput, lanes, sample, recordCombined, meshVertexBudget,
+				receiverDepth, afterDispersionSnapshot);
+		return;
+	}
+	// 15sa END dispatch the directional HDRI proposal
+	if (!matteReceiver)
+		return;
+	const auto *triangle = type == slg::TYPE_TRIANGLE ? static_cast<const TriangleLight *>(source.get()) : nullptr;
+	const bool point = type == TYPE_POINT, sphere = type == TYPE_SPHERE;
+	const bool variableLength = combined && (point || (sphere && allowShortSphere) || (triangle && allowShortMesh));
+	const unsigned vertexCapacity = variableLength ? (triangle ? meshVertexBudget : vertexBudget) : 8u;
+	if (vertexCapacity < 2u || (!variableLength && !allowFixedEight))
+		return;
+	Transform transform;
+	Point endpoint;
+	Normal normal;
+	float b1 = 0.f, b2 = 0.f, endpointPdf = 0.f;
+	Spectrum emission;
+	unsigned endpointMesh = std::numeric_limits<unsigned>::max();
+	if (triangle) {
+		const auto &material = triangle->sceneObject->GetMaterial();
+		if (!triangle->IsDirectLightSamplingEnabled() || !triangle->IsVisibleIndirectSpecular() ||
+				material.GetEmissionFunc() || !MNEE15rbConstantTexture(material.GetEmitTexture()))
+			return;
+		const auto &mesh = triangle->sceneObject->GetExtMesh();
+		mesh.GetLocal2World(time, transform);
+		float b0;
+		mesh.Sample(transform, triangle->triangleIndex, u0, u1, &endpoint, &b0, &b1, &b2);
+		normal = mesh.GetGeometryNormal(transform, triangle->triangleIndex);
+		endpointMesh = triangle->meshIndex;
+	} else if (point || sphere) {
+		if (sphere && !(static_cast<const SphereLight &>(*source).radius > 0.f))
+			return;
+		// At the center of the cosine disk the emitted value is the sphere
+		// radiance. PointLight::Emit returns intensity and a unit discrete PDF.
+		Ray emitted;
+		float emissionPdfW;
+		emission = source->Emit(scene, time, u0, u1, .5f, .5f, .5f, emitted, emissionPdfW, &endpointPdf);
+		endpoint = emitted.o;
+		if (sphere)
+			normal = Normal(emitted.d);
+	} else
+		return;
+	// 15rv END sample the analytic emitter in its own measure
+	const Vector delta = endpoint - origin;
+	const float distance = delta.Length();
+	if (!(distance > mnee15rb::MIN_DISTANCE))
+		return;
+	const Vector direct = delta / distance;
+	const Point rayOrigin = receiver.GetRayOrigin(direct);
+	const Frame frame(direct);
+
+	struct SpectralScope {
+		SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
+		~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
+	} spectralScope;
+	const float wavelength = GetMLHeroWaveLengthAt(0u);
+
+	// Endpoints and the wavelength are fixed across the first seed and its retries.
+	std::seed_seq seed{static_cast<unsigned>(seedU * 16777216.f), sample.pixelX, sample.pixelY};
+	std::mt19937 seeds(seed);
+	SMS15rnChain vertexStorage;
+	std::span<mnee15rb::Vertex> vertices(vertexStorage.data(), vertexCapacity);
+	Spectrum transmission;
+	double nativeEventProduct = 0.;
+	const bool compareBalance = triangle && auditNativePdf && sms15ro::audit.Available();
+	const Ray seedRay = sms15rk::DrawSeed(seeds, frame, rayOrigin, 0.f, distance, time);
+	if (!FindSMS15rnPath(device, scene, receiver, volume, endpointMesh, endpoint, seedRay,
+			wavelength, vertices, transmission, triangle && (compareBalance || combined) ? &nativeEventProduct : nullptr, variableLength) ||
+			!MLHeroPathIsScalarSpectrum15ev(transmission, 0.f) || transmission.Black())
+		return;
+
+	const Vector toGlass = Normalize(vertices.back().p - endpoint);
+	if (triangle) {
+		const auto &material = triangle->sceneObject->GetMaterial();
+		if (Dot(normal, toGlass) <= material.GetEmittedCosThetaMax() + DEFAULT_COS_EPSILON_STATIC)
+			return;
+		HitPoint lightHit{};
+		lightHit.localToWorld = transform;
+		lightHit.Init(false, false, scene, endpointMesh, triangle->triangleIndex, endpoint, toGlass, b1, b2, .5f);
+		if (!MNEE15rbMeshFilmOpaque(material, lightHit))
+			return;
+		emission = triangle->GetRadiance(lightHit, &endpointPdf);
+	} else if (point) {
+		// Evaluate the transfer per unit area perpendicular to the final segment.
+		// This is the Jacobian for the point intensity's directional delta.
+		normal = Normal(toGlass);
+	} else if (Dot(normal, toGlass) <= 0.f)
+		return;
+	if (emission.Black() || !(endpointPdf > 0.f))
+		return;
+
+	BSDFEvent event;
+	float receiverPdfW;
+	const Spectrum response = receiver.Evaluate(Normalize(vertices.front().p - origin), &event, &receiverPdfW);
+	const bool dispersive = SMS15ruDispersive(vertices);
+	const unsigned activeLanes = dispersive ? 1u : lanes;
+	std::array<float, 8> matteFactors;
+	if (event != (DIFFUSE | REFLECT) || response.Black() ||
+			!SMS15ruMatteFactors(receiver, response, activeLanes, matteFactors))
+		return;
+	float dx1DxLight, dhDx, geometry;
+	if (mnee15rb::ComputeTransferDiagnostics(vertices.size(), vertices.data(), origin, endpoint, Vector(normal),
+			true, &dx1DxLight, &dhDx, &geometry) != mnee15rb::TRANSFER_OK || !(geometry > 0.f))
+		return;
+
+	SMS15rnChain replayStorage;
+	const float positionTolerance = 1e-4f * distance;
+	std::mt19937 roulette(seeds());
+	const auto matchesPath = [&](std::mt19937 &rng) {
+		Spectrum unused;
+		std::span<mnee15rb::Vertex> repeated(replayStorage.data(), vertexCapacity);
+		const Ray retry = sms15rk::DrawSeed(rng, frame, rayOrigin, 0.f, distance, time);
+		return FindSMS15rnPath(device, scene, receiver, volume, endpointMesh, endpoint, retry,
+				wavelength, repeated, unused, nullptr, variableLength) && SameSMS15rnPath(vertices, repeated, positionTolerance);
+	};
+	const double smsBasePdf = static_cast<double>(lightPickPdf) * endpointPdf * SMS15rnSelectionProbability;
+	// 15ro BEGIN compare normalized SMS/PATH weights without affecting the film
+	if (compareBalance && receiverPdfW >= 0.f && std::isfinite(receiverPdfW) &&
+			nativeEventProduct >= 0. && std::isfinite(nativeEventProduct))
+		sms15ro::audit.Run(receiverPdfW * nativeEventProduct * geometry, smsBasePdf, matchesPath);
+	// 15ro END compare normalized SMS/PATH weights without affecting the film
+	if (!(smsBasePdf > 0.) || !std::isfinite(smsBasePdf))
+		return;
+	const double nativePdfA = receiverPdfW * nativeEventProduct * geometry;
+	double inversePdfA;
+	// 15rq BEGIN balance through the bounded race
+	// Analytic lights are absent from native PATH surface hits, so SMS owns their paths.
+	if (triangle && combined && nativePdfA > 0. && std::isfinite(nativePdfA)) {
+		const auto race = sms15rq::SampleRace(nativePdfA, smsBasePdf,
+			[&]() { return matchesPath(seeds); }, roulette);
+		inversePdfA = race.trials / (nativePdfA + smsBasePdf);
+		if (recordCombined && race.winner == sms15rq::EXHAUSTED)
+			sms15rq::counters.smsExhausted.fetch_add(1u, std::memory_order_relaxed);
+	} else
+		inversePdfA = sms15rm::SampleRetryWeight([&]() { return matchesPath(seeds); }, roulette).weight / smsBasePdf;
+	// 15rq END balance through the bounded race
+	// 15ru BEGIN dispersive geometry and film use the same HERO wavelength
+	const double factor = transmission.c[0] * geometry * inversePdfA;
+	float values[8]{};
+	for (unsigned i = 0; i < activeLanes; ++i)
+		values[i] = cameraThroughput[i].c[0] * matteFactors[i] * factor *
+			MLHeroPathRGBIllumSample15ev(emission, GetMLHeroWaveLengthAt(i));
+	const auto rgb = MLHeroPathReconstructEndpoint15ev(activeLanes, values, true);
+	// 15ru END dispersive geometry and film use the same HERO wavelength
+	if (!rgb.IsNaN() && !rgb.IsInf()) {
+		sample.AddDirectLight(source->GetID(), DIFFUSE | REFLECT, Spectrum(1.f), rgb, 1.f);
+		// 15ru BEGIN preserve CIE radiance after a camera-side spectral collapse
+		if (afterDispersionSnapshot)
+			MLHeroPathContinuationRecord15ev(source->GetID(), rgb);
+		if (recordCombined && dispersive && !MLHeroPathIsScalarSpectrum15ev(response, 0.f))
+			sms15rq::spectralCounters[afterDispersionSnapshot].smsAdded.fetch_add(1u, std::memory_order_relaxed);
+		// 15ru END preserve CIE radiance after a camera-side spectral collapse
+		if (recordCombined) {
+			// 15rv BEGIN analytic contributions to the PATH film
+			if (point || sphere)
+				sms15rq::analyticAdded[sphere].fetch_add(1u, std::memory_order_relaxed);
+			if (point || sphere) {
+				auto &byLength = point ? sms15rq::pointAddedByLength : sms15rq::sphereAddedByLength;
+				byLength[vertices.size() / 2u - 1u].fetch_add(1u, std::memory_order_relaxed);
+			}
+			// 15rv END analytic contributions to the PATH film
+			sms15rq::counters.smsAdded.fetch_add(1u, std::memory_order_relaxed);
+			// 15ry BEGIN count area and mesh emission at the actual chain length
+			if (triangle)
+				sms15rq::meshByLength[vertices.size() / 2u - 1u].smsAdded.fetch_add(1u, std::memory_order_relaxed);
+			// 15ry END count area and mesh emission at the actual chain length
+			if (receiverDepth)
+				sms15rq::cameraCounters[receiverDepth / 2u - 1u].smsAdded.fetch_add(1u, std::memory_order_relaxed);
+		}
+		MLHeroRecord15fh(receiverDepth == 0u ? 0u : 1u, rgb, true, receiverDepth + 1u);
+	}
+}
+// 15rn END isolated SMS film contribution for four flat clear slabs
+
+// 15rp BEGIN replay of a native four-slab meshlight hit
+struct SMS15rpNativePrefix {
+	Ray receiverRay;
+	RayHit receiverHit;
+	Point receiverPoint;
+	float passThrough = 0.f, receiverPdfW = 0.f, receiverHeroThroughput = 0.f;
+	bool combinedEligible = false, environmentEligible = false;
+	unsigned receiverDepth = 0u, receiverLanes = 0u;
+	unsigned vertexCount = 0u, vertexBudget = 0u, combinedVertexBudget = 0u;
+	bool receiverAfterDispersion = false;
+	SMS15rnChain vertices;
+	double glassMass = 1.;
+};
+
+struct SMS15rpNativeAudit {
+	static constexpr unsigned capacity = 4u, trials = 2048u;
+	struct Result {
+		unsigned matches = 0u, receiverDepth = 0u;
+		const char *status = "unsupported";
+		double sampledNativePdfA = 0., reconstructedNativePdfA = 0., smsBasePdfA = 0.;
+	};
+
+	std::atomic<unsigned> hits{0u};
+	std::array<Result, capacity> results{};
+
+	void Reset() {
+		hits.store(0u, std::memory_order_relaxed);
+		results = {};
+	}
+
+	void Log(FILE *file) const {
+		const unsigned total = hits.load(std::memory_order_relaxed);
+		const unsigned count = std::min(total, capacity);
+		unsigned paired = 0u;
+		for (unsigned i = 0u; i < count; ++i) {
+			const auto &r = results[i];
+			const double p = static_cast<double>(r.matches) / trials;
+			const double relativeError = r.sampledNativePdfA > 0. && r.reconstructedNativePdfA > 0. ?
+				std::abs(r.reconstructedNativePdfA / r.sampledNativePdfA - 1.) : 0.;
+			paired += r.matches != 0u && r.reconstructedNativePdfA > 0.;
+			fprintf(file, "phase15rp SMS_NATIVE_REPLAY slot=%u status=%s cameraInterfaces=%u matches=%u estimatedP=%.9g "
+				"sampledNativePdfA=%.9g reconstructedNativePdfA=%.9g nativeRelativeError=%.9g "
+				"smsBasePdfA=%.9g estimatedSmsPdfA=%.9g\n",
+				i, r.status, r.receiverDepth, r.matches, p, r.sampledNativePdfA, r.reconstructedNativePdfA,
+				relativeError, r.smsBasePdfA, p * r.smsBasePdfA);
+		}
+		fprintf(file, "phase15rp SMS_NATIVE_SUMMARY hits=%u inspected=%u replayTrialsPerPath=%u "
+			"paired=%u filmChanged=0\n", total, count, trials, paired);
+	}
+};
+
+static SMS15rpNativeAudit sms15rpNativeAudit;
+
+// 15rz BEGIN compare native and reconstructed transport for the same spectral path
+struct SMS15rzSpectralPair {
+	float wavelength = 0.f;
+	double nativeTransport = 0., smsTransport = 0., nativePdfA = 0., smsNativePdfA = 0.;
+};
+
+static constexpr unsigned SMS15rzPairCapacity = 64u;
+static std::atomic<unsigned> sms15rzPairCount{0u};
+static std::array<SMS15rzSpectralPair, SMS15rzPairCapacity> sms15rzPairs;
+// 15rz END compare native and reconstructed transport for the same spectral path
+
+static bool KeepSMS15rqNativeHit(IntersectionDevice *device, SceneConstRef scene,
+		const SMS15rpNativePrefix &native, const BSDF &emitter, const float time,
+		const bool audit, const bool combined, const bool recordCombined, const float rouletteU,
+		const SampleResult &sample) {
+	const auto source = emitter.GetLightSource();
+	if (!source || source->GetType() != slg::TYPE_TRIANGLE)
+		return true;
+	const auto &light = static_cast<const TriangleLight &>(*source);
+	const auto &material = light.sceneObject->GetMaterial();
+	if (!light.IsDirectLightSamplingEnabled() || !light.IsVisibleIndirectSpecular() ||
+			material.GetEmissionFunc() || !MNEE15rbConstantTexture(material.GetEmitTexture()) ||
+			!MNEE15rbMeshFilmOpaque(material, emitter.hitPoint) ||
+			Dot(emitter.hitPoint.geometryN, emitter.hitPoint.fixedDir) <=
+				material.GetEmittedCosThetaMax() + DEFAULT_COS_EPSILON_STATIC)
+		return true;
+
+	float areaPdf;
+	if (emitter.GetEmittedRadiance(&areaPdf).Black() || !(areaPdf > 0.f))
+		return true;
+	const unsigned slot = audit ? sms15rpNativeAudit.hits.fetch_add(1u, std::memory_order_relaxed) :
+		SMS15rpNativeAudit::capacity;
+	const bool auditHit = slot < SMS15rpNativeAudit::capacity;
+	if (!auditHit && !combined)
+		return true;
+	SMS15rpNativeAudit::Result local;
+	auto &record = auditHit ? sms15rpNativeAudit.results[slot] : local;
+	record.receiverDepth = native.receiverDepth;
+
+	PathVolumeInfo volume;
+	const BSDF receiver(false, false, scene, native.receiverRay, native.receiverHit, native.passThrough, &volume);
+	if (Distance(receiver.hitPoint.p, native.receiverPoint) > MachineEpsilon::E(native.receiverPoint)) {
+		record.status = "receiverMismatch";
+		return true;
+	}
+	const Point &origin = receiver.hitPoint.p;
+	const Point &endpoint = emitter.hitPoint.p;
+	const Vector delta = endpoint - origin;
+	const float distance = delta.Length();
+	if (!(distance > mnee15rb::MIN_DISTANCE))
+		return true;
+	const Vector direct = delta / distance;
+	const Frame frame(direct);
+	const Point rayOrigin = receiver.GetRayOrigin(direct);
+	const Normal normal = emitter.hitPoint.geometryN;
+	const Normal landingNormal = receiver.hitPoint.intoObject ? receiver.hitPoint.shadeN : -receiver.hitPoint.shadeN;
+	const float pickPdf = scene.GetLightSources().GetIlluminateLightStrategy().SampleLightPdf(
+		light, origin, landingNormal, false);
+	if (!(pickPdf > 0.f)) {
+		record.status = "noLightProposal";
+		return true;
+	}
+	record.smsBasePdfA = static_cast<double>(pickPdf) * areaPdf * SMS15rnSelectionProbability;
+
+	struct SpectralScope {
+		SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
+		~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
+	} spectralScope;
+	const float wavelength = GetMLHeroWaveLengthAt(0u);
+	auto sampledStorage = native.vertices;
+	const std::span<mnee15rb::Vertex> sampledVertices(sampledStorage.data(), native.vertexCount);
+	Spectrum transmission;
+	const auto areaJacobian = [&](const std::span<mnee15rb::Vertex> vertices) {
+		if (!mnee15rb::ComputeConstraintDerivatives(vertices.size(), vertices.data(), origin, endpoint))
+			return 0.f;
+		float dx1DxLight, dhDx, geometry;
+		return mnee15rb::ComputeTransferDiagnostics(vertices.size(), vertices.data(), origin, endpoint,
+			Vector(normal), true, &dx1DxLight, &dhDx, &geometry) == mnee15rb::TRANSFER_OK ? geometry : 0.f;
+	};
+	const float geometry = areaJacobian(sampledVertices);
+	if (!(geometry > 0.f)) {
+		record.status = "nativeJacobian";
+		return true;
+	}
+	record.sampledNativePdfA = static_cast<double>(native.receiverPdfW) * native.glassMass * geometry;
+
+	SMS15rnChain replay;
+	const auto matchesPath = [&](std::mt19937 &rng, double *eventMass) {
+		std::span<mnee15rb::Vertex> replayVertices(replay);
+		const Ray seed = sms15rk::DrawSeed(rng, frame, rayOrigin, 0.f, distance, time);
+		return FindSMS15rnPath(device, scene, receiver, volume, light.meshIndex, endpoint, seed,
+				wavelength, replayVertices, transmission, eventMass, true) &&
+			SameSMS15rnPath(sampledVertices, replayVertices, 1e-4f * distance);
+	};
+	if (auditHit) {
+		std::mt19937 rng(15140u + slot);
+		for (unsigned i = 0u; i < SMS15rpNativeAudit::trials; ++i) {
+			double eventMass;
+			if (matchesPath(rng, &eventMass) && ++record.matches == 1u) {
+				BSDFEvent event;
+				float pdfW;
+				receiver.Evaluate(Normalize(replay.front().p - origin), &event, &pdfW);
+				if (event == (DIFFUSE | REFLECT) && pdfW > 0.f)
+					record.reconstructedNativePdfA = static_cast<double>(pdfW) * eventMass * areaJacobian(std::span(replay.data(), native.vertexCount));
+			}
+		}
+		record.status = record.matches == 0u ? "noReplayMatch" :
+			(record.reconstructedNativePdfA > 0. ? "paired" : "replayPdf");
+	}
+	// 15rq BEGIN PATH owns native wins and exhausted races
+	if (!combined || !(record.sampledNativePdfA > 0.) || !std::isfinite(record.sampledNativePdfA) ||
+			!(record.smsBasePdfA > 0.) || !std::isfinite(record.smsBasePdfA))
+		return true;
+	BSDFEvent event;
+	float nativePdfW;
+	const auto response = receiver.Evaluate(Normalize(sampledVertices.front().p - origin), &event, &nativePdfW);
+	const bool dispersive = SMS15ruDispersive(sampledVertices);
+	std::array<float, 8> matteFactors;
+	if (event != (DIFFUSE | REFLECT) || response.Black() ||
+			!SMS15ruMatteFactors(receiver, response, dispersive ? 1u : native.receiverLanes, matteFactors))
+		return true;
+	std::seed_seq seed{static_cast<unsigned>(rouletteU * 16777216.f), sample.pixelX, sample.pixelY, 1517u};
+	std::mt19937 seeds(seed), branch(seeds());
+	// 15rz BEGIN capture the replay of the actual delegated HERO path
+	const bool auditPair = recordCombined && dispersive && mlHeroContinuation15ev.active &&
+		mlHeroContinuation15ev.valid && mlHeroContinuation15ev.collapsed &&
+		sms15rzPairCount.load(std::memory_order_relaxed) < SMS15rzPairCapacity;
+	double replayEventProduct = 0.;
+	const auto race = sms15rq::SampleRace(record.sampledNativePdfA, record.smsBasePdfA,
+		[&]() { return matchesPath(seeds, auditPair ? &replayEventProduct : nullptr); }, branch);
+	const bool keep = race.winner != sms15rq::SMS;
+	if (!keep && auditPair) {
+		const unsigned i = sms15rzPairCount.fetch_add(1u, std::memory_order_relaxed);
+		if (i < SMS15rzPairCapacity) {
+			float replayPdfW, matte;
+			BSDFEvent replayEvent;
+			const Spectrum value = receiver.Evaluate(Normalize(replay.front().p - origin), &replayEvent, &replayPdfW);
+			if (replayEvent == (DIFFUSE | REFLECT) &&
+					MLHeroPathMatteLaneMultiplier15ev(receiver.Albedo(), value, wavelength, &matte)) {
+				const double nativeTransport = static_cast<double>(mlHeroContinuation15ev.tp[0].c[0]) *
+					native.receiverPdfW * native.glassMass;
+				const double smsTransport = static_cast<double>(native.receiverHeroThroughput) * matte * transmission.c[0];
+				const double smsNativePdfA = replayPdfW * replayEventProduct *
+					areaJacobian(std::span(replay.data(), native.vertexCount));
+				sms15rzPairs[i] = {wavelength, nativeTransport, smsTransport, record.sampledNativePdfA, smsNativePdfA};
+			}
+		}
+	}
+	// 15rz END capture the replay of the actual delegated HERO path
+	if (recordCombined) {
+		// 15ru BEGIN track native paths delegated to dispersive SMS on colored Matte
+		if (!keep && dispersive && !MLHeroPathIsScalarSpectrum15ev(response, 0.f))
+			sms15rq::spectralCounters[native.receiverAfterDispersion].nativeDelegated.fetch_add(1u, std::memory_order_relaxed);
+		// 15ru END track native paths delegated to dispersive SMS on colored Matte
+		(keep ? sms15rq::counters.nativeKept : sms15rq::counters.nativeDelegated)
+			.fetch_add(1u, std::memory_order_relaxed);
+		if (race.winner == sms15rq::EXHAUSTED)
+			sms15rq::counters.nativeExhausted.fetch_add(1u, std::memory_order_relaxed);
+		// 15ry BEGIN report competition against native PATH for the same chain
+		auto &mesh = sms15rq::meshByLength[native.vertexCount / 2u - 1u];
+		(keep ? mesh.nativeKept : mesh.nativeDelegated).fetch_add(1u, std::memory_order_relaxed);
+		// 15ry END report competition against native PATH for the same chain
+		if (native.receiverDepth) {
+			auto &camera = sms15rq::cameraCounters[native.receiverDepth / 2u - 1u];
+			(keep ? camera.nativeKept : camera.nativeDelegated).fetch_add(1u, std::memory_order_relaxed);
+		}
+	}
+	return keep;
+	// 15rq END PATH owns native wins and exhausted races
+}
+// 15rp END replay of a native four-slab meshlight hit
+
 struct MNEE15rbNativeMeshAudit {
 	static constexpr unsigned sampleBudget = 24;
 	enum Outcome { INVALID_NATIVE_PDF, LIGHT_OUTSIDE_PROPOSAL, INVALID_MANIFOLD, COMPARED };
@@ -3641,6 +4348,68 @@ void PathTracer::ResetMNEEDiagnostic15rb(FilmConstRef film) const {
 	mnee15rbTriangleEndpoints.Reset();
 	// 15ri BEGIN exact-length SMS probe reset
 	sms15ri::probe.Reset(film.GetWidth(), film.GetHeight());
+	// 15ro BEGIN reset SMS/PATH balance audit
+	sms15ro::audit.Reset();
+	// 15rp BEGIN reset native SMS replay
+	sms15rpNativeAudit.Reset();
+	if (mlHeroSMSCombined15rq) {
+		sms15rq::counters.Reset();
+		// 15rz BEGIN reset paired spectral diagnostics
+		sms15rzPairCount.store(0u, std::memory_order_relaxed);
+		sms15rzPairs = {};
+		// 15rz END reset paired spectral diagnostics
+		// 15sa BEGIN reset HDRI diagnostics
+		for (auto &entry : sms15sbEnvironmentCounters) {
+			entry.added.store(0u, std::memory_order_relaxed);
+			entry.nativeWeighted.store(0u, std::memory_order_relaxed);
+		}
+		// 15sa END reset HDRI diagnostics
+		// 15sc BEGIN reset HDRI camera-path diagnostics
+		for (auto &row : sms15scCameraCounters) {
+			for (auto &entry : row) {
+				entry.added.store(0u, std::memory_order_relaxed);
+				entry.nativeWeighted.store(0u, std::memory_order_relaxed);
+			}
+		}
+		// 15sc END reset HDRI camera-path diagnostics
+		// 15sd BEGIN reset dispersive HDRI diagnostics
+		for (auto &entry : sms15sdSpectralCounters) {
+			entry.added.store(0u, std::memory_order_relaxed);
+			entry.nativeWeighted.store(0u, std::memory_order_relaxed);
+		}
+		sms15sdRemaining.store(SMS15sdPairBudget, std::memory_order_relaxed);
+		sms15sdCompared.store(0u, std::memory_order_relaxed);
+		sms15sdTransportError.store(0., std::memory_order_relaxed);
+		sms15sdEventMassError.store(0., std::memory_order_relaxed);
+		// 15sd END reset dispersive HDRI diagnostics
+		// 15se BEGIN reset Glossy2 diagnostics
+		for (auto &entry : sms15seGlossy2Counters) {
+			entry.added.store(0u, std::memory_order_relaxed);
+			entry.nativeWeighted.store(0u, std::memory_order_relaxed);
+		}
+		sms15seReceiverPdfError.store(0., std::memory_order_relaxed);
+		// 15se END reset Glossy2 diagnostics
+		// 15rv BEGIN reset analytic light diagnostics
+		for (auto &added : sms15rq::analyticAdded)
+			added.store(0u, std::memory_order_relaxed);
+		// 15rv END reset analytic light diagnostics
+		for (auto &added : sms15rq::pointAddedByLength)
+			added.store(0u, std::memory_order_relaxed);
+		// 15rx BEGIN reset sphere chain diagnostics
+		for (auto &added : sms15rq::sphereAddedByLength)
+			added.store(0u, std::memory_order_relaxed);
+		// 15rx END reset sphere chain diagnostics
+		// 15ry BEGIN reset area and mesh chain diagnostics
+		for (auto &entry : sms15rq::meshByLength)
+			entry.Reset();
+		// 15ry END reset area and mesh chain diagnostics
+		for (auto &spectral : sms15rq::spectralCounters)
+			spectral.Reset();
+		for (auto &camera : sms15rq::cameraCounters)
+			camera.Reset();
+	}
+	// 15rp END reset native SMS replay
+	// 15ro END reset SMS/PATH balance audit
 	// 15ri END exact-length SMS probe reset
 	for (auto &meshFilm : mnee15rbMeshFilmCounters) {
 		meshFilm.selected.store(0, std::memory_order_relaxed);
@@ -3816,6 +4585,117 @@ void PathTracer::LogMNEEDiagnostic15rb(FilmConstRef film) const {
 		return;
 	// 15ri BEGIN exact-length SMS probe log
 	sms15ri::probe.Log(f, mlHeroSMSChainLength15ri, maxPathDepth.depth, maxPathDepth.specularDepth);
+	// 15rp BEGIN log native SMS replay
+	if (mlHeroSMSChainLength15ri == 8u && !mlHeroSMSFilm15rn)
+		sms15rpNativeAudit.Log(f);
+	if (mlHeroSMSCombined15rq && !hybridBackForwardEnable && !photonGICache) {
+		const auto &c = sms15rq::counters;
+		fprintf(f, "phase15rq SMS_COMBINED trials=%u smsAdded=%llu smsExhausted=%llu "
+			"nativeKept=%llu nativeDelegated=%llu nativeExhausted=%llu\n",
+			sms15rq::budget, c.smsAdded.load(), c.smsExhausted.load(),
+			c.nativeKept.load(), c.nativeDelegated.load(), c.nativeExhausted.load());
+		// 15rv BEGIN report analytic contributions to the PATH film
+		fprintf(f, "phase15rv SMS_ANALYTIC_LIGHTS pointAdded=%llu sphereAdded=%llu\n",
+			sms15rq::analyticAdded[0].load(), sms15rq::analyticAdded[1].load());
+		// 15rv END report analytic contributions to the PATH film
+		// 15rw BEGIN report the point contribution at its actual chain length
+		for (unsigned i = 0u; i < sms15rq::pointAddedByLength.size(); ++i) {
+			const auto added = sms15rq::pointAddedByLength[i].load();
+			if (added)
+				fprintf(f, "phase15rw SMS_POINT_CHAIN lightInterfaces=%u smsAdded=%llu\n", 2u * (i + 1u), added);
+		}
+		// 15rw END report the point contribution at its actual chain length
+		// 15rx BEGIN report sphere ownership and actual light chain length
+		fprintf(f, "phase15rx SMS_SPHERE_MODE shortChainsEnabled=%u\n", mlHeroMNEEEye15rb ? 0u : 1u);
+		for (unsigned i = 0u; i < sms15rq::sphereAddedByLength.size(); ++i) {
+			const auto added = sms15rq::sphereAddedByLength[i].load();
+			if (added)
+				fprintf(f, "phase15rx SMS_SPHERE_CHAIN lightInterfaces=%u smsAdded=%llu\n", 2u * (i + 1u), added);
+		}
+		// 15rx END report sphere ownership and actual light chain length
+		// 15ry BEGIN report area and mesh chains paired with PATH
+		for (unsigned i = 0u; i < sms15rq::meshByLength.size(); ++i) {
+			const auto &entry = sms15rq::meshByLength[i];
+			const auto added = entry.smsAdded.load(), kept = entry.nativeKept.load(),
+				delegated = entry.nativeDelegated.load();
+			if (added || kept || delegated)
+				fprintf(f, "phase15ry SMS_MESH_CHAIN lightInterfaces=%u smsAdded=%llu "
+					"nativeKept=%llu nativeDelegated=%llu\n", 2u * (i + 1u), added, kept, delegated);
+		}
+		// 15ry END report area and mesh chains paired with PATH
+		// 15rz BEGIN report spectral transport and PDF for the same path
+		for (unsigned i = 0u; i < std::min(sms15rzPairCount.load(), SMS15rzPairCapacity); ++i) {
+			const auto &p = sms15rzPairs[i];
+			if (p.wavelength > 0.f)
+				fprintf(f, "phase15rz SMS_SPECTRAL_PAIR nm=%.9g nativeTransport=%.12g smsTransport=%.12g "
+					"nativePdfA=%.12g smsNativePdfA=%.12g\n", p.wavelength, p.nativeTransport,
+					p.smsTransport, p.nativePdfA, p.smsNativePdfA);
+		}
+		// 15rz END report spectral transport and PDF for the same path
+		// 15sa BEGIN report HDRI film contributions and native MIS
+		unsigned long long hdrAdded = 0u, hdrWeighted = 0u;
+		for (unsigned i = 0u; i < sms15sbEnvironmentCounters.size(); ++i) {
+			const auto &entry = sms15sbEnvironmentCounters[i];
+			const auto added = entry.added.load(), weighted = entry.nativeWeighted.load();
+			hdrAdded += added;
+			hdrWeighted += weighted;
+			if (added || weighted)
+				fprintf(f, "phase15sb SMS_HDRI_CHAIN lightInterfaces=%u measure=SOLID_ANGLE smsAdded=%llu nativeWeighted=%llu\n",
+					2u * (i + 1u), added, weighted);
+		}
+		fprintf(f, "phase15sa SMS_HDRI measure=SOLID_ANGLE smsAdded=%llu nativeWeighted=%llu\n", hdrAdded, hdrWeighted);
+		// 15sa END report HDRI film contributions and native MIS
+		// 15sc BEGIN report both sides of the HDRI path
+		for (unsigned i = 0u; i < sms15scCameraCounters.size(); ++i) {
+			const auto &row = sms15scCameraCounters[i];
+			for (unsigned j = 0u; j < row.size(); ++j) {
+				const auto added = row[j].added.load(), weighted = row[j].nativeWeighted.load();
+				if (added || weighted)
+					fprintf(f, "phase15sc SMS_HDRI_CAMERA_CHAIN cameraInterfaces=%u lightInterfaces=%u "
+						"smsAdded=%llu nativeWeighted=%llu\n", 2u * (i + 1u), 2u * (j + 1u), added, weighted);
+			}
+		}
+		// 15sc END report both sides of the HDRI path
+		// 15sd BEGIN report dispersive HDRI with chromatic Matte
+		for (unsigned i = 0; i < sms15sdSpectralCounters.size(); ++i)
+			fprintf(f, "phase15sd SMS_HDRI_DISPERSIVE_MATTE cameraCollapsed=%u smsAdded=%llu nativeWeighted=%llu\n",
+				i, sms15sdSpectralCounters[i].added.load(), sms15sdSpectralCounters[i].nativeWeighted.load());
+		fprintf(f, "phase15sd SMS_HDRI_SPECTRAL_PAIRS compared=%llu maxTransportRelativeError=%.9g "
+			"maxGlassMassRelativeError=%.9g\n", sms15sdCompared.load(), sms15sdTransportError.load(),
+			sms15sdEventMassError.load());
+		// 15sd END report dispersive HDRI with chromatic Matte
+		// 15se BEGIN report Glossy2 transport and native MIS
+		for (unsigned i = 0u; i < sms15seGlossy2Counters.size(); ++i)
+			fprintf(f, "phase15se SMS_HDRI_GLOSSY2 cameraCollapsed=%u smsAdded=%llu nativeWeighted=%llu "
+				"maxReceiverPdfRelativeError=%.9g\n", i, sms15seGlossy2Counters[i].added.load(),
+				sms15seGlossy2Counters[i].nativeWeighted.load(), sms15seReceiverPdfError.load());
+		// 15se END report Glossy2 transport and native MIS
+		// 15ru BEGIN report combined dispersive paths on colored Matte
+		for (unsigned i = 0u; i < sms15rq::spectralCounters.size(); ++i) {
+			const auto &spectral = sms15rq::spectralCounters[i];
+			fprintf(f, "phase15ru SMS_DISPERSIVE_MATTE cameraCollapsed=%u smsAdded=%llu nativeDelegated=%llu\n",
+				i, spectral.smsAdded.load(), spectral.nativeDelegated.load());
+		}
+		// 15ru END report combined dispersive paths on colored Matte
+		// 15rs BEGIN report the sampled camera-side chain lengths
+		for (unsigned i = 0; i < sms15rq::cameraCounters.size(); ++i) {
+			const auto &camera = sms15rq::cameraCounters[i];
+			const auto added = camera.smsAdded.load(), kept = camera.nativeKept.load(),
+				delegated = camera.nativeDelegated.load();
+			if (added || kept || delegated)
+				fprintf(f, "phase15rs SMS_CAMERA_COMBINED cameraInterfaces=%u "
+					"smsAdded=%llu nativeKept=%llu nativeDelegated=%llu\n",
+					2u * (i + 1u), added, kept, delegated);
+		}
+		// 15rs END report the sampled camera-side chain lengths
+	}
+	// 15rp END log native SMS replay
+	if (mlHeroSMSFilm15rn && !hybridBackForwardEnable && !photonGICache) {
+		fprintf(f, "phase15rn SMS_FILM_MODE mode=ISOLATED_PRIMARY_FOUR_SLABS interfaces=8 selectionProbability=0.125\n");
+		// 15ro BEGIN log SMS/PATH balance audit
+		sms15ro::audit.Log(f);
+		// 15ro END log SMS/PATH balance audit
+	}
 	// 15ri END exact-length SMS probe log
 	const unsigned long long solverRuns = mnee15rb::Count(mnee15rb::CNT_SOLVER_RUN);
 	const unsigned long long totalIterations = mnee15rb::Count(mnee15rb::CNT_TOTAL_ITERATIONS);
@@ -5820,7 +6700,7 @@ void PathTracer::DirectHitInfiniteLight(SceneConstRef scene,
 		const EyePathInfo &pathInfo, const Spectrum &pathThroughput,
 		const Ray &ray, const BSDF *bsdf, SampleResult *sampleResult,
 		const Spectrum *mlHeroLaneThroughput, const u_int mlHeroLaneCount,
-		const bool mlHeroPacketValid) const {
+		const bool mlHeroPacketValid, const SMS15scEnvironmentMis &smsEnvironmentMis) const {
 	// If the material is shadow transparent, Direct Light sampling
 	// will take care of transporting all emitted light
 	if (bsdf && bsdf->hitPoint.throughShadowTransparency)
@@ -5855,8 +6735,37 @@ void PathTracer::DirectHitInfiniteLight(SceneConstRef scene,
 					const double ref=valid?MLHeroMISWeight15pw(pdf*prev.q,lightPdf):0.;
 					MLHeroMISRecord15pw(2u,pathInfo.depth.depth,valid,prev.nativeRR,prev.nativeRR,prev.q,weight,ref);
 				}
-			} else
+			} else {
 				weight = 1.f;
+				// 15sa BEGIN native HDRI MIS for the same two-interface path
+				if (smsEnvironmentMis.receiver && envLight.GetType() == TYPE_IL) {
+					const auto &receiver = *smsEnvironmentMis.receiver;
+					const Normal landingNormal = receiver.hitPoint.intoObject ? receiver.hitPoint.shadeN : -receiver.hitPoint.shadeN;
+					const float lightPickPdf = scene.GetLightSources().GetIlluminateLightStrategy().SampleLightPdf(
+						envLight, receiver.hitPoint.p, landingNormal, false);
+					float environmentPdfW = 0.f;
+					envLight.GetRadiance(scene, &receiver, -ray.d, &environmentPdfW);
+					const double smsPdfW = static_cast<double>(environmentPdfW) * lightPickPdf * SMS15rnSelectionProbability;
+					if (smsPdfW > 0. && std::isfinite(smsPdfW) && smsEnvironmentMis.nativePdfW > 0.) {
+						weight = MNEE15rbPowerWeight(smsEnvironmentMis.nativePdfW, smsPdfW);
+						if (mlHeroMNEEDiagnostic15rb) {
+							// 15sd BEGIN count matched native dispersive paths on colored Matte
+							if (smsEnvironmentMis.dispersiveMatte)
+								sms15sdSpectralCounters[smsEnvironmentMis.cameraCollapsed].nativeWeighted.fetch_add(1u, std::memory_order_relaxed);
+							// 15sd END count matched native dispersive paths on colored Matte
+							if (smsEnvironmentMis.glossy2)
+								sms15seGlossy2Counters[smsEnvironmentMis.cameraCollapsed].nativeWeighted.fetch_add(1u, std::memory_order_relaxed);
+							const unsigned lightIndex = smsEnvironmentMis.lightInterfaces / 2u - 1u;
+							sms15sbEnvironmentCounters[lightIndex].nativeWeighted.fetch_add(1u, std::memory_order_relaxed);
+							if (smsEnvironmentMis.cameraInterfaces) {
+								const unsigned cameraIndex = smsEnvironmentMis.cameraInterfaces / 2u - 1u;
+								sms15scCameraCounters[cameraIndex][lightIndex].nativeWeighted.fetch_add(1u, std::memory_order_relaxed);
+							}
+						}
+					}
+				}
+				// 15sa END native HDRI MIS for the same two-interface path
+			}
 
             const Spectrum classicContribution15ev = pathThroughput * (weight * envRadiance);
             Spectrum continuationContribution15ev;
@@ -6004,6 +6913,18 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 	const bool trackNativeMesh = (mlHeroMNEEDiagnostic15rb || mlHeroMNEEMeshFilm15rb) && mlHeroMNEEEye15rb &&
 		!hybridBackForwardEnable && !photonGICache;
 	MNEE15rbNativeMeshPrefix nativeMeshPrefix;
+	const bool smsCombined = mlHeroSMSCombined15rq && !hybridBackForwardEnable && !photonGICache;
+	// 15rs BEGIN remember a clean camera-side sequence of closed clear slabs
+	bool smsCameraPrefix = smsCombined;
+	unsigned smsCameraMesh = 0u;
+	Normal smsCameraEntryNormal;
+	// 15rs END remember a clean camera-side sequence of closed clear slabs
+	// 15rp BEGIN keep native path history only during the eight-interface probe
+	const bool auditSMSNative = mlHeroMNEEDiagnostic15rb && mlHeroMNEEEye15rb &&
+		mlHeroSMSChainLength15ri == 8u && !mlHeroSMSFilm15rn && !hybridBackForwardEnable && !photonGICache &&
+		sms15ri::InDepthBudget(8u, maxPathDepth.depth, maxPathDepth.specularDepth);
+	std::optional<SMS15rpNativePrefix> smsNative;
+	// 15rp END keep native path history only during the eight-interface probe
 	const bool glassRR = mlHeroRRGlassEtaExperiment && mlHeroWavelengthCount > 1;
 	nativeMeshPrefix.rrInactive = MNEE15rbTwoGlassRRInactive(rrDepth, glassRR);
 	const bool meshFilmCameraEnabled = mlHeroMNEEMeshFilm15rb && trackNativeMesh &&
@@ -6031,9 +6952,17 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				&pathInfo.volume, passThrough,
 				&eyeRay, &eyeRayHit, &bsdf, &connectionThroughput,
 				&pathThroughput, &sampleResult);
-		const bool cleanNativeMeshSegment = trackNativeMesh && hit &&
+		const bool cleanSMSIntersection = (trackNativeMesh || smsCombined) && hit &&
 			eyeRay.mint == originalMinT && connectionThroughput == Spectrum(1.f) &&
 			!bsdf.IsVolume() && !pathInfo.volume.HasCurrentVolume() && pathInfo.volume.GetListSize() == 0u;
+		const bool cleanNativeMeshSegment = trackNativeMesh && cleanSMSIntersection;
+		// 15rp BEGIN reject untracked segment events
+		const bool cleanEnvironmentMiss = !hit && eyeRay.mint == originalMinT &&
+			connectionThroughput == Spectrum(1.f) && !pathInfo.volume.HasCurrentVolume() &&
+			pathInfo.volume.GetListSize() == 0u;
+		if (!cleanSMSIntersection && smsNative && !(cleanEnvironmentMiss && smsNative->environmentEligible))
+			smsNative.reset();
+		// 15rp END reject untracked segment events
 		if (!cleanNativeMeshSegment) {
 			nativeMeshPrefix.valid = false;
 			cameraGlassPrefix = false;
@@ -6050,6 +6979,62 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				mlHeroPathConnectionFallbackCount15ev.fetch_add(1ull, std::memory_order_relaxed);
 			}
 		}
+		// 15rn BEGIN isolated first-receiver SMS render
+		if (mlHeroSMSFilm15rn && !hybridBackForwardEnable && !photonGICache) {
+			if (hit && eyeRay.mint == originalMinT && !bsdf.IsVolume() &&
+					!pathInfo.volume.HasCurrentVolume() && pathInfo.volume.GetListSize() == 0u)
+				AddSMS15rnFilmSample(device, scene, bsdf, pathInfo.volume, eyeRay.time,
+					sampler.GetSample(sampleOffset + 1u), sampler.GetSample(sampleOffset + 2u),
+					sampler.GetSample(sampleOffset + 3u), sampler.GetSample(sampleOffset + 4u),
+					sampler.GetSample(sampleOffset + 5u), mlHeroLaneThroughput15ev, mlHeroLaneCount15ev, sampleResult,
+					mlHeroMNEEDiagnostic15rb && rrDepth > 1u && (!mlHeroRRGlassEtaExperiment || rrDepth > 9u));
+			break;
+		}
+		// 15rn END isolated first-receiver SMS render
+		// 15rq BEGIN SMS contribution to the regular PATH film
+		const unsigned receiverDepth = pathInfo.depth.depth;
+		// 15rw BEGIN admit short point paths while preserving the mesh/sphere rules
+		const unsigned remainingTotal = maxPathDepth.depth - Min(receiverDepth, maxPathDepth.depth);
+		const unsigned remainingSpecular = maxPathDepth.specularDepth - Min(receiverDepth, maxPathDepth.specularDepth);
+		const unsigned smsVertexBudget = sms15ri::InDepthBudget(2u, remainingTotal, remainingSpecular) ?
+			std::min({8u, remainingTotal - 2u, remainingSpecular - 1u}) : 0u;
+		const bool smsFixedEight = smsVertexBudget == 8u &&
+			(!mlHeroRRGlassEtaExperiment || rrDepth > receiverDepth + 9u);
+		// 15rw END admit short point paths while preserving the mesh/sphere rules
+		// 15ry BEGIN keep the native PDF valid for each eligible mesh length
+		const unsigned rrBudget = rrDepth > receiverDepth + 1u ? rrDepth - receiverDepth - 2u : 0u;
+		const unsigned smsMeshVertexBudget = mlHeroRRGlassEtaExperiment ?
+			Min(smsVertexBudget, rrBudget) : smsVertexBudget;
+		const bool smsShortMesh = !mlHeroMNEEMeshFilm15rb;
+		// 15ry END keep the native PDF valid for each eligible mesh length
+		const bool smsAfterGlass = smsCameraPrefix && receiverDepth > 0u && receiverDepth <= 8u &&
+			receiverDepth % 2u == 0u &&
+			mlHeroContinuation15ev.active && mlHeroContinuation15ev.valid &&
+			(mlHeroContinuation15ev.collapsed ?
+				mlDispersionSnapshotTaken && mlHeroContinuation15ev.count == 1u :
+				mlHeroContinuation15ev.count == mlHeroLaneCount15ev);
+		const unsigned smsReceiverLanes = smsAfterGlass ? mlHeroContinuation15ev.count : mlHeroLaneCount15ev;
+		const auto *smsThroughput = smsAfterGlass ? mlHeroContinuation15ev.tp : mlHeroLaneThroughput15ev;
+		const bool smsReceiverEligible = smsCombined && cleanSMSIntersection && smsVertexBudget >= 2u &&
+			((sampleResult.firstPathVertex && mlHeroPacketTransportValid15ev) || smsAfterGlass) &&
+			SMS15rsValidCameraLanes(smsThroughput, smsReceiverLanes);
+		const bool smsReceiver = smsReceiverEligible && MNEE15rbMeshFilmMatte(bsdf);
+		// 15se BEGIN extend only the HDRI proposal to Glossy2
+		const bool smsGlossyEnvironment = smsReceiverEligible && smsMeshVertexBudget >= 2u &&
+			!scene.GetLightSources().GetEnvLightSources().empty() && SMS15seGlossy2Receiver(bsdf);
+		// 15se END extend only the HDRI proposal to Glossy2
+		// 15rz BEGIN retain the receiver throughput before sampling Matte
+		const float smsReceiverHeroThroughput = (smsReceiver || smsGlossyEnvironment) ? smsThroughput[0].c[0] : 0.f;
+		// 15rz END retain the receiver throughput before sampling Matte
+		if (smsReceiver || smsGlossyEnvironment)
+			AddSMS15rnFilmSample(device, scene, bsdf, pathInfo.volume, eyeRay.time,
+				sampler.GetSample(sampleOffset + 1u), sampler.GetSample(sampleOffset + 2u),
+				sampler.GetSample(sampleOffset + 3u), sampler.GetSample(sampleOffset + 4u),
+				sampler.GetSample(sampleOffset + 5u), smsThroughput, smsReceiverLanes, sampleResult,
+				false, true, mlHeroMNEEDiagnostic15rb, receiverDepth, mlDispersionSnapshotTaken,
+				// Short sphere chains belong to legacy MNEE while its eye solver is enabled.
+				smsVertexBudget, smsFixedEight, !mlHeroMNEEEye15rb, smsMeshVertexBudget, smsShortMesh);
+		// 15rq END SMS contribution to the regular PATH film
 		// Note: pass-through check is done inside Scene::Intersect()
 
 		const bool checkDirectLightHit =
@@ -6063,9 +7048,67 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 			// Nothing was hit, look for env. lights
 			if ((!(forceBlackBackground && pathInfo.isPassThroughPath) || !pathInfo.isPassThroughPath) &&
 					checkDirectLightHit) {
+				// 15sa BEGIN verify that the native escape is in HDRI-SMS support
+				std::optional<BSDF> environmentReceiver;
+				SMS15scEnvironmentMis environmentMis;
+				if (smsNative && smsNative->environmentEligible && smsNative->vertexCount >= 2u &&
+						smsNative->vertexCount % 2u == 0u && smsNative->vertexCount <= smsNative->combinedVertexBudget &&
+						pathInfo.depth.depth == smsNative->receiverDepth + smsNative->vertexCount + 1u &&
+						std::any_of(scene.GetLightSources().GetEnvLightSources().begin(),
+							scene.GetLightSources().GetEnvLightSources().end(), [&](const EnvLightSource &light) {
+								return light.GetType() == TYPE_IL && light.IsVisibleIndirectSpecular() &&
+									!light.GetRadiance(scene, nullptr, -eyeRay.d).Black();
+							})) {
+					PathVolumeInfo volume;
+					const BSDF receiver(false, false, scene, smsNative->receiverRay,
+						smsNative->receiverHit, smsNative->passThrough, &volume);
+					SMS15rnChain storage;
+					std::span<mnee15rb::Vertex> slab(storage.data(), smsNative->combinedVertexBudget);
+					Spectrum transmission;
+					double eventMass;
+					if (SMS15sbTraceEnvironmentSlabs(device, scene, receiver, eyeRay.d,
+							eyeRay.time, slab, transmission, eventMass) &&
+							SameSMS15rnPath(std::span(smsNative->vertices.data(), smsNative->vertexCount), slab, 1e-4f)) {
+						// 15sd BEGIN match the proposal's spectral receiver before weighting PATH
+						const bool lightDispersive = SMS15ruDispersive(slab);
+						BSDFEvent event;
+						float receiverPdfW;
+						const Spectrum response = receiver.Evaluate(eyeRay.d, &event, &receiverPdfW);
+						std::array<float, 8> receiverFactors;
+						const bool glossy2 = receiver.GetMaterialType() == GLOSSY2;
+						if (SMS15seEnvironmentFactors(receiver, eyeRay.d, event, response,
+								lightDispersive ? 1u : smsNative->receiverLanes, receiverFactors)) {
+							environmentReceiver = receiver;
+							const bool dispersive = lightDispersive || smsNative->receiverAfterDispersion;
+							const bool chromatic = !MLHeroPathIsScalarSpectrum15ev(response, 0.f);
+							environmentMis = {&*environmentReceiver, smsNative->receiverPdfW * smsNative->glassMass,
+								smsNative->receiverDepth, smsNative->vertexCount, !glossy2 && dispersive && chromatic,
+								smsNative->receiverAfterDispersion, glossy2};
+							if (mlHeroMNEEDiagnostic15rb && dispersive && mlHeroContinuation15ev.active &&
+									mlHeroContinuation15ev.valid && mlHeroContinuation15ev.collapsed &&
+									MLHeroPathContinuationClaim15ev(sms15sdRemaining)) {
+								const double nativeTransport = static_cast<double>(mlHeroContinuation15ev.tp[0].c[0]) *
+									environmentMis.nativePdfW;
+								const double smsTransport = static_cast<double>(smsNative->receiverHeroThroughput) *
+									receiverFactors[0] * transmission.c[0];
+								if (glossy2)
+									AtomicMaxMNEE15rb(sms15seReceiverPdfError,
+										std::abs(static_cast<double>(receiverPdfW) / smsNative->receiverPdfW - 1.));
+								if (nativeTransport > 0. && smsNative->glassMass > 0.) {
+									AtomicMaxMNEE15rb(sms15sdTransportError, std::abs(smsTransport / nativeTransport - 1.));
+									AtomicMaxMNEE15rb(sms15sdEventMassError, std::abs(eventMass / smsNative->glassMass - 1.));
+									sms15sdCompared.fetch_add(1u, std::memory_order_relaxed);
+								}
+							}
+						}
+						// 15sd END match the proposal's spectral receiver before weighting PATH
+					}
+				}
+				// 15sa END verify that the native escape is in HDRI-SMS support
 				DirectHitInfiniteLight(scene, pathInfo, pathThroughput,
 						eyeRay, sampleResult.firstPathVertex ? nullptr : &bsdf,
-						&sampleResult, mlHeroLaneThroughput15ev, mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev);
+						&sampleResult, mlHeroLaneThroughput15ev, mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev,
+						environmentMis);
 			}
 
 			if (sampleResult.firstPathVertex) {
@@ -6126,7 +7169,22 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		//----------------------------------------------------------------------
 
 		if (bsdf.IsLightSource() && checkDirectLightHit) {
-			DirectHitFiniteLight(device, scene, pathInfo, pathThroughput,
+			// 15rp BEGIN replay a complete native path
+			bool keepNative = true;
+			if (smsNative && smsNative->vertexCount >= 2u && smsNative->vertexCount % 2u == 0u &&
+					pathInfo.depth.depth == smsNative->receiverDepth + 1u + smsNative->vertexCount) {
+				const bool audit = auditSMSNative && smsNative->vertexCount == 8u;
+				const bool combine = smsNative->combinedEligible &&
+					smsNative->vertexCount <= smsNative->combinedVertexBudget &&
+					(smsShortMesh || smsNative->vertexCount == 8u);
+				if (audit || combine)
+					keepNative = KeepSMS15rqNativeHit(device, scene, *smsNative, bsdf, eyeRay.time,
+						audit, combine, combine && mlHeroMNEEDiagnostic15rb,
+						combine ? sampler.GetSample(sampleOffset + 4u) : 0.f, sampleResult);
+			}
+			// 15rp END replay a complete native path
+			if (keepNative)
+				DirectHitFiniteLight(device, scene, pathInfo, pathThroughput,
 					eyeRay, eyeRayHit.t, bsdf, &sampleResult, mlHeroLaneThroughput15ev,
 					mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev,
 					nativeMeshPrefix.valid && pathInfo.depth.depth == nativeMeshPrefix.receiverDepth + 3u ?
@@ -6660,6 +7718,61 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		verify (!pathThroughput.IsNaN() && !pathThroughput.IsInf());
 
 		const unsigned meshDepth = pathInfo.depth.depth;
+		// 15rs BEGIN validate the camera-side transmission actually sampled by PATH
+		if (smsCameraPrefix) {
+			const bool entering = meshDepth % 2u != 0u;
+			smsCameraPrefix = meshDepth <= 8u && cleanSMSIntersection && rrProb == 1.f &&
+				mlHeroPathNativeSample15fg && bsdf.GetMaterialType() == GLASS &&
+				bsdfEvent == (SPECULAR | TRANSMIT) && bsdf.hitPoint.intoObject == entering &&
+				(entering || (eyeRayHit.meshIndex == smsCameraMesh &&
+					Dot(bsdf.hitPoint.geometryN, smsCameraEntryNormal) <= -1.f + 1e-5f)) &&
+				SMS15ruSupportedGlass(static_cast<const GlassMaterial &>(bsdf.GetSceneObject().GetMaterial()),
+					bsdf.hitPoint);
+			if (smsCameraPrefix && entering) {
+				smsCameraMesh = eyeRayHit.meshIndex;
+				smsCameraEntryNormal = bsdf.hitPoint.geometryN;
+			}
+		}
+		// 15rs END validate the camera-side transmission actually sampled by PATH
+		// 15rp BEGIN capture actual sampled native PDFs
+		const bool smsNativeReceiver = smsReceiver && (smsShortMesh ? smsMeshVertexBudget >= 2u : smsFixedEight);
+		const bool smsEnvironmentReceiver = smsGlossyEnvironment ||
+			(smsReceiver && smsMeshVertexBudget >= 2u && !scene.GetLightSources().GetEnvLightSources().empty());
+		const bool smsReceiverBounce = bsdfEvent == (DIFFUSE | REFLECT) && MNEE15rbMeshFilmMatte(bsdf);
+		const bool smsGlossyBounce = smsGlossyEnvironment && bsdfEvent == (GLOSSY | REFLECT);
+		if ((smsNativeReceiver || smsEnvironmentReceiver || (auditSMSNative && meshDepth == 1u)) &&
+				cleanSMSIntersection && rrProb == 1.f && mlHeroPathNativeSample15fg &&
+				bsdfPdfW > 0.f && (smsReceiverBounce || smsGlossyBounce)) {
+			smsNative.emplace();
+			smsNative->combinedEligible = smsNativeReceiver;
+			smsNative->environmentEligible = smsEnvironmentReceiver;
+			smsNative->combinedVertexBudget = smsMeshVertexBudget;
+			smsNative->vertexBudget = auditSMSNative && meshDepth == 1u ? 8u : smsMeshVertexBudget;
+			smsNative->receiverDepth = receiverDepth;
+			smsNative->receiverLanes = smsReceiverLanes;
+			smsNative->receiverAfterDispersion = mlDispersionSnapshotTaken;
+			smsNative->receiverRay = eyeRay;
+			smsNative->receiverHit = eyeRayHit;
+			smsNative->receiverPoint = bsdf.hitPoint.p;
+			smsNative->passThrough = bsdf.hitPoint.passThroughEvent;
+			smsNative->receiverPdfW = bsdfPdfW;
+			smsNative->receiverHeroThroughput = smsReceiverHeroThroughput;
+		} else if (smsNative) {
+			const unsigned lightDepth = meshDepth - smsNative->receiverDepth;
+			if (lightDepth < 2u || lightDepth > smsNative->vertexBudget + 1u || rrProb != 1.f ||
+					!mlHeroPathNativeSample15fg || bsdf.GetMaterialType() != GLASS ||
+					bsdfEvent != (SPECULAR | TRANSMIT) || !(bsdfPdfW > 0.f) ||
+					!SMS15ruSupportedGlass(static_cast<const GlassMaterial &>(bsdf.GetSceneObject().GetMaterial()),
+						bsdf.hitPoint) ||
+					!mnee15rb::SetupVertex(bsdf, eyeRayHit.meshIndex, GetMLHeroWaveLengthAt(0u),
+						&smsNative->vertices[lightDepth - 2u]))
+				smsNative.reset();
+			else {
+				smsNative->vertexCount = lightDepth - 1u;
+				smsNative->glassMass *= bsdfPdfW;
+			}
+		}
+		// 15rp END capture actual sampled native PDFs
 		if (cameraGlassPrefix && meshDepth <= 2u) {
 			const bool entering = meshDepth == 1u;
 			const auto &hitPoint = bsdf.hitPoint;
@@ -7468,6 +8581,12 @@ void PathTracer::ParseOptions(
 	mlHeroSMSChainLength15ri = smsChainLength == -1 ? sms15ri::ReadChainLength() :
 		static_cast<unsigned>(Max(0, smsChainLength));
 	// 15ri END exact-length SMS probe configuration
+	// 15rn BEGIN experimental film-mode selection
+	mlHeroSMSFilm15rn = mlHeroEnabled && mlHeroRRCPUPath15fz &&
+		maxPathDepth.diffuseDepth > 1u &&
+		sms15ri::InDepthBudget(8u, maxPathDepth.depth, maxPathDepth.specularDepth) &&
+		cfg.Get(defaultProps.Get("path.mlhero.sms.film.enable")).Get<bool>();
+	// 15rn END experimental film-mode selection
 	const char *meshFilmOverride = std::getenv("MLHERO_MESH_MIS_EXPERIMENT");
 	mlHeroMNEEMeshFilm15rb = mlHeroMNEEAvailable15rb && mlHeroMNEEEye15rb &&
 		((meshFilmOverride && std::string_view(meshFilmOverride) == "1") ||
@@ -7480,6 +8599,12 @@ void PathTracer::ParseOptions(
 	// Russian Roulette settings
 	rrDepth = (u_int)Max(1, cfg.Get(defaultProps.Get("path.russianroulette.depth")).Get<int>());
 	rrImportanceCap = Clamp(cfg.Get(defaultProps.Get("path.russianroulette.cap")).Get<double>(), 0.0, 1.0);
+	// 15rq BEGIN supported combined rendering configuration
+	mlHeroSMSCombined15rq = !mlHeroSMSFilm15rn && mlHeroRRCPUPath15fz && mlHeroEnabled &&
+		mlHeroWavelengthCount > 1 && rrDepth > 1u &&
+		maxPathDepth.diffuseDepth > 1u && sms15ri::InDepthBudget(2u, maxPathDepth.depth, maxPathDepth.specularDepth) &&
+		cfg.Get(defaultProps.Get("path.mlhero.sms.mis.enable")).Get<bool>();
+	// 15rq END supported combined rendering configuration
 
 	// Clamping settings
 	// clamping.radiance.maxvalue is the old radiance clamping, now converted in variance clamping
@@ -7569,6 +8694,8 @@ PropertiesUPtr PathTracer::ToProperties(const Properties &cfg) {
 			// 15ri BEGIN serializable SMS probe setting
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.diagnostic.chainlength")) <<
 			// 15ri END serializable SMS probe setting
+			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.film.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.mis.enable")) <<
 // 15fg END
 
 			cfg.Get(GetDefaultProps()->Get("path.hybridbackforward.enable")) <<
@@ -7611,6 +8738,8 @@ PropertiesUPtr PathTracer::GetDefaultProps() {
 			// 15ri BEGIN default SMS probe setting
 			Property("path.mlhero.sms.diagnostic.chainlength")(-1) <<
 			// 15ri END default SMS probe setting
+			Property("path.mlhero.sms.film.enable")(false) <<
+			Property("path.mlhero.sms.mis.enable")(false) <<
 // 15fg END
 
 			Property("path.hybridbackforward.enable")(false) <<

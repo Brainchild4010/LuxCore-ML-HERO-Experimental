@@ -1903,8 +1903,10 @@ inline bool AuditSolutionPath(luxrays::IntersectionDevice *device,
 		const float waveLength, const float time,
 		luxrays::Spectrum *glassTransmission,
 		std::array<GlassInterfaceAudit, MAX_VERTICES> *interfaceAudit,
-		const bool recordCounters = true) {
+		const bool recordCounters = true, double *nativeEventProduct = nullptr) {
 	using namespace luxrays;
+	if (nativeEventProduct)
+		*nativeEventProduct = 1.;
 	if (glassTransmission)
 		*glassTransmission = Spectrum(1.f);
 	if (vertexCount == 0u || (interfaceAudit && vertexCount > MAX_VERTICES))
@@ -1936,9 +1938,14 @@ inline bool AuditSolutionPath(luxrays::IntersectionDevice *device,
 	for (unsigned i = 0u; i < vertexCount; ++i) {
 		Spectrum transmission;
 		float directionDelta;
+		// 15ro BEGIN collect native branch masses without a fixed-size interface array
+		GlassInterfaceAudit nativeInterface;
+		auto *audit = interfaceAudit ? &(*interfaceAudit)[i] : (nativeEventProduct ? &nativeInterface : nullptr);
 		const auto outcome = AuditMaterialInterface(vertexCount, i, vertices,
-			receiver, lightPoint, waveLength, &transmission, &directionDelta,
-			interfaceAudit ? &(*interfaceAudit)[i] : nullptr);
+			receiver, lightPoint, waveLength, &transmission, &directionDelta, audit);
+		if (nativeEventProduct && outcome == MATERIAL_OK)
+			*nativeEventProduct *= audit->nativeEventMass;
+		// 15ro END collect native branch masses without a fixed-size interface array
 		if (path)
 			materialInterfaceCounters[vertexCount - 1u][i].outcomes[outcome].fetch_add(
 				1ull, std::memory_order_relaxed);

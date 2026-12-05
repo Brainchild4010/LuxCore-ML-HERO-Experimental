@@ -45,6 +45,7 @@ namespace ocl {
 class PathTracer;
 class VarianceClamping;
 struct MNEE15rbNativeMeshPrefix;
+struct SMS15scEnvironmentMis;
 
 class PathTracerThreadState {
 public:
@@ -204,6 +205,10 @@ public:
 	// 15ri BEGIN exact-length SMS probe setting
 	unsigned mlHeroSMSChainLength15ri = 0u;
 	// 15ri END exact-length SMS probe setting
+	// 15rn BEGIN isolated film mode
+	bool mlHeroSMSFilm15rn = false;
+	bool mlHeroSMSCombined15rq = false;
+	// 15rn END isolated film mode
 	bool mlHeroMNEEEye15rb;
 	bool mlHeroMNEEHybridAudit15rb;
     bool mlHeroRRGlassEtaExperiment, mlHeroRRMaterialExperiment, mlHeroRRCPUPath15fz;
@@ -244,7 +249,8 @@ private:
 	void DirectHitInfiniteLight(SceneConstRef scene, const EyePathInfo &pathInfo,
 			const luxrays::Spectrum &pathThrouput, const luxrays::Ray &ray,
 			const BSDF *bsdf, SampleResult *sampleResult, const luxrays::Spectrum *mlHeroLaneThroughput,
-			const u_int mlHeroLaneCount, const bool mlHeroPacketValid) const;
+			const u_int mlHeroLaneCount, const bool mlHeroPacketValid,
+			const SMS15scEnvironmentMis &smsEnvironmentMis) const;
 	bool CheckDirectHitVisibilityFlags(LightSourceConstRef lightSource,
 			const PathDepthInfo &depthInfo,	const BSDFEvent lastBSDFEvent) const;
 

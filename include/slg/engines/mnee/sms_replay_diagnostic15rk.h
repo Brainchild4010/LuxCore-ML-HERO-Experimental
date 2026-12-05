@@ -12,10 +12,22 @@
 // 15rk BEGIN fixed-endpoint SMS replay
 namespace slg::sms15rk {
 
+inline constexpr float slopeRadius = .08f;
+
+inline luxrays::Ray DrawSeed(std::mt19937 &rng, const luxrays::Frame &frame,
+		const luxrays::Point &origin, const float mint, const float distance, const float time) {
+	using namespace luxrays;
+	float x, y;
+	const float u0 = std::generate_canonical<float, 24>(rng);
+	const float u1 = std::generate_canonical<float, 24>(rng);
+	ConcentricSampleDisk(u0, u1, &x, &y);
+	const Vector direction = Normalize(frame.ToWorld(Vector(slopeRadius * x, slopeRadius * y, 1.f)));
+	return Ray(origin, direction, mint, distance / Dot(direction, frame.Z), time);
+}
+
 struct Replay {
 	static constexpr unsigned probabilityTrials = 512u;
 	static constexpr unsigned groups = 128u, retryLimit = 16u;
-	static constexpr float slopeRadius = .08f;
 
 	unsigned trials = 0u, matches = 0u, seedRejected = 0u, topologyRejected = 0u,
 		solverRejected = 0u, invalid = 0u, different = 0u, completed = 0u, retryWeightSum = 0u;
@@ -36,14 +48,7 @@ struct Replay {
 		std::vector<mnee15rb::Vertex> vertices(length);
 
 		const auto matchesReference = [&](std::mt19937 &rng, Replay &counters) {
-			float x, y;
-			const float u0 = std::generate_canonical<float, 24>(rng);
-			const float u1 = std::generate_canonical<float, 24>(rng);
-			ConcentricSampleDisk(u0, u1, &x, &y);
-			const Vector direction = Normalize(frame.ToWorld(Vector(slopeRadius * x, slopeRadius * y, 1.f)));
-			// Stop on the plane through the nominal seed endpoint even when the direction changes.
-			const Ray seed(nominal.o, direction, nominal.mint,
-				nominal.maxt / Dot(direction, nominal.d), nominal.time);
+			const Ray seed = DrawSeed(rng, frame, nominal.o, nominal.mint, nominal.maxt, nominal.time);
 			mnee15rb::Result result;
 			if (!mnee15rb::BuildSeed(device, scene, volume, seed, wavelength, vertices.data(),
 					&result, length, emitterMesh) || result.vertexCount != length) {
