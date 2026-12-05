@@ -1,0 +1,135 @@
+--- a/properties/config.py
++++ b/properties/config.py
+@@ -544,6 +544,40 @@
+         description="Sample refractive caustics with HERO on CPU PATH without Hybrid Light Tracing or PhotonGI",
+     )
+ 
++    # Store the method in the existing scene property so saved scenes and scripts keep their setting.
++    def _get_caustics_method(self):
++        return int(self.ml_hero_mnee_eye)
++
++    def _set_caustics_method(self, value):
++        self.ml_hero_mnee_eye = value == 1
++
++    ml_hero_caustics_method: EnumProperty(
++        name="Method",
++        items=(
++            ("OFF", "Off", "Disable HERO manifold caustics", 0),
++            ("MNEE", "MNEE", "Sample refractive caustics on CPU PATH", 1),
++        ),
++        get=_get_caustics_method,
++        set=_set_caustics_method,
++    )
++
++    ml_hero_sms_probe: BoolProperty(
++        name="SMS Path Probe",
++        default=False,
++        description="Check an exact glass transmission chain and report the results in the diagnostic log",
++    )
++
++    ml_hero_sms_chain_length: IntProperty(
++        name="Exact Chain Length",
++        default=8,
++        min=2,
++        step=2,
++        description=(
++            "Exact number of glass interfaces to check. "
++            "One closed glass slab counts as two interfaces for direct transmission"
++        ),
++    )
++
+     ml_hero_mnee_mis: BoolProperty(
+         name="MNEE MIS",
+         default=False,
+--- a/export/config.py
++++ b/export/config.py
+@@ -92,6 +92,19 @@
+         definitions["path.mlhero.enable"] = config.ml_hero_enable
+         definitions["path.mlhero.mnee.eye.enable"] = bool(
+             luxcore_engine == "PATHCPU" and config.ml_hero_enable and config.ml_hero_mnee_eye
++        )
++        sms_length = config.ml_hero_sms_chain_length
++        definitions["path.mlhero.sms.diagnostic.chainlength"] = (
++            sms_length
++            if (
++                config.ml_hero_diagnostics
++                and config.ml_hero_sms_probe
++                and definitions["path.mlhero.mnee.eye.enable"]
++                and not definitions.get("path.hybridbackforward.enable", False)
++                and not config.photongi.enabled
++                and sms_length % 2 == 0
++            )
++            else 0
+         )
+         definitions["path.mlhero.mnee.meshmis.enable"] = bool(
+             definitions["path.mlhero.mnee.eye.enable"]
+--- a/ui/render/config.py
++++ b/ui/render/config.py
+@@ -70,13 +70,6 @@
+         layout.prop(config, "ml_hero_enable", text="ML HERO Spectral")
+ 
+         if config.ml_hero_enable:
+-            row = layout.row()
+-            row.enabled = (
+-                config.engine == "PATH"
+-                and config.device == "CPU"
+-                and not config.path.hybridbackforward_enable
+-            )
+-            row.prop(config, "ml_hero_mnee_eye")
+             layout.prop(config, "ml_hero_sampling_mode", text="HERO Sampling")
+             layout.prop(config, "ml_hero_wavelength_count", text="HERO Wavelengths")
+             layout.prop(config, "ml_hero_glass_mode", text="Glass Mode")
+@@ -105,6 +98,28 @@
+             layout.label(text="Mode: LuxCore Standard")
+ 
+ 
++class LUXCORE_RENDER_PT_ml_hero_caustics(RenderButtonsPanel, Panel):
++    COMPAT_ENGINES = {"LUXCORE"}
++    bl_label = "Caustics"
++    bl_parent_id = "LUXCORE_RENDER_PT_ml_hero"
++
++    def draw(self, context):
++        layout = self.layout
++        config = context.scene.luxcore.config
++        layout.use_property_split = True
++        layout.use_property_decorate = False
++
++        col = layout.column()
++        col.enabled = (
++            config.ml_hero_enable
++            and config.engine == "PATH"
++            and config.device == "CPU"
++            and not config.path.hybridbackforward_enable
++            and not config.photongi.enabled
++        )
++        col.prop(config, "ml_hero_caustics_method")
++
++
+ class LUXCORE_RENDER_PT_ml_hero_diagnostics(RenderButtonsPanel, Panel):
+     COMPAT_ENGINES = {"LUXCORE"}
+     bl_label = "ML HERO Diagnostics"
+@@ -135,6 +150,14 @@
+             and not config.path.hybridbackforward_enable
+         )
+         row.prop(config, "ml_hero_mnee_mis")
++
++        probe = layout.column()
++        probe.enabled = row.enabled and config.ml_hero_diagnostics and not config.photongi.enabled
++        probe.prop(config, "ml_hero_sms_probe")
++        if config.ml_hero_sms_probe:
++            probe.prop(config, "ml_hero_sms_chain_length")
++            if config.ml_hero_sms_chain_length % 2:
++                probe.label(text="Enter an even number of glass interfaces", icon="ERROR")
+ 
+         info = layout.box()
+         info.label(text="Current: lightweight active research checks", icon="INFO")
+--- a/ui/render/__init__.py
++++ b/ui/render/__init__.py
+@@ -17,6 +17,7 @@
+     config.LUXCORE_RENDER_PT_add_light_tracing,
+     config.LUXCORE_RENDER_PT_lightpaths_clamping,
+     config.LUXCORE_RENDER_PT_ml_hero,
++    config.LUXCORE_RENDER_PT_ml_hero_caustics,
+     config.LUXCORE_RENDER_PT_ml_hero_diagnostics,
+     debug.LUXCORE_RENDER_PT_debug_settings,
+     denoiser.LUXCORE_RENDER_PT_denoiser,

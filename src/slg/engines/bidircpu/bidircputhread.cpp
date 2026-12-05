@@ -34415,7 +34415,7 @@ void BiDirCPURenderEngine::PrepareMLHeroDiagnostics15kd() {
         }
         // 15gb: always create a compact baseline for BIDIR, even with HERO OFF.
         const bool logReady15gb = engine->mlHeroDiagnostics &&
-            slg::mlhero15gb::Begin("BIDIR", engine->mlHeroEnabled, ML_HERO_BUILD, ML_HERO_TEST_PHASE);
+            slg::mlhero15gb::Begin("BIDIR", engine->mlHeroEnabled, ML_HERO_BUILD);
         FILE *f = logReady15gb ? MLHeroOpenAnyLog15gj("w") : nullptr;
         if (f) {
             fprintf(f, "ML HERO 15gb RUN: engine=BIDIR heroEnabled=%u diagnostics=%u current=%u legacy=%u heavy=%u wavelengths=%u seed=%u\n",

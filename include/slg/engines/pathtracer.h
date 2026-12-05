@@ -162,7 +162,7 @@ public:
 	void LogMLHeroMatteTranslucent15fg(const u_int threadIndex) const;
 // 15fg END
 	// 15rb BEGIN passive MNEE foundation diagnostic
-	void ResetMNEEDiagnostic15rb() const;
+	void ResetMNEEDiagnostic15rb(FilmConstRef film) const;
 	void LogMNEEDiagnostic15rb(FilmConstRef film) const;
 	// 15rb END
 
@@ -201,6 +201,9 @@ public:
 	bool mlHeroMNEEAvailable15rb;
 	bool mlHeroMNEEDiagnostic15rb;
 	bool mlHeroMNEEMeshFilm15rb = false;
+	// 15ri BEGIN exact-length SMS probe setting
+	unsigned mlHeroSMSChainLength15ri = 0u;
+	// 15ri END exact-length SMS probe setting
 	bool mlHeroMNEEEye15rb;
 	bool mlHeroMNEEHybridAudit15rb;
     bool mlHeroRRGlassEtaExperiment, mlHeroRRMaterialExperiment, mlHeroRRCPUPath15fz;

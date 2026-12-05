@@ -41,6 +41,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <vector>
 
 #include "luxrays/core/intersectiondevice.h"
 #include "slg/bsdf/bsdf.h"
@@ -669,10 +670,26 @@ inline bool ComputeConstraintDerivatives(const unsigned vertexCount,
 	return true;
 }
 
+// Preserve stack storage for the existing MNEE paths. Longer paths use
+// their actual length rather than enlarging every per-ray scratch buffer.
+template <typename T, unsigned inlineCapacity = MAX_VERTICES>
+class ChainScratch {
+public:
+	explicit ChainScratch(const unsigned size) :
+		overflow(size > inlineCapacity ? size : 0u) {}
+
+	T *data() { return overflow.empty() ? local.data() : overflow.data(); }
+	T &operator[](const unsigned index) { return data()[index]; }
+
+private:
+	std::array<T, inlineCapacity> local;
+	std::vector<T> overflow;
+};
+
 inline bool SolveConstraintSystem(const unsigned vertexCount,
 		Vertex *vertices, Vec2 *dx) {
-	std::array<Mat2, MAX_VERTICES> inverseL;
-	std::array<Vec2, MAX_VERTICES> rhs;
+	ChainScratch<Mat2> inverseL(vertexCount);
+	ChainScratch<Vec2> rhs(vertexCount);
 	Mat2 lk = vertices[0].b;
 	if (!Inverse(lk, &inverseL[0]))
 		return false;
@@ -720,7 +737,7 @@ inline TransferOutcome ComputeTransferDiagnostics(const unsigned vertexCount,
 		return TRANSFER_INVALID_LIGHT_SURFACE;
 	const Vector lightN = lightNormal / lightNormalLength;
 
-	std::array<Mat2, MAX_VERTICES - 1u> upper;
+	ChainScratch<Mat2, MAX_VERTICES - 1u> upper(vertexCount - 1u);
 	Mat2 inverseL;
 	Mat2 lk = vertices[0].b;
 	float lkDet = Determinant(lk);
@@ -1858,9 +1875,10 @@ inline MaterialOutcome AuditMaterialInterface(const unsigned vertexCount,
 	if (transportFactor <= 0.f || multiplier.Black())
 		return MATERIAL_ZERO_TRANSMISSION;
 
-	materialInterfaceCounters[vertexCount - 1u][interfaceIndex]
-		.directionDelta[ClassifyDirectionDelta(directionDelta)].fetch_add(
-			1ull, std::memory_order_relaxed);
+	if (vertexCount <= MAX_VERTICES)
+		materialInterfaceCounters[vertexCount - 1u][interfaceIndex]
+			.directionDelta[ClassifyDirectionDelta(directionDelta)].fetch_add(
+				1ull, std::memory_order_relaxed);
 	if (transmission)
 		// The helper was called with samplePdfW=1. Its multiplier is
 		// Kt times physical radiance transport. MNEE solves transmission
@@ -1889,14 +1907,17 @@ inline bool AuditSolutionPath(luxrays::IntersectionDevice *device,
 	using namespace luxrays;
 	if (glassTransmission)
 		*glassTransmission = Spectrum(1.f);
-	auto &path = solutionPathCounters[vertexCount - 1u];
-	if (recordCounters)
-		path.audited.fetch_add(1ull, std::memory_order_relaxed);
+	if (vertexCount == 0u || (interfaceAudit && vertexCount > MAX_VERTICES))
+		return false;
+	const bool hasLegacyCounters = recordCounters && vertexCount <= MAX_VERTICES;
+	auto *path = hasLegacyCounters ? &solutionPathCounters[vertexCount - 1u] : nullptr;
+	if (path)
+		path->audited.fetch_add(1ull, std::memory_order_relaxed);
 	bool geometryComplete = true;
 	for (unsigned i = 0u; i < vertexCount; ++i) {
 		const luxrays::Point &origin = (i == 0u) ? receiver : vertices[i - 1u].p;
 		const auto outcome = TraceExpectedGlassSegment(device, origin, vertices[i], time);
-		if (recordCounters)
+		if (path)
 			solutionSegmentCounters[vertexCount - 1u][i].outcomes[outcome].fetch_add(
 				1ull, std::memory_order_relaxed);
 		geometryComplete &= (outcome == SOLUTION_SEGMENT_EXACT_TRIANGLE) ||
@@ -1905,11 +1926,11 @@ inline bool AuditSolutionPath(luxrays::IntersectionDevice *device,
 	const auto lightOutcome = TraceLightSegment(device,
 		vertices[vertexCount - 1u].p, lightPoint,
 		vertices[vertexCount - 1u].meshIndex, time);
-	if (recordCounters)
-		path.light[lightOutcome].fetch_add(1ull, std::memory_order_relaxed);
+	if (path)
+		path->light[lightOutcome].fetch_add(1ull, std::memory_order_relaxed);
 	geometryComplete &= lightOutcome == LIGHT_SEGMENT_CLEAR;
-	if (recordCounters && geometryComplete)
-		path.geometryComplete.fetch_add(1ull, std::memory_order_relaxed);
+	if (path && geometryComplete)
+		path->geometryComplete.fetch_add(1ull, std::memory_order_relaxed);
 
 	bool materialComplete = true;
 	for (unsigned i = 0u; i < vertexCount; ++i) {
@@ -1918,7 +1939,7 @@ inline bool AuditSolutionPath(luxrays::IntersectionDevice *device,
 		const auto outcome = AuditMaterialInterface(vertexCount, i, vertices,
 			receiver, lightPoint, waveLength, &transmission, &directionDelta,
 			interfaceAudit ? &(*interfaceAudit)[i] : nullptr);
-		if (recordCounters)
+		if (path)
 			materialInterfaceCounters[vertexCount - 1u][i].outcomes[outcome].fetch_add(
 				1ull, std::memory_order_relaxed);
 		const bool interfaceValid = (outcome == MATERIAL_OK) &&
@@ -1927,10 +1948,10 @@ inline bool AuditSolutionPath(luxrays::IntersectionDevice *device,
 		if (interfaceValid && glassTransmission)
 			*glassTransmission *= transmission;
 	}
-	if (recordCounters && materialComplete)
-		path.materialComplete.fetch_add(1ull, std::memory_order_relaxed);
-	if (recordCounters && geometryComplete && materialComplete)
-		path.fullyValid.fetch_add(1ull, std::memory_order_relaxed);
+	if (path && materialComplete)
+		path->materialComplete.fetch_add(1ull, std::memory_order_relaxed);
+	if (path && geometryComplete && materialComplete)
+		path->fullyValid.fetch_add(1ull, std::memory_order_relaxed);
 	return geometryComplete && materialComplete && glassTransmission &&
 		!glassTransmission->Black() && !glassTransmission->IsNaN() &&
 		!glassTransmission->IsInf() && !glassTransmission->IsNeg();
@@ -1990,7 +2011,8 @@ inline ProjectionOutcome ProjectVertex(luxrays::IntersectionDevice *device, Scen
 
 inline bool BuildSeed(luxrays::IntersectionDevice *device, SceneConstRef scene,
 		const PathVolumeInfo &pathVolume, const luxrays::Ray &seedRay, const float wavelength,
-		Vertex *vertices, Result *result) {
+		Vertex *vertices, Result *result, const unsigned vertexCapacity = MAX_VERTICES,
+		const unsigned seedEndpointMesh = std::numeric_limits<unsigned>::max()) {
 	using namespace luxrays;
 	Ray ray(seedRay);
 	PathVolumeInfo volume(pathVolume);
@@ -1999,12 +2021,16 @@ inline bool BuildSeed(luxrays::IntersectionDevice *device, SceneConstRef scene,
 		RayHit hit;
 		if (!device->TraceRay(&ray, &hit))
 			break;
+		// 15rk BEGIN optional emitter termination for perturbed seeds
+		if (hit.meshIndex == seedEndpointMesh)
+			break;
+		// 15rk END optional emitter termination for perturbed seeds
 		BSDF bsdf(false, false, scene, ray, hit, .5f, &volume);
 		if (bsdf.GetMaterialType() != GLASS) {
 			result->failure = count ? FAIL_NON_GLASS_BLOCKER : FAIL_NO_GLASS;
 			return false;
 		}
-		if (count >= MAX_VERTICES) {
+		if (count >= vertexCapacity) {
 			result->failure = FAIL_VERTEX_OVERFLOW;
 			return false;
 		}
@@ -2050,10 +2076,17 @@ inline bool NewtonSolve(luxrays::IntersectionDevice *device, SceneConstRef scene
 		Vertex *vertices, Result *result, const float wavelength,
 		NewtonNoProgressAudit *audit, const float threshold = SOLVER_THRESHOLD,
 		const bool recordTerminalProjection = true,
-		NewtonTerminalProjection *terminalProjection = nullptr) {
+		NewtonTerminalProjection *terminalProjection = nullptr, const bool preserveInterfaces = false) {
 	using namespace luxrays;
-	std::array<Vec2, MAX_VERTICES> dx;
-	std::array<Vertex, MAX_VERTICES> tentative;
+	if (result->vertexCount == 0u) {
+		result->failure = FAIL_NO_GLASS;
+		return false;
+	}
+	ChainScratch<Vec2> dx(result->vertexCount);
+	ChainScratch<Vertex> tentative(result->vertexCount);
+	if (result->vertexCount > MAX_VERTICES) {
+		audit = nullptr;
+	}
 	float beta = .1f;
 	bool reduceStep = false;
 	bool resolveConstraint = true;
@@ -2115,6 +2148,14 @@ inline bool NewtonSolve(luxrays::IntersectionDevice *device, SceneConstRef scene
 				reduceStep = true;
 				reductionReason = FAIL_PROJECTION;
 				projectionFailure = outcome;
+				failedInterface = i;
+				break;
+			}
+			if (preserveInterfaces &&
+					(tentative[i].materialHitPoint.intoObject != v.materialHitPoint.intoObject ||
+						Dot(tentative[i].ng, v.ng) < 1.f - 1e-5f)) {
+				reduceStep = true;
+				reductionReason = FAIL_TRANSMISSION;
 				failedInterface = i;
 				break;
 			}
@@ -2198,7 +2239,8 @@ inline bool NewtonSolve(luxrays::IntersectionDevice *device, SceneConstRef scene
 				result->failure = (reductionReason == FAIL_NONE) ?
 					FAIL_STEP_SIZE : reductionReason;
 				// Count the terminal cause once, after the last retry.
-				if (recordTerminalProjection && result->failure == FAIL_PROJECTION) {
+				if (recordTerminalProjection && result->vertexCount <= MAX_VERTICES &&
+						result->failure == FAIL_PROJECTION) {
 					terminalProjectionCounters[result->vertexCount - 1u][failedInterface]
 						[projectionFailure].fetch_add(1ull, std::memory_order_relaxed);
 					if (projectionFailure == PROJECTION_RAY_MISS)

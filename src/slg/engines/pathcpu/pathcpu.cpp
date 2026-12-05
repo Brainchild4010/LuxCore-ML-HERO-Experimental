@@ -132,7 +132,7 @@ void PathCPURenderEngine::StartLockLess() {
 
 	pathTracer.ParseOptions(cfg, *GetDefaultProps());
 	// 15rb: reset once before any worker can enter DirectLightSampling().
-	pathTracer.ResetMNEEDiagnostic15rb();
+	pathTracer.ResetMNEEDiagnostic15rb(GetFilm());
 
 	if (pathTracer.hybridBackForwardEnable)
 		lightSamplerSharedData = MetropolisSamplerSharedData::FromProperties(Properties(), seedBaseGenerator, GetFilm());

@@ -19,7 +19,7 @@ inline std::mutex &PathMutex() { static std::mutex m; return m; }
 inline std::chrono::steady_clock::time_point &StartTime() { static auto t = std::chrono::steady_clock::now(); return t; }
 inline std::string &ActivePath() { static std::string p; return p; }
 inline const char *FilePath() { return ActivePath().c_str(); }
-inline bool Begin(const char *engine, const bool hero, const char *build, const char *phase) {
+inline bool Begin(const char *engine, const bool hero, const char *build) {
     std::lock_guard<std::mutex> guard(PathMutex());
     namespace fs = std::filesystem;
     const fs::path dir("C:\\LuxCoreCustom");
@@ -38,7 +38,7 @@ inline bool Begin(const char *engine, const bool hero, const char *build, const 
     static std::atomic<unsigned long long> runSerial{0};
     const auto serial = ++runSerial;
     std::ostringstream name;
-    name << "ML_" << build << '_' << phase << '_' << engine << '_'
+    name << "ML_" << build << '_' << engine << '_'
          << (hero ? "ON" : "OFF") << '_' << std::put_time(&tmValue, "%Y%m%d_%H%M%S")
          << '_' << std::setw(6) << std::setfill('0') << micros << '_' << serial << ".log";
     const fs::path fullPath = dir / name.str();
