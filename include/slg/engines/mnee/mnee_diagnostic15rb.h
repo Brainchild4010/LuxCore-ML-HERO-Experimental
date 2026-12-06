@@ -190,6 +190,26 @@ struct NewtonTerminalProjection {
 	luxrays::Vector sourceNormal;
 };
 
+// 15sq BEGIN classify the terminal Newton transmission rejection
+enum NewtonTransmissionOutcome : unsigned {
+	NEWTON_TRANS_UNKNOWN,
+	NEWTON_TRANS_SIDE,
+	NEWTON_TRANS_PLANE,
+	NEWTON_TRANS_SIDE_AND_PLANE,
+	NEWTON_TRANS_GEOMETRIC_HEMISPHERE,
+	NEWTON_TRANS_SHADING_HEMISPHERE,
+	NEWTON_TRANS_COUNT
+};
+
+struct NewtonTerminalTransmission {
+	NewtonTransmissionOutcome outcome = NEWTON_TRANS_UNKNOWN;
+	unsigned interfaceIndex = 0u;
+	// 15sr BEGIN status of the diagnostic search past the rejected face
+	ProjectionOutcome laterProjection = PROJECTION_OUTCOME_COUNT;
+	// 15sr END status of the diagnostic search past the rejected face
+};
+// 15sq END classify the terminal Newton transmission rejection
+
 enum TransferOutcome : unsigned {
 	TRANSFER_OK,
 	TRANSFER_INVALID_LIGHT_SURFACE,
@@ -364,7 +384,14 @@ struct GlassInterfaceAudit {
 struct ActiveResult {
 	luxrays::Spectrum incomingRadiance;
 	luxrays::Spectrum receiverEval, glassTransmission;
+	// 15sv: direction of the solved connection for spectral receiver evaluation
+	luxrays::Vector receiverDirection;
 	std::array<GlassInterfaceAudit, MAX_VERTICES> glassInterfaces{};
+	std::vector<GlassInterfaceAudit> extendedGlassInterfaces;
+
+	const GlassInterfaceAudit &GlassInterface(const unsigned index) const {
+		return extendedGlassInterfaces.empty() ? glassInterfaces[index] : extendedGlassInterfaces[index];
+	}
 	bool solverConverged = false;
 	bool solverNoProgress = false;
 	BSDFEvent receiverEvent = NONE;
@@ -582,7 +609,7 @@ inline float ConstraintResidual(const unsigned vertexCount,
 
 inline bool ComputeConstraintDerivatives(const unsigned vertexCount,
 		Vertex *vertices, const luxrays::Point &receiver,
-		const luxrays::Point &lightPoint) {
+		const luxrays::Point &lightPoint, const bool shadingNormalIor = false) {
 	using namespace luxrays;
 	for (unsigned i = 0u; i < vertexCount; ++i) {
 		Vertex &v = vertices[i];
@@ -601,7 +628,7 @@ inline bool ComputeConstraintDerivatives(const unsigned vertexCount,
 		wo *= ilo;
 
 		float eta = v.eta;
-		if (Dot(wi, v.ng) < 0.f)
+		if (Dot(wi, shadingNormalIor ? v.n : v.ng) < 0.f)
 			eta = 1.f / eta;
 		Vector h = -(wi + eta * wo);
 		const float hLength = h.Length();
@@ -727,7 +754,7 @@ inline TransferOutcome ComputeTransferDiagnostics(const unsigned vertexCount,
 		Vertex *vertices, const luxrays::Point &receiver,
 		const luxrays::Point &lightPoint, const luxrays::Vector &lightNormal,
 		const bool lightSurfaceValid, float *dx1DxLight, float *dhDx,
-		float *rawGeometry) {
+		float *rawGeometry, const bool geometricChart = false) {
 	using namespace luxrays;
 	if (!lightSurfaceValid || !Finite(lightNormal))
 		return TRANSFER_INVALID_LIGHT_SURFACE;
@@ -745,7 +772,9 @@ inline TransferOutcome ComputeTransferDiagnostics(const unsigned vertexCount,
 		return TRANSFER_NON_FINITE;
 	if (fabsf(lkDet) < MIN_DETERMINANT || !Inverse(lk, &inverseL))
 		return TRANSFER_SINGULAR_MATRIX;
-	float detDhDx = lkDet;
+	// The block determinant is diagnostic. Its magnitude can exceed float range
+	// even when the endpoint transfer and its geometry factor are finite.
+	double logAbsDetDhDx = std::log(std::abs(static_cast<double>(lkDet)));
 
 	for (unsigned k = 1u; k < vertexCount; ++k) {
 		upper[k - 1u] = Mul(inverseL, vertices[k - 1u].c);
@@ -755,9 +784,7 @@ inline TransferOutcome ComputeTransferDiagnostics(const unsigned vertexCount,
 			return TRANSFER_NON_FINITE;
 		if (fabsf(lkDet) < MIN_DETERMINANT || !Inverse(lk, &inverseL))
 			return TRANSFER_SINGULAR_MATRIX;
-		detDhDx *= lkDet;
-		if (!std::isfinite(detDhDx))
-			return TRANSFER_NON_FINITE;
+		logAbsDetDhDx += std::log(std::abs(static_cast<double>(lkDet)));
 	}
 
 	const Vertex &last = vertices[vertexCount - 1u];
@@ -777,7 +804,7 @@ inline TransferOutcome ComputeTransferDiagnostics(const unsigned vertexCount,
 	wi /= wiLength;
 
 	float eta = last.eta;
-	if (Dot(wi, last.ng) < 0.f)
+	if (Dot(wi, geometricChart ? last.n : last.ng) < 0.f)
 		eta = 1.f / eta;
 	Vector wo = lightPoint - last.p;
 	float woLength = wo.Length();
@@ -805,14 +832,16 @@ inline TransferOutcome ComputeTransferDiagnostics(const unsigned vertexCount,
 	for (int k = static_cast<int>(vertexCount) - 2; k >= 0; --k)
 		transfer = Scale(Mul(upper[k], transfer), -1.f);
 	*dx1DxLight = fabsf(Determinant(transfer));
-	*dhDx = fabsf(detDhDx);
+	const double largestReportedDet = std::numeric_limits<float>::max();
+	*dhDx = logAbsDetDhDx >= std::log(largestReportedDet) ?
+		std::numeric_limits<float>::max() : static_cast<float>(std::exp(logAbsDetDhDx));
 
 	Vector receiverDirection = vertices[0].p - receiver;
 	const float receiverDistance = receiverDirection.Length();
 	if (!std::isfinite(receiverDistance) || receiverDistance < MIN_DISTANCE)
 		return TRANSFER_INVALID_GEOMETRY;
 	receiverDirection /= receiverDistance;
-	const float dw0Dx1 = fabsf(Dot(receiverDirection, vertices[0].n)) /
+	const float dw0Dx1 = fabsf(Dot(receiverDirection, geometricChart ? vertices[0].ng : vertices[0].n)) /
 		(receiverDistance * receiverDistance);
 	*rawGeometry = dw0Dx1 * *dx1DxLight;
 	if (!std::isfinite(*dx1DxLight) || !std::isfinite(*dhDx) ||
@@ -1903,7 +1932,8 @@ inline bool AuditSolutionPath(luxrays::IntersectionDevice *device,
 		const float waveLength, const float time,
 		luxrays::Spectrum *glassTransmission,
 		std::array<GlassInterfaceAudit, MAX_VERTICES> *interfaceAudit,
-		const bool recordCounters = true, double *nativeEventProduct = nullptr) {
+		const bool recordCounters = true, double *nativeEventProduct = nullptr,
+		GlassInterfaceAudit *extendedAudit = nullptr) {
 	using namespace luxrays;
 	if (nativeEventProduct)
 		*nativeEventProduct = 1.;
@@ -1940,7 +1970,8 @@ inline bool AuditSolutionPath(luxrays::IntersectionDevice *device,
 		float directionDelta;
 		// 15ro BEGIN collect native branch masses without a fixed-size interface array
 		GlassInterfaceAudit nativeInterface;
-		auto *audit = interfaceAudit ? &(*interfaceAudit)[i] : (nativeEventProduct ? &nativeInterface : nullptr);
+		auto *audit = interfaceAudit ? &(*interfaceAudit)[i] :
+			(extendedAudit ? &extendedAudit[i] : (nativeEventProduct ? &nativeInterface : nullptr));
 		const auto outcome = AuditMaterialInterface(vertexCount, i, vertices,
 			receiver, lightPoint, waveLength, &transmission, &directionDelta, audit);
 		if (nativeEventProduct && outcome == MATERIAL_OK)
@@ -1967,7 +1998,10 @@ inline bool AuditSolutionPath(luxrays::IntersectionDevice *device,
 inline ProjectionOutcome ProjectVertex(luxrays::IntersectionDevice *device, SceneConstRef scene,
 		const PathVolumeInfo &pathVolume, const luxrays::Point &origin,
 		const luxrays::Point &tentativePoint, const Vertex &source,
-		const float time, const float wavelength, Vertex *projected, ProjectionDiagnostic *diagnostic) {
+		const float time, const float wavelength, Vertex *projected, ProjectionDiagnostic *diagnostic,
+		// 15sr BEGIN optional probe for the expected interface
+		const bool findMatchingInterface = false) {
+	// 15sr END optional probe for the expected interface
 	using namespace luxrays;
 	if (diagnostic)
 		*diagnostic = ProjectionDiagnostic();
@@ -2006,8 +2040,14 @@ inline ProjectionOutcome ProjectVertex(luxrays::IntersectionDevice *device, Scen
 			return i == 0u ? PROJECTION_RAY_MISS : PROJECTION_MISS_AFTER_OTHER_MESH;
 		if (hit.meshIndex == source.meshIndex) {
 			BSDF bsdf(false, false, scene, ray, hit, .5f, &volume);
-			return SetupVertex(bsdf, hit.meshIndex, wavelength, projected) ?
-				PROJECTION_OK : PROJECTION_VERTEX_SETUP;
+			// 15sr BEGIN skip mismatched faces only during the probe
+			if (!SetupVertex(bsdf, hit.meshIndex, wavelength, projected))
+				return PROJECTION_VERTEX_SETUP;
+			if (!findMatchingInterface ||
+					(projected->materialHitPoint.intoObject == source.materialHitPoint.intoObject &&
+						Dot(projected->ng, source.ng) >= 1.f - 1e-5f))
+				return PROJECTION_OK;
+			// 15sr END skip mismatched faces only during the probe
 		}
 		ray.mint = hit.t + MachineEpsilon::E(hit.t);
 		if (ray.mint >= ray.maxt)
@@ -2083,7 +2123,12 @@ inline bool NewtonSolve(luxrays::IntersectionDevice *device, SceneConstRef scene
 		Vertex *vertices, Result *result, const float wavelength,
 		NewtonNoProgressAudit *audit, const float threshold = SOLVER_THRESHOLD,
 		const bool recordTerminalProjection = true,
-		NewtonTerminalProjection *terminalProjection = nullptr, const bool preserveInterfaces = false) {
+		NewtonTerminalProjection *terminalProjection = nullptr, const bool preserveInterfaces = false,
+		bool (*prepareVertex)(Vertex &) = nullptr,
+		NewtonTerminalTransmission *terminalTransmission = nullptr,
+		// 15ss BEGIN optional later projection in the diagnostic replay
+		const bool replayLaterProjection = false) {
+	// 15ss END optional later projection in the diagnostic replay
 	using namespace luxrays;
 	if (result->vertexCount == 0u) {
 		result->failure = FAIL_NO_GLASS;
@@ -2109,7 +2154,7 @@ inline bool NewtonSolve(luxrays::IntersectionDevice *device, SceneConstRef scene
 		result->iterations = iteration + 1u;
 		if (resolveConstraint) {
 			if (!ComputeConstraintDerivatives(result->vertexCount, vertices,
-					receiverBsdf.hitPoint.p, lightPoint)) {
+					receiverBsdf.hitPoint.p, lightPoint, prepareVertex != nullptr)) {
 				result->failure = FAIL_CONSTRAINT;
 				return false;
 			}
@@ -2158,11 +2203,45 @@ inline bool NewtonSolve(luxrays::IntersectionDevice *device, SceneConstRef scene
 				failedInterface = i;
 				break;
 			}
+			if (prepareVertex && !prepareVertex(tentative[i])) {
+				reduceStep = true;
+				reductionReason = FAIL_VERTEX_SETUP;
+				failedInterface = i;
+				break;
+			}
+			// 15ss BEGIN try the later face only during the diagnostic replay
+			if (replayLaterProjection && preserveInterfaces && Dot(tentative[i].ng, v.ng) < 1.f - 1e-5f) {
+				Vertex matching;
+				if (ProjectVertex(device, scene, pathVolume, origin, tentativePoint,
+						v, time, wavelength, &matching, nullptr, true) == PROJECTION_OK &&
+						(!prepareVertex || prepareVertex(matching)))
+					tentative[i] = matching;
+			}
+			// 15ss END try the later face only during the diagnostic replay
 			if (preserveInterfaces &&
 					(tentative[i].materialHitPoint.intoObject != v.materialHitPoint.intoObject ||
 						Dot(tentative[i].ng, v.ng) < 1.f - 1e-5f)) {
 				reduceStep = true;
 				reductionReason = FAIL_TRANSMISSION;
+				// 15sq BEGIN distinguish the side and plane checks
+				if (terminalTransmission && beta * .5f < MINIMUM_STEP_SIZE) {
+					const bool changesSide = tentative[i].materialHitPoint.intoObject != v.materialHitPoint.intoObject;
+					const bool changesPlane = Dot(tentative[i].ng, v.ng) < 1.f - 1e-5f;
+					*terminalTransmission = {changesSide ?
+						(changesPlane ? NEWTON_TRANS_SIDE_AND_PLANE : NEWTON_TRANS_SIDE) :
+						NEWTON_TRANS_PLANE, i};
+					// 15sr BEGIN probe the same ray segment after a normal mismatch
+					if (changesPlane) {
+						Vertex matching;
+						auto &status = terminalTransmission->laterProjection;
+						status = ProjectVertex(device, scene, pathVolume, origin, tentativePoint,
+							v, time, wavelength, &matching, nullptr, true);
+						if (status == PROJECTION_OK && prepareVertex && !prepareVertex(matching))
+							status = PROJECTION_VERTEX_SETUP;
+					}
+					// 15sr END probe the same ray segment after a normal mismatch
+				}
+				// 15sq END distinguish the side and plane checks
 				failedInterface = i;
 				break;
 			}
@@ -2208,6 +2287,11 @@ inline bool NewtonSolve(luxrays::IntersectionDevice *device, SceneConstRef scene
 				if (Dot(v.n, wi) * Dot(v.n, wo) >= 0.f) {
 					reduceStep = true;
 					reductionReason = FAIL_TRANSMISSION;
+					// 15sq BEGIN distinguish geometric and shading hemispheres
+					if (terminalTransmission && beta * .5f < MINIMUM_STEP_SIZE)
+						*terminalTransmission = {Dot(v.ng, wi) * Dot(v.ng, wo) >= 0.f ?
+							NEWTON_TRANS_GEOMETRIC_HEMISPHERE : NEWTON_TRANS_SHADING_HEMISPHERE, i};
+					// 15sq END distinguish geometric and shading hemispheres
 					break;
 				}
 			}
@@ -2220,7 +2304,7 @@ inline bool NewtonSolve(luxrays::IntersectionDevice *device, SceneConstRef scene
 			// coupled Newton step. Check the complete projected chain.
 			float trialResidual = 0.f;
 			bool residualValid = ComputeConstraintDerivatives(result->vertexCount, tentative.data(),
-				receiverBsdf.hitPoint.p, lightPoint);
+				receiverBsdf.hitPoint.p, lightPoint, prepareVertex != nullptr);
 			if (residualValid) {
 				trialResidual = ConstraintResidual(result->vertexCount, tentative.data());
 				residualValid = std::isfinite(trialResidual);
@@ -2281,7 +2365,7 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
 		const float lightPickPdf, const luxrays::Spectrum &lightRadiance,
 		const unsigned replayMaxDepth, ActiveResult *activeResult,
 		NewtonNoProgressAudit *noProgressAudit = nullptr,
-		const luxrays::Ray *primaryCameraRay = nullptr) {
+		const luxrays::Ray *primaryCameraRay = nullptr, const unsigned vertexBudget = MAX_VERTICES) {
 	using namespace luxrays;
 	if (activeResult)
 		*activeResult = ActiveResult();
@@ -2305,8 +2389,8 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
 		~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
 	} spectralScope;
 	Result result;
-	std::array<Vertex, MAX_VERTICES> vertices;
-	if (!BuildSeed(device, scene, pathVolume, seedRay, waveLength, vertices.data(), &result)) {
+	ChainScratch<Vertex> vertices(vertexBudget);
+	if (!BuildSeed(device, scene, pathVolume, seedRay, waveLength, vertices.data(), &result, vertexBudget)) {
 		RecordFailure(result.failure);
 		activeCounters.outcomes[ACTIVE_REJECT_SOLVER].fetch_add(1ull,
 			std::memory_order_relaxed);
@@ -2336,9 +2420,14 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
 		RecordTransferDiagnostics(result.vertexCount, outcome, dx1DxLight, dhDx,
 			rawGeometry);
 		Spectrum glassTransmission;
+		if (activeResult && result.vertexCount > MAX_VERTICES)
+			activeResult->extendedGlassInterfaces.resize(result.vertexCount);
 		const bool solutionValid = AuditSolutionPath(device, result.vertexCount,
 			vertices.data(), receiverBsdf.hitPoint.p, lightPoint, waveLength,
-			seedRay.time, &glassTransmission, activeResult ? &activeResult->glassInterfaces : nullptr);
+			seedRay.time, &glassTransmission,
+			activeResult && result.vertexCount <= MAX_VERTICES ? &activeResult->glassInterfaces : nullptr,
+			true, nullptr, activeResult && result.vertexCount > MAX_VERTICES ?
+				activeResult->extendedGlassInterfaces.data() : nullptr);
 		if (outcome != TRANSFER_OK)
 			activeCounters.outcomes[ACTIVE_REJECT_TRANSFER].fetch_add(1ull,
 				std::memory_order_relaxed);
@@ -2401,6 +2490,7 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
 							const double powerDenominator = mneePdf2 + receiverPdf2;
 							activeResult->incomingRadiance = incomingRadiance;
 							activeResult->receiverEval = receiverEval;
+							activeResult->receiverDirection = receiverDirection;
 							activeResult->glassTransmission = glassTransmission;
 							activeResult->receiverEvent = receiverEvent;
 							activeResult->geometryFactor = rawGeometry;
@@ -2416,7 +2506,7 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
 							activeResult->solvedEmissionCos =
 								(std::isfinite(edgeLength) && edgeLength > 0.f) ?
 									luxrays::Dot(lightNormal, lightToGlass / edgeLength) : 0.f;
-							if (result.vertexCount < replayMaxDepth &&
+							if (result.vertexCount <= MAX_VERTICES && result.vertexCount < replayMaxDepth &&
 									!receiverBsdf.IsVolume() && !receiverBsdf.IsDelta() &&
 									(receiverEvent & REFLECT) && !(receiverEvent & TRANSMIT) &&
 									std::isfinite(activeResult->solvedEmissionCos) &&

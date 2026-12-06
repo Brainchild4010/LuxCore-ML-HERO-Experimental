@@ -163,8 +163,8 @@ public:
 	void LogMLHeroMatteTranslucent15fg(const u_int threadIndex) const;
 // 15fg END
 	// 15rb BEGIN passive MNEE foundation diagnostic
-	void ResetMNEEDiagnostic15rb(FilmConstRef film) const;
-	void LogMNEEDiagnostic15rb(FilmConstRef film) const;
+	void ResetMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) const;
+	void LogMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) const;
 	// 15rb END
 
 
@@ -208,6 +208,7 @@ public:
 	// 15rn BEGIN isolated film mode
 	bool mlHeroSMSFilm15rn = false;
 	bool mlHeroSMSCombined15rq = false;
+	unsigned mlHeroSMSMaxChain15sf = 8u, mlHeroMNEEMaxChain15sf = 6u;
 	// 15rn END isolated film mode
 	bool mlHeroMNEEEye15rb;
 	bool mlHeroMNEEHybridAudit15rb;

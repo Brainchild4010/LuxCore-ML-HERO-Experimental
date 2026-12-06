@@ -1,0 +1,425 @@
+BlendLuxCore 5.2 HERO caustics settings and CPU viewport.
+Base: Brainchild4010/BlendLuxCore-ML-HERO at 971184e9.
+This cumulative patch includes the caustics controls for that base.
+
+--- a/export/config.py
++++ b/export/config.py
+@@ -90,6 +90,63 @@
+ 
+         # ML HERO global spectral mode
+         definitions["path.mlhero.enable"] = config.ml_hero_enable
++        method = config.ml_hero_caustics_method
++        legacy = config.get("ml_hero_caustics_method") is None
++        mnee = config.ml_hero_mnee_eye if legacy else method == "MNEE"
++        # 15sw: rendered CPU viewports also run the Hero eye caustics solvers.
++        cpu_caustics = luxcore_engine == "PATHCPU" or (
++            luxcore_engine == "RTPATHCPU" and not in_material_shading_mode
++        )
++        definitions["path.mlhero.mnee.eye.enable"] = bool(
++            cpu_caustics and config.ml_hero_enable and mnee
++        )
++        definitions["path.mlhero.sms.maxchainlength"] = config.ml_hero_sms_max_chain
++        definitions["path.mlhero.mnee.maxchainlength"] = config.ml_hero_mnee_max_chain
++        sms_film_key = "path.mlhero.sms.film.enable"
++        sms_mis_key = "path.mlhero.sms.mis.enable"
++        sms_available = (
++            cpu_caustics
++            and config.ml_hero_enable
++            and not definitions.get("path.hybridbackforward.enable", False)
++            and (is_viewport_render or not config.photongi.enabled)
++        )
++        if legacy:
++            sms_film = scene.get(sms_film_key, False) is True
++            sms_mis = scene.get(sms_mis_key, False) is True
++        else:
++            sms_film = method == "SMS" and config.ml_hero_diagnostics and config.ml_hero_sms_isolated_film
++            sms_mis = method == "SMS"
++        definitions[sms_film_key] = sms_available and sms_film and not is_viewport_render
++        definitions[sms_mis_key] = sms_available and sms_mis and not definitions[sms_film_key]
++        sms_length = config.ml_hero_sms_chain_length
++        definitions["path.mlhero.sms.diagnostic.chainlength"] = (
++            sms_length
++            if (
++                config.ml_hero_diagnostics
++                and config.ml_hero_sms_probe
++                and (definitions["path.mlhero.mnee.eye.enable"] or definitions[sms_mis_key])
++                and not definitions.get("path.hybridbackforward.enable", False)
++                and not config.photongi.enabled
++                and sms_length % 2 == 0
++            )
++            else 0
++        )
++        definitions["path.mlhero.mnee.meshmis.enable"] = bool(
++            definitions["path.mlhero.mnee.eye.enable"]
++            and not definitions.get("path.hybridbackforward.enable", False)
++            and config.ml_hero_mnee_mis
++        )
++        definitions["path.mlhero.mnee.hybridaudit.enable"] = bool(
++            luxcore_engine == "PATHCPU"
++            and definitions.get("path.hybridbackforward.enable", False)
++            and config.ml_hero_enable
++            and config.ml_hero_mnee_hybrid_audit
++        )
++        definitions["path.mlhero.hybridmis.rawexperiment"] = bool(
++            luxcore_engine == "PATHCPU"
++            and definitions.get("path.hybridbackforward.enable", False)
++            and config.ml_hero_hybrid_mis_raw_experiment
++        )
+         definitions["path.mlhero.rr.materialexperiment"] = bool(
+             (luxcore_engine == "BIDIRCPU" or
+                 (luxcore_engine == "PATHCPU" and not definitions.get("path.hybridbackforward.enable", False)))
+@@ -99,11 +156,24 @@
+         )
+         # 15ft: final and viewport export share this explicit experimental switch.
+         definitions["path.mlhero.rr.glassetaexperiment"] = bool(
+-            (luxcore_engine == "BIDIRCPU" or
+-                (luxcore_engine == "PATHCPU" and not definitions.get("path.hybridbackforward.enable", False)))
++            (luxcore_engine == "BIDIRCPU" or luxcore_engine == "PATHCPU")
+             and config.ml_hero_enable
+             and int(config.ml_hero_wavelength_count) > 1
+             and config.ml_hero_rr_glass_eta_experiment
++        )
++        lighttracing_glass_rr = bool(
++            luxcore_engine == "PATHCPU"
++            and definitions.get("path.hybridbackforward.enable", False)
++            and config.ml_hero_enable
++            and int(config.ml_hero_wavelength_count) > 1
++            and config.ml_hero_rr_glass_lighttracing_enable
++        )
++        definitions["path.mlhero.rr.glass.lighttracing.enable"] = lighttracing_glass_rr
++        definitions["path.mlhero.rr.glass.lighttracing.depth"] = int(
++            config.ml_hero_rr_glass_lighttracing_depth
++        )
++        definitions["path.mlhero.rr.glass.lighttracing.cap"] = float(
++            config.ml_hero_rr_glass_lighttracing_cap
+         )
+         definitions["path.mlhero.samplingmode"] = int(config.ml_hero_sampling_mode)
+         definitions["path.mlhero.wavelengthcount"] = int(config.ml_hero_wavelength_count)
+--- a/properties/config.py
++++ b/properties/config.py
+@@ -28,7 +28,7 @@
+ 
+ SOBOL_DESC = "Optimized random noise pattern. Supports noise-aware adaptive sampling"
+ ZSOBOL_DESC = (
+-    "PBRT-v4-style Z-order Sobol sampler for CPU rendering. "
++    "PBRT-v4-style Z-order Sobol sampler for CPU and CUDA/OpenCL rendering. "
+     "Supports noise-aware adaptive sampling while preserving each pixel's ZSobol sample prefix"
+ )
+ METROPOLIS_DESC = "Sampler that focuses samples on brighter parts of the image. Not noise-aware. Suited for rendering caustics"
+@@ -419,6 +419,15 @@
+         return utils.luxutils.create_props(prefix, definitions)
+ 
+ 
++_CAUSTICS_METHOD_ITEMS = (
++    ("OFF", "Off", "Use the regular path tracer", 0),
++    ("MNEE", "MNEE", "Sample refractive caustics with Manifold Next Event Estimation", 1),
++    ("SMS", "SMS", "Sample specular manifolds with multiple importance sampling", 2),
++)
++_LEGACY_CAUSTICS_METHOD_ITEMS = _CAUSTICS_METHOD_ITEMS + (
++    ("LEGACY", "Legacy (MNEE + SMS)", "Keep the caustics settings stored in this scene", 3),
++)
++
+ class LuxCoreConfig(PropertyGroup):
+     """
+     Main config storage class.
+@@ -538,6 +547,105 @@
+         description="Master switch for CPU diagnostic logging, including with ML HERO Spectral OFF. Some spectral probes still require HERO ON.",
+     )
+ 
++    ml_hero_mnee_eye: BoolProperty(
++        name="MNEE",
++        default=True,
++        description="Sample refractive caustics with HERO on CPU PATH without Hybrid Light Tracing or PhotonGI",
++    )
++
++    def _get_caustics_method(self):
++        saved_method = self.get("ml_hero_caustics_method")
++        if saved_method in (0, 1, 2):
++            return saved_method
++        scene = self.id_data
++        sms = (
++            scene.get("path.mlhero.sms.film.enable", False) is True
++            or scene.get("path.mlhero.sms.mis.enable", False) is True
++        )
++        return (3 if self.ml_hero_mnee_eye else 2) if sms else int(self.ml_hero_mnee_eye)
++
++    def _caustics_method_items(self, context):
++        if self._get_caustics_method() == 3:
++            return _LEGACY_CAUSTICS_METHOD_ITEMS
++        return _CAUSTICS_METHOD_ITEMS
++
++    def _set_caustics_method(self, value):
++        if value in (0, 1, 2):
++            self["ml_hero_caustics_method"] = value
++            self.ml_hero_mnee_eye = value == 1
++
++    ml_hero_caustics_method: EnumProperty(
++        name="Method",
++        items=_caustics_method_items,
++        get=_get_caustics_method,
++        set=_set_caustics_method,
++    )
++
++    ml_hero_sms_max_chain: IntProperty(
++        name="Max Chain Length",
++        default=8,
++        min=1,
++        soft_max=64,
++        description="Maximum specular interfaces in an SMS chain, subject to the PATH depth settings",
++    )
++
++    ml_hero_mnee_max_chain: IntProperty(
++        name="Max Chain Length",
++        default=6,
++        min=1,
++        soft_max=64,
++        description="Maximum specular interfaces in an MNEE chain, subject to the PATH depth settings",
++    )
++
++    ml_hero_sms_isolated_film: BoolProperty(
++        name="Isolated SMS Film",
++        default=False,
++        description="Render only the experimental SMS film contributions",
++    )
++
++    ml_hero_sms_probe: BoolProperty(
++        name="SMS Path Probe",
++        default=False,
++        description="Check an exact glass transmission chain and report the results in the diagnostic log",
++    )
++
++    ml_hero_sms_chain_length: IntProperty(
++        name="Exact Chain Length",
++        default=8,
++        min=2,
++        step=2,
++        description=(
++            "Exact number of glass interfaces to check. "
++            "One closed glass slab counts as two interfaces for direct transmission"
++        ),
++    )
++
++    ml_hero_mnee_mis: BoolProperty(
++        name="MNEE MIS",
++        default=False,
++        description=(
++            "Enable experimental MNEE light contributions with multiple importance sampling "
++            "on CPU PATH. Currently supports emissive meshes. This affects the rendered image "
++            "even when diagnostic logging is disabled"
++        ),
++    )
++
++    ml_hero_mnee_hybrid_audit: BoolProperty(
++        name="Hybrid MNEE Audit",
++        default=False,
++        description="Audit Eye-MNEE candidates during CPU Light Tracing without adding them to the image",
++    )
++
++    ml_hero_hybrid_mis_raw_experiment: BoolProperty(
++        name="Hybrid MIS Raw PDF (Experimental)",
++        default=False,
++        description=(
++            "A/B experiment for CPU PATH with Add Light Tracing: use the raw BSDF directional "
++            "PDF in direct-light MIS, matching the existing direct-hit PDF convention. "
++            "Off keeps the previous hybrid behavior. Requires a renderer with phase 15px support."
++        ),
++    )
++
+     ml_hero_current_diagnostics: BoolProperty(
+         name="Current Diagnostics",
+         default=True,
+@@ -576,7 +684,8 @@
+     
+     samplers_gpu = [
+         ("SOBOL", "Sobol", "Best suited sampler for the GPU. " + SOBOL_DESC, 0),
+-        ("RANDOM", "Random", RANDOM_DESC, 1),
++        ("ZSOBOL", "ZSobol (CUDA Experimental)", ZSOBOL_DESC, 1),
++        ("RANDOM", "Random", RANDOM_DESC, 2),
+     ]
+     sampler_gpu: EnumProperty(name="Sampler", items=samplers_gpu, default="SOBOL")
+     
+@@ -666,9 +775,29 @@
+         description="Use accumulated spectral throughput with retained eta compensation for Matte, Metal2 and Glossy2 on CPU Bidir and CPU Path camera paths. Requires multiple HERO wavelengths. Off uses previous RR"
+     )
+     ml_hero_rr_glass_eta_experiment: BoolProperty(
+-        name="Spectral Glass RR (Experimental)",
++        name="Camera / Eye Paths",
+         default=False,
+         description="Use accumulated spectral throughput with eta compensation for ideal Glass on CPU Bidir and CPU Path camera paths. Requires ML HERO with multiple wavelengths. Off uses the previous Russian Roulette method"
++    )
++    ml_hero_rr_glass_lighttracing_enable: BoolProperty(
++        name="Light-Tracing Paths",
++        default=False,
++        description="Conservative spectral Russian Roulette for Glass and Rough Glass on CPU PATH light-tracing paths. Uses relative spectral throughput and the maximum RGB component. Off preserves LuxCore's previous behavior exactly"
++    )
++    ml_hero_rr_glass_lighttracing_depth: IntProperty(
++        name="Light Start Depth",
++        default=8,
++        min=1,
++        soft_max=128,
++        description="Total light-path depth at which Spectral Glass RR may start"
++    )
++    ml_hero_rr_glass_lighttracing_cap: FloatProperty(
++        name="Light Minimum Survival",
++        default=0.5,
++        min=0.05,
++        max=1.0,
++        subtype="FACTOR",
++        description="Minimum survival probability for Spectral Glass RR on light-tracing paths. Higher values are safer but terminate fewer paths"
+     )
+     bidir_rr_depth: IntProperty(
+         name="Russian Roulette Depth",
+--- a/ui/render/config.py
++++ b/ui/render/config.py
+@@ -98,6 +98,33 @@
+             layout.label(text="Mode: LuxCore Standard")
+ 
+ 
++class LUXCORE_RENDER_PT_ml_hero_caustics(RenderButtonsPanel, Panel):
++    COMPAT_ENGINES = {"LUXCORE"}
++    bl_label = "Caustics"
++    bl_parent_id = "LUXCORE_RENDER_PT_ml_hero"
++
++    def draw(self, context):
++        layout = self.layout
++        config = context.scene.luxcore.config
++        layout.use_property_split = True
++        layout.use_property_decorate = False
++
++        col = layout.column()
++        col.enabled = (
++            config.ml_hero_enable
++            and config.engine == "PATH"
++            and config.device == "CPU"
++            and not config.path.hybridbackforward_enable
++            and not config.photongi.enabled
++        )
++        col.prop(config, "ml_hero_caustics_method")
++        method = config.ml_hero_caustics_method
++        if method in {"MNEE", "LEGACY"}:
++            col.prop(config, "ml_hero_mnee_max_chain", text="MNEE Max Chain Length" if method == "LEGACY" else "Max Chain Length")
++        if method in {"SMS", "LEGACY"}:
++            col.prop(config, "ml_hero_sms_max_chain", text="SMS Max Chain Length" if method == "LEGACY" else "Max Chain Length")
++
++
+ class LUXCORE_RENDER_PT_ml_hero_diagnostics(RenderButtonsPanel, Panel):
+     COMPAT_ENGINES = {"LUXCORE"}
+     bl_label = "ML HERO Diagnostics"
+@@ -118,6 +145,28 @@
+         col.prop(config, "ml_hero_current_diagnostics", text="Current Diagnostics")
+         col.prop(config, "ml_hero_legacy_diagnostics", text="Legacy Diagnostics")
+         col.prop(config, "ml_hero_heavy_diagnostics", text="Heavy Diagnostics")
++
++        method = config.ml_hero_caustics_method
++        available = (
++            config.engine == "PATH"
++            and config.device == "CPU"
++            and config.ml_hero_enable
++            and not config.path.hybridbackforward_enable
++            and not config.photongi.enabled
++        )
++        row = layout.row()
++        row.enabled = available and method in {"MNEE", "LEGACY"}
++        row.prop(config, "ml_hero_mnee_mis")
++
++        probe = layout.column()
++        probe.enabled = available and config.ml_hero_diagnostics and method != "OFF"
++        if method == "SMS" and config.get("ml_hero_caustics_method") is not None:
++            probe.prop(config, "ml_hero_sms_isolated_film")
++        probe.prop(config, "ml_hero_sms_probe")
++        if config.ml_hero_sms_probe:
++            probe.prop(config, "ml_hero_sms_chain_length")
++            if config.ml_hero_sms_chain_length % 2:
++                probe.label(text="Enter an even number of glass interfaces", icon="ERROR")
+ 
+         info = layout.box()
+         info.label(text="Current: lightweight active research checks", icon="INFO")
+@@ -193,26 +242,59 @@
+             col.separator()
+             col.prop(config, "bidir_rr_depth", text="Russian Roulette Start Depth")
+             col.prop(config, "bidir_rr_cap", text="Russian Roulette Survival Limit")
+-        # 15fz: CPU PATH supports both experiments; GPU and tiled PATH pending.
+-        supports_spectral_rr = (
++        # Camera / Eye Glass RR follows the selected CPU engine. Material RR
++        # remains unavailable on the PATH hybrid eye side for now.
++        supports_spectral_glass_rr = (
+             (config.engine == "BIDIR" and config.bidir_device == "CPU")
+             or (config.engine == "PATH" and config.device == "CPU"
+-                and not config.use_tiles and not config.path.hybridbackforward_enable)
+-        )
+-        spectral_rr_enabled = (
+-            supports_spectral_rr
++                and not config.use_tiles)
++        )
++        spectral_glass_rr_enabled = (
++            supports_spectral_glass_rr
+             and config.ml_hero_enable
+             and int(config.ml_hero_wavelength_count) > 1
+         )
++        glass_box = col.box()
++        glass_box.label(text="Spectral Glass RR (Experimental)")
++        row = glass_box.row()
++        row.enabled = spectral_glass_rr_enabled
++        row.prop(config, "ml_hero_rr_glass_eta_experiment")
++
++        supports_lighttracing_glass_rr = (
++            config.engine == "PATH"
++            and config.device == "CPU"
++            and not config.use_tiles
++            and config.path.hybridbackforward_enable
++            and config.ml_hero_enable
++            and int(config.ml_hero_wavelength_count) > 1
++        )
++        row = glass_box.row()
++        row.enabled = supports_lighttracing_glass_rr
++        row.prop(config, "ml_hero_rr_glass_lighttracing_enable")
++        settings = glass_box.column(align=True)
++        settings.enabled = (
++            supports_lighttracing_glass_rr
++            and config.ml_hero_rr_glass_lighttracing_enable
++        )
++        settings.prop(config, "ml_hero_rr_glass_lighttracing_depth")
++        settings.prop(config, "ml_hero_rr_glass_lighttracing_cap")
++        if config.path.hybridbackforward_enable and not supports_lighttracing_glass_rr:
++            glass_box.label(text="Light-Tracing RR requires CPU PATH and multiple wavelengths", icon="INFO")
++
++        supports_spectral_material_rr = (
++            supports_spectral_glass_rr
++            and not (config.engine == "PATH" and config.path.hybridbackforward_enable)
++        )
++        spectral_material_rr_enabled = (
++            supports_spectral_material_rr
++            and config.ml_hero_enable
++            and int(config.ml_hero_wavelength_count) > 1
++        )
+         row = col.row()
+-        row.enabled = spectral_rr_enabled
+-        row.prop(config, "ml_hero_rr_glass_eta_experiment",
+-                 text="Spectral Glass RR (Experimental)")
+-        row = col.row()
+-        row.enabled = spectral_rr_enabled
++        row.enabled = spectral_material_rr_enabled
+         row.prop(config, "ml_hero_rr_material_experiment",
+                  text="Spectral Material RR (Experimental)")
+-        if not supports_spectral_rr:
++        if not supports_spectral_glass_rr and not config.path.hybridbackforward_enable:
+             col.label(text="Not available in this engine yet", icon="INFO")
+ 
+ 
+@@ -259,6 +341,16 @@
+         else:
+             layout.prop(config.path, "hybridbackforward_lightpartition_opencl")
+         layout.prop(config.path, "hybridbackforward_glossinessthresh")
++
++        row = layout.row()
++        row.enabled = config.device == "CPU" and config.ml_hero_enable
++        row.prop(config, "ml_hero_mnee_hybrid_audit")
++
++        row = layout.row()
++        row.enabled = config.device == "CPU"
++        row.prop(config, "ml_hero_hybrid_mis_raw_experiment")
++        if config.ml_hero_hybrid_mis_raw_experiment and config.device == "CPU":
++            layout.label(text="Experimental A/B: raw BSDF PDF in direct-light MIS", icon="EXPERIMENTAL")
+ 
+         if self.error(context):
+             layout.label(
