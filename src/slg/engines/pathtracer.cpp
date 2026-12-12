@@ -1147,7 +1147,7 @@ static void MLHeroPathContinuationStart15ev(const BSDF &bsdf, const BSDFEvent ev
     const bool glass = bsdf.GetMaterialType() == GLASS;
     if (s.attempted || (!rough && !glass) || sample.Black()) return;
     s.attempted = true;
-    s.active = true; s.valid = packetValid && count > 1u && count <= 8u;
+    s.active = true; s.valid = packetValid && count > 0u && count <= 8u;
     if (MLHeroPathContinuationClaim15ev(mlHeroContinuationPathBudget15ev))
         s.id = mlHeroContinuationOrdinal15ev.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
     s.count = count <= 8u ? count : 0u;
@@ -7801,7 +7801,7 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
                             float laneScalar15ev[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                             bool supported15ev = false;
 
-                            if (mlHeroEnabled && mlHeroLaneThroughput && mlHeroPacketValid && (mlHeroLaneCount > 1u)) {
+                            if (mlHeroEnabled && mlHeroLaneThroughput && mlHeroPacketValid) {
                                 const bool connScalar15ev = MLHeroPathIsScalarSpectrum15ev(connectionThroughput);
                                 const bool bsdfScalar15ev = MLHeroPathIsScalarSpectrum15ev(bsdfEval);
                                 const bool matte15ev = (bsdf.GetMaterialType() == MATTE) &&
@@ -8044,7 +8044,7 @@ void PathTracer::DirectHitFiniteLight(IntersectionDevice *device, SceneConstRef 
             &continuationContribution15ev, classicContribution15ev, emittedRadiance, weight, Spectrum(1.f));
         bool usePacketContribution15ev = false;
         Spectrum packetContribution15ev;
-        if (mlHeroEnabled && mlHeroLaneThroughput && mlHeroPacketValid && (mlHeroLaneCount > 1u)) {
+        if (mlHeroEnabled && mlHeroLaneThroughput && mlHeroPacketValid) {
             float laneScalar15ev[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             for (u_int lane15ev = 0; lane15ev < mlHeroLaneCount; ++lane15ev) {
                 const float lambda15ev = GetMLHeroWaveLengthAt(lane15ev);
@@ -8185,7 +8185,7 @@ void PathTracer::DirectHitInfiniteLight(SceneConstRef scene,
                 &continuationContribution15ev, classicContribution15ev, envRadiance, weight, Spectrum(1.f));
             bool usePacketContribution15ev = false;
             Spectrum packetContribution15ev;
-            if (mlHeroEnabled && mlHeroLaneThroughput && mlHeroPacketValid && (mlHeroLaneCount > 1u)) {
+            if (mlHeroEnabled && mlHeroLaneThroughput && mlHeroPacketValid) {
                 float laneScalar15ev[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                 for (u_int lane15ev = 0; lane15ev < mlHeroLaneCount; ++lane15ev) {
                     const float lambda15ev = GetMLHeroWaveLengthAt(lane15ev);
@@ -8320,7 +8320,11 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 	// material/event cases preserve the proven HERO-1.0 lane-0 fallback.
 	Spectrum mlHeroLaneThroughput15ev[8];
 	const u_int mlHeroLaneCount15ev = mlHeroEnabled ? Clamp((u_int)mlHeroWavelengthCount, 1u, 8u) : 1u;
-	bool mlHeroPacketTransportValid15ev = mlHeroEnabled && (mlHeroLaneCount15ev > 1u);
+	// 15tm BEGIN share the CIE estimator between one-lane SMS and its native PATH proposals.
+	const bool smsSingleLane = mlHeroLaneCount15ev == 1u && !hybridBackForwardEnable && !photonGICache &&
+		(mlHeroSMSCombined15rq || mlHeroSMSReflection15td);
+	bool mlHeroPacketTransportValid15ev = mlHeroEnabled && (mlHeroLaneCount15ev > 1u || smsSingleLane);
+	// 15tm END
 	for (u_int lane15ev = 0; lane15ev < 8u; ++lane15ev)
 		mlHeroLaneThroughput15ev[lane15ev] = eyeTroughput;
 
@@ -10134,7 +10138,7 @@ void PathTracer::ParseOptions(
 	rrDepth = (u_int)Max(1, cfg.Get(defaultProps.Get("path.russianroulette.depth")).Get<int>());
 	rrImportanceCap = Clamp(cfg.Get(defaultProps.Get("path.russianroulette.cap")).Get<double>(), 0.0, 1.0);
 	// 15tf BEGIN select the SMS estimators independently of film isolation
-	const bool reflectionSMSDepth = mlHeroWavelengthCount > 1u && rrDepth > 1u &&
+	const bool reflectionSMSDepth = rrDepth > 1u &&
 		maxPathDepth.depth > 2u && maxPathDepth.diffuseDepth > 1u &&
 		(maxPathDepth.glossyDepth > 1u || maxPathDepth.specularDepth > 1u);
 	mlHeroSMSFilm15rn = mlHeroEnabled && mlHeroRRCPUPath15fz &&
@@ -10142,8 +10146,7 @@ void PathTracer::ParseOptions(
 	const bool smsRequested = mlHeroSMSFilm15rn || cfg.Get(defaultProps.Get("path.mlhero.sms.mis.enable")).Get<bool>();
 	// 15tf END select the SMS estimators independently of film isolation
 	// 15rq BEGIN supported combined rendering configuration
-	mlHeroSMSCombined15rq = smsRequested && cpuCaustics && mlHeroEnabled &&
-		mlHeroWavelengthCount > 1 && rrDepth > 1u &&
+	mlHeroSMSCombined15rq = smsRequested && cpuCaustics && mlHeroEnabled && rrDepth > 1u &&
 		maxPathDepth.diffuseDepth > 1u && sms15ri::InDepthBudget(2u, maxPathDepth.depth, maxPathDepth.specularDepth);
 	// 15te BEGIN opt-in first-stage guiding for the CPU PATH sphere proposal
 	const char *guidingOverride = std::getenv("MLHERO_SMS_GUIDING");
