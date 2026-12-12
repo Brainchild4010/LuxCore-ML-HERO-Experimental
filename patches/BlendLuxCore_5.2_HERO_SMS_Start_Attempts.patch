@@ -1,0 +1,43 @@
+--- a/properties/config.py
++++ b/properties/config.py
+@@ -581,12 +581,13 @@
+         set=_set_caustics_method,
+     )
+ 
+-    ml_hero_sms_max_chain: IntProperty(
+-        name="Max Chain Length",
+-        default=8,
++    ml_hero_sms_start_attempts: IntProperty(
++        name="SMS Start Attempts",
++        default=1,
+         min=1,
+-        soft_max=64,
+-        description="Maximum specular interfaces in an SMS chain, subject to the PATH depth settings",
++        soft_max=16,
++        description="Independent start attempts per sampled light point. Successful contributions "
++                    "are averaged over all attempts. Exact planar paths use a direct solve",
+     )
+ 
+     ml_hero_sms_guiding: BoolProperty(
+--- a/export/config.py
++++ b/export/config.py
+@@ -100,7 +100,7 @@
+         definitions["path.mlhero.mnee.eye.enable"] = bool(
+             cpu_caustics and config.ml_hero_enable and mnee
+         )
+-        definitions["path.mlhero.sms.maxchainlength"] = config.ml_hero_sms_max_chain
++        definitions["path.mlhero.sms.startattempts"] = config.ml_hero_sms_start_attempts
+         definitions["path.mlhero.mnee.maxchainlength"] = config.ml_hero_mnee_max_chain
+         sms_film_key = "path.mlhero.sms.film.enable"
+         sms_mis_key = "path.mlhero.sms.mis.enable"
+--- a/ui/render/config.py
++++ b/ui/render/config.py
+@@ -122,7 +122,7 @@
+         if method in {"MNEE", "LEGACY"}:
+             col.prop(config, "ml_hero_mnee_max_chain", text="MNEE Max Chain Length" if method == "LEGACY" else "Max Chain Length")
+         if method in {"SMS", "LEGACY"}:
+-            col.prop(config, "ml_hero_sms_max_chain", text="SMS Max Chain Length" if method == "LEGACY" else "Max Chain Length")
++            col.prop(config, "ml_hero_sms_start_attempts")
+         if method == "SMS":
+             col.prop(config, "ml_hero_sms_guiding")
+ 

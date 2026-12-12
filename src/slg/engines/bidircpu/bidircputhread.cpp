@@ -80,6 +80,7 @@ bool GetMLHeroThinFilm15ql(slg::mlhero15ql::Snapshot *);
 #include "slg/engines/mlhero_roughglass_child_state15nz.h"
 extern slg::mlhero15ki::Comparison MLHeroCompareRoughGlass15ki(const slg::HitPoint &,const slg::mlhero15kk::V &);
 #include "slg/engines/mlhero_unit_reflectance15fx.h"
+#include "slg/engines/mlhero_glass_color15sy.h"
 // 15fh BEGIN diagnostic-only
 #include "slg/engines/mlhero_diagnostics15fh.h"
 #include "../mlherolog.h"
@@ -96,6 +97,7 @@ extern slg::mlhero15ki::Comparison MLHeroCompareRoughGlass15ki(const slg::HitPoi
 #include "luxrays/core/color/spds/data/xyzbasis.h"
 
 #include "slg/engines/bidircpu/bidircpu.h"
+#include "slg/engines/mlhero_bidir_line_diagnostics15tg.h"
 #include "slg/samplers/sobol.h"
 #include "slg/samplers/metropolis.h"
 #include "slg/volumes/volume.h"
@@ -2145,6 +2147,10 @@ using namespace std::literals::chrono_literals;
 // Serialize all writes to ML_HERO_debug.txt so complete diagnostic blocks from
 // different render threads can no longer interleave.
 static std::recursive_mutex mlHeroDebugLogMutex;
+
+// 15tg BEGIN regional BIDIR path diagnostic
+static thread_local slg::mlhero15tg::Trace *mlHeroBidirLine15tg = nullptr;
+// 15tg END regional BIDIR path diagnostic
 
 // ML HERO phase 15cq: runtime diagnostic tiers. These are mirrored from the render-engine
 // properties at thread start so old helper functions can remain available without carrying
@@ -10355,9 +10361,14 @@ static void MLHeroSummary15fd(FILE *f) {
 // every HERO lane. With more than one wavelength this destroys the material
 // chroma (Reflection Color and Transmission Color both drift toward gray).
 // Preserve exact scalar spectra, but spectrally reconstruct chromatic RGB at
-// the lane wavelength using the same compensated RGB-reflectance basis already
-// validated for the generic HERO reflectance path.
+// the lane wavelength using the compensated RGB-reflectance basis.
 static inline float MLHeroGlassLaneColorSample15df(
+		const Spectrum &rgb, const float waveLength) {
+	// 15sy: keep the achromatic component out of the color basis.
+	return slg::mlhero15sy::SampleGlassColor(rgb, waveLength, MLHeroGenericBasisCompensatedSample15cn);
+}
+
+static inline float MLHeroRoughGlassLaneColorSample15sy(
 		const Spectrum &rgb, const float waveLength) {
 	if (MLHeroIsScalarSpectrum(rgb))
 		return (rgb.c[0] + rgb.c[1] + rgb.c[2]) / 3.f;
@@ -10546,7 +10557,7 @@ static bool MLHeroRoughValue15et(const BSDF &bsdf, const Vector &dir,
     if (bsdf.GetMaterialType() != ROUGHGLASS || !value) return false;
     Spectrum rgb;
     const bool valid = bsdf.EvaluateMLHeroRoughGlassAtWaveLength(dir, event, lambda, &rgb);
-    const float scalar = valid ? MLHeroGlassLaneColorSample15df(rgb, lambda) : 0.f;
+    const float scalar = valid ? MLHeroRoughGlassLaneColorSample15sy(rgb, lambda) : 0.f;
     const bool ok = valid && std::isfinite(scalar) && scalar >= 0.f;
     if (ok) *value = Spectrum(scalar);
     mlHero15etCalls[stage].fetch_add(1ull, std::memory_order_relaxed);
@@ -12452,6 +12463,13 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
                         }
 					MLHeroAddAudit15ew(eyeSampleResult.radiance[lightVertex.lightID], ciePacket,
                             0u, &eyeVertex, &lightVertex, misWeight, eyeBsdfPdfW, geometryTerm);
+                        // 15tg BEGIN
+                        if (mlHeroBidirLine15tg && !mlHeroPrivateConnection15ni)
+                            mlHeroBidirLine15tg->Record("ConnectVertices", eyeSampleResult.filmX,
+                                eyeSampleResult.filmY, ciePacket, misWeight, lightVertex.lightID,
+                                mlHeroBidirLine15tg->emittedLightType, &eyeVertex, eyeEvent,
+                                &lightVertex, lightEvent);
+                        // 15tg END
 						mlHero15oUsedSpectral = true;
                         if (anyRoughEndpoint15et) mlHero15etApplied[3].fetch_add(1ull, std::memory_order_relaxed);
 // 15fe BEGIN
@@ -12613,6 +12631,13 @@ void BiDirCPURenderThread::ConnectVertices(const float time,
 // 15fa END diagnostic-only
 					MLHeroAddAudit15ew(eyeSampleResult.radiance[lightVertex.lightID], classicConnectContribution15bi,
                         1u, &eyeVertex, &lightVertex, misWeight, eyeBsdfPdfW, geometryTerm);
+                        // 15tg BEGIN
+                        if (mlHeroBidirLine15tg && !mlHeroPrivateConnection15ni)
+                            mlHeroBidirLine15tg->Record("ConnectVertices", eyeSampleResult.filmX,
+                                eyeSampleResult.filmY, classicConnectContribution15bi, misWeight, lightVertex.lightID,
+                                mlHeroBidirLine15tg->emittedLightType, &eyeVertex, eyeEvent,
+                                &lightVertex, lightEvent);
+                        // 15tg END
 				}
 			}
 		}
@@ -13034,6 +13059,12 @@ void BiDirCPURenderThread::ConnectToEye(const float time,
 
 	// Add radiance from the light source
 	sampleResult.radiance[lightVertex.lightID] = radiance;
+    // 15tg BEGIN
+    if (mlHeroBidirLine15tg && !capture15oz)
+        mlHeroBidirLine15tg->Record("ConnectToEye", filmX, filmY, radiance, misWeight,
+            lightVertex.lightID, mlHeroBidirLine15tg->emittedLightType, nullptr, 0,
+            &lightVertex, event);
+    // 15tg END
     MLHeroAudit15ew(3u, "CONTRIBUTION", radiance, nullptr, &lightVertex,
         0.f, 0.f, 0.f, filmX, filmY, lightVertex.lightID);
 }
@@ -13609,6 +13640,12 @@ void BiDirCPURenderThread::DirectLightSampling(const float time,
 // 15fh END
 						MLHeroAddAudit15ew(eyeSampleResult.radiance[light->GetID()], mlHeroDirectLightRadiance,
                             2u, &eyeVertex, nullptr, misWeight);
+                        // 15tg BEGIN
+                        if (mlHeroBidirLine15tg && !mlHeroPrivateDLS15nb)
+                            mlHeroBidirLine15tg->Record("DirectLightSampling", eyeSampleResult.filmX,
+                                eyeSampleResult.filmY, mlHeroDirectLightRadiance, misWeight,
+                                light->GetID(), light->GetType(), &eyeVertex, event, nullptr, 0);
+                        // 15tg END
 
 						assert (MLHeroSampleResultValid15mn(eyeSampleResult,
 							engine->mlHeroEnabled &&
@@ -14002,6 +14039,12 @@ void BiDirCPURenderThread::DirectHitLight(
                 MLHeroDirectHitAudit15kf(1u, eyeVertex, lightRadiance,
                     0.f, 0.f, 0.f, 0.f, 1.f, false, &ciePacket, &light);
 			MLHeroAddAudit15ew(*radiance, ciePacket, 4u, &eyeVertex);
+        // 15tg BEGIN
+        if (mlHeroBidirLine15tg)
+            mlHeroBidirLine15tg->Record("DirectHitLight", mlHeroBidirLine15tg->eyeX,
+                mlHeroBidirLine15tg->eyeY, ciePacket, 1.f, light.GetID(),
+                light.GetType(), &eyeVertex, 0, nullptr, 0);
+        // 15tg END
 
 			static std::atomic<bool> mlHeroPhase15rDepth1Logged(false);
 			bool expected = false;
@@ -14085,6 +14128,12 @@ void BiDirCPURenderThread::DirectHitLight(
                 MLHeroDirectHitAudit15kf(2u, eyeVertex, lightRadiance,
                     0.f, 0.f, 0.f, 0.f, 1.f, false, &mlHero15bjContribution, &light);
 			MLHeroAddAudit15ew(*radiance, mlHero15bjContribution, 5u, &eyeVertex);
+        // 15tg BEGIN
+        if (mlHeroBidirLine15tg)
+            mlHeroBidirLine15tg->Record("DirectHitLight", mlHeroBidirLine15tg->eyeX,
+                mlHeroBidirLine15tg->eyeY, mlHero15bjContribution, 1.f, light.GetID(),
+                light.GetType(), &eyeVertex, 0, nullptr, 0);
+        // 15tg END
 		}
 
 		return;
@@ -14158,6 +14207,12 @@ void BiDirCPURenderThread::DirectHitLight(
 
 		MLHeroRecordParentDirectHit15mk(light.GetID(), ciePacket, eyeVertex);
 		MLHeroAddAudit15ew(*radiance, ciePacket, 4u, &eyeVertex);
+        // 15tg BEGIN
+        if (mlHeroBidirLine15tg)
+            mlHeroBidirLine15tg->Record("DirectHitLight", mlHeroBidirLine15tg->eyeX,
+                mlHeroBidirLine15tg->eyeY, ciePacket, misWeight, light.GetID(),
+                light.GetType(), &eyeVertex, 0, nullptr, 0);
+        // 15tg END
 
 		static std::atomic<bool> mlHeroPhase15rLogged(false);
 		bool expected = false;
@@ -14245,6 +14300,12 @@ void BiDirCPURenderThread::DirectHitLight(
                 emissionPdfW, lightPickPdf, weightCamera, misWeight, true, &mlHero15bjContribution, &light);
 
 		MLHeroAddAudit15ew(*radiance, mlHero15bjContribution, 5u, &eyeVertex);
+        // 15tg BEGIN
+        if (mlHeroBidirLine15tg)
+            mlHeroBidirLine15tg->Record("DirectHitLight", mlHeroBidirLine15tg->eyeX,
+                mlHeroBidirLine15tg->eyeY, mlHero15bjContribution, misWeight, light.GetID(),
+                light.GetType(), &eyeVertex, 0, nullptr, 0);
+        // 15tg END
 	}
 
 	assert ((eyeVertex.mlHeroLaneCount > 1u) ?
@@ -14474,6 +14535,10 @@ bool BiDirCPURenderThread::TraceLightPath(const float time,
 	PathVertexVM lightVertex;
     MLHeroParentPathEnd15ke endLight15ke(lightVertex, 1u);
 	lightVertex.lightID = light->GetID();
+    // 15tg BEGIN
+    if (mlHeroBidirLine15tg)
+        mlHeroBidirLine15tg->emittedLightType = light->GetType();
+    // 15tg END
 	lightVertex.mlBlackFiniteLightSource15ra = !light->IsEnvironmental();
 	if (MLBlackEnabled15ra())
 		mlBlack15ra[light->IsEnvironmental() ? MLB15RA_LIGHT_ENV :
@@ -14703,6 +14768,12 @@ bool BiDirCPURenderThread::TraceLightPath(const float time,
 
 				const bool lightBounceAccepted15mb = Bounce(time, sampler,
 					sampleOffset + 2, &lightVertex, &lightRay);
+                // 15tg BEGIN: Bounce advances depth by one on success.
+                if (mlHeroBidirLine15tg && lightBounceAccepted15mb &&
+                        lightVertex.depth <= slg::mlhero15tg::MaxDepth + 1)
+                    mlHeroBidirLine15tg->lightPrefix[lightVertex.depth - 2] =
+                        slg::mlhero15tg::Surface(lightVertex, lightVertex.bsdfEvent);
+                // 15tg END
 				if (MLBlackEnabled15ra() && glassHit15ra) {
 					mlBlack15ra[lightBounceAccepted15mb ?
 						MLB15RA_LIGHT_GLASS_BOUNCE_ACCEPTED :
@@ -15400,7 +15471,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
 			payload15ob.reversePdf = naturalChildReversePdf15nz;
 			payload15ob.reconstructedScalarSampleMultiplier =
 				naturalChildHemisphereZero15oa ? 0. :
-				(double)MLHeroGlassLaneColorSample15df(
+				(double)MLHeroRoughGlassLaneColorSample15sy(
 					naturalChildWrappedValue15ob,
 					payload15ob.lambda) /
 					(double)naturalChildDirectPdf15nz;
@@ -15435,7 +15506,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
 				mlHero15owCandidates[side15nv].fetch_add(1ull,
 					std::memory_order_relaxed);
 				const double nativeMultiplier15ow =
-					(double)MLHeroGlassLaneColorSample15df(bsdfSample,
+					(double)MLHeroRoughGlassLaneColorSample15sy(bsdfSample,
 						heroLambda15nv);
 				const double reconstructedMultiplier15ow =
 					payload15ob.reconstructedScalarSampleMultiplier;
@@ -15705,7 +15776,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
 				mlHero15obHeroWeightChecks[side15nv].fetch_add(1ull,
 					std::memory_order_relaxed);
 				const double nativeHeroMultiplier15ob =
-					(double)MLHeroGlassLaneColorSample15df(bsdfSample,
+					(double)MLHeroRoughGlassLaneColorSample15sy(bsdfSample,
 						heroLambda15nv);
 				const double heroWeightScale15ob = Max(1e-12,
 					Max(fabs(nativeHeroMultiplier15ob),
@@ -15729,10 +15800,10 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
 					const MLHeroRoughWeightPrecision15ov &snapshot15ov =
 						precision15ov[lane15ob];
 					const double wrappedScalar15ov =
-						(double)MLHeroGlassLaneColorSample15df(
+						(double)MLHeroRoughGlassLaneColorSample15sy(
 							payload15ob.wrappedValue, payload15ob.lambda);
 					const double rawScalar15ov =
-						(double)MLHeroGlassLaneColorSample15df(
+						(double)MLHeroRoughGlassLaneColorSample15sy(
 							snapshot15ov.rawValue, payload15ob.lambda);
 					const double parentPdf15ov = (double)bsdfPdfW;
 					const double childPdf15ov = payload15ob.directPdf;
@@ -23457,7 +23528,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
             // also exact for neutral RoughGlass, where every lane receives the
             // same scalar.  No PDF query or random draw is added.
             for (u_int lane = 0; lane < pathVertex->mlHeroLaneCount; ++lane)
-                roughFactor15et[lane] = MLHeroGlassLaneColorSample15df(
+                roughFactor15et[lane] = MLHeroRoughGlassLaneColorSample15sy(
                     bsdfSample, pathVertex->mlHeroLaneWaveLength[lane]);
             mlHero15lnAnchoredEvents.fetch_add(1ull, std::memory_order_relaxed);
             mlHero15lnAnchoredLanes.fetch_add(pathVertex->mlHeroLaneCount,
@@ -23475,7 +23546,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
                 // unexpected nonzero owner instead of silently changing that
                 // ownership contract.
                 if (owner15nw == 0u && owner15nw < pathVertex->mlHeroLaneCount) {
-                    nativeFactor15nw = MLHeroGlassLaneColorSample15df(bsdfSample,
+                    nativeFactor15nw = MLHeroRoughGlassLaneColorSample15sy(bsdfSample,
                         pathVertex->mlHeroLaneWaveLength[owner15nw]);
                     anchored15nw = std::isfinite(nativeFactor15nw) &&
                         nativeFactor15nw >= 0.f;
@@ -23568,7 +23639,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
                 // Retain a wavelength-domain native Sample multiplier only for
                 // rejected boundary evaluations; no RGB lane multiplier.
                 roughFactor15et[lane] = ok ? value.c[0] / bsdfPdfW :
-                    MLHeroGlassLaneColorSample15df(bsdfSample, pathVertex->mlHeroLaneWaveLength[lane]);
+                    MLHeroRoughGlassLaneColorSample15sy(bsdfSample, pathVertex->mlHeroLaneWaveLength[lane]);
             }
         }
 
@@ -23918,7 +23989,7 @@ bool BiDirCPURenderThread::Bounce(const float time, const SamplerUPtr& sampler,
                 // Its accepted helper factor (or spectral boundary fallback) is f/p_HERO.
                 {
                     const float heroRaw15dv = roughFactor15et[0];
-                    const float heroBlend15dv = MLHeroGlassLaneColorSample15df(
+                    const float heroBlend15dv = MLHeroRoughGlassLaneColorSample15sy(
                         bsdfSample, pathVertex->mlHeroLaneWaveLength[0]);
 					// This snapshot already owns the single RR division.
 					pathVertex->mlHeroLaneThroughput[0] = lanePreGlassSpectrum15dm[0] * Spectrum(heroRaw15dv);
@@ -35097,6 +35168,32 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
 
 	VarianceClamping varianceClamping(engine->sqrtVarianceClampMaxValue);
 
+    // 15tg BEGIN: observe ordinary, unclamped BIDIR terms.
+    slg::mlhero15tg::Trace lineTrace15tg;
+    const char *lineSettings15tg = engine->GetType() == BIDIRCPU &&
+        MLHeroCurrentDiagnosticsEnabled15cq() ? std::getenv("MLHERO_BIDIR_LINE_ROIS") : nullptr;
+    if (lineSettings15tg) {
+        const auto &film = engine->GetFilm();
+        const bool valid = lineTrace15tg.Configure(lineSettings15tg, film.GetWidth(), film.GetHeight());
+        const bool supported = sampler->GetType() != METROPOLIS &&
+            !engine->mlHeroSplittingRequested15gl && !photonGICache &&
+            !varianceClamping.hasClamping() &&
+            (!engine->mlHeroEnabled || engine->mlHeroWavelengthCount > 1u);
+        if (valid && supported)
+            mlHeroBidirLine15tg = &lineTrace15tg;
+        if (threadIndex == 0) {
+            std::lock_guard<std::recursive_mutex> lock(mlHeroDebugLogMutex);
+            if (FILE *f = MLHeroOpenCurrentLog15cq("a")) {
+                std::fprintf(f, "phase15tg CONFIG active=%u validRegions=%u supportedSettings=%u "
+                    "film=%ux%u coords=top_left weights=post_mis_pre_film_filter\n",
+                    mlHeroBidirLine15tg ? 1u : 0u, valid ? 1u : 0u, supported ? 1u : 0u,
+                    film.GetWidth(), film.GetHeight());
+                std::fclose(f);
+            }
+        }
+    }
+    // 15tg END
+
 	// Disable vertex merging
 	misVmWeightFactor = 0.f;
 	misVcWeightFactor = 0.f;
@@ -35367,6 +35464,12 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
 
 			sampler->GetSample2D(0u, &eyeSampleResult.filmX,
 				&eyeSampleResult.filmY);
+            // 15tg BEGIN
+            if (mlHeroBidirLine15tg) {
+                mlHeroBidirLine15tg->eyeX = eyeSampleResult.filmX;
+                mlHeroBidirLine15tg->eyeY = eyeSampleResult.filmY;
+            }
+            // 15tg END
             MLHeroBeginParentCompanion15mk(&eyeSampleResult,
                 engine->mlHeroSplittingRequested15gl);
             MLHeroBeginProductionDLS15ng(&eyeSampleResult,
@@ -35610,6 +35713,12 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
 
 				const bool eyeBounceAccepted15mb = Bounce(time, sampler,
 					sampleOffset + 7, &eyeVertex, &eyeRay);
+                // 15tg BEGIN: Bounce advances depth by one on success.
+                if (mlHeroBidirLine15tg && eyeBounceAccepted15mb &&
+                        eyeVertex.depth <= slg::mlhero15tg::MaxDepth + 1)
+                    mlHeroBidirLine15tg->eyePrefix[eyeVertex.depth - 2] =
+                        slg::mlhero15tg::Surface(eyeVertex, eyeVertex.bsdfEvent);
+                // 15tg END
 				if (MLBlackEnabled15ra() && eyeGlassHit15ra) {
 					mlBlack15ra[eyeBounceAccepted15mb ?
 						MLB15RA_EYE_GLASS_BOUNCE_ACCEPTED :
@@ -35725,6 +35834,16 @@ void BiDirCPURenderThread::RenderFunc(std::stop_token stop_token) {
                 }
 	} // ~for
 
+    // 15tg BEGIN
+    if (mlHeroBidirLine15tg) {
+        std::lock_guard<std::recursive_mutex> lock(mlHeroDebugLogMutex);
+        if (FILE *f = MLHeroOpenCurrentLog15cq("a")) {
+            mlHeroBidirLine15tg->Report(f, threadIndex);
+            std::fclose(f);
+        }
+        mlHeroBidirLine15tg = nullptr;
+    }
+    // 15tg END
 	const u_int finishedThreads15az = mlHero15azFinishedThreads.fetch_add(1u) + 1u;
 	const u_int expectedThreads15az = (u_int)engine->renderThreads.size();
 

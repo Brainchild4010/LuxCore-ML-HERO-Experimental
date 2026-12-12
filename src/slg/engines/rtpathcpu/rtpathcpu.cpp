@@ -105,6 +105,7 @@ void RTPathCPURenderEngine::BeginSceneEditLockLess() {
 }
 
 void RTPathCPURenderEngine::EndSceneEditLockLess(const EditActionList &editActions) {
+	pathTracer.PrepareSMSGlassSide15th(renderConfig.GetScene());
 	GetFilm().Reset();
 	samplerSharedData->Reset();
 

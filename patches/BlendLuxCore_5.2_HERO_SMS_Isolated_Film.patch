@@ -1,0 +1,53 @@
+diff --git a/properties/config.py b/properties/config.py
+--- a/properties/config.py
++++ b/properties/config.py
+@@ -606,7 +606,7 @@
+     ml_hero_sms_isolated_film: BoolProperty(
+         name="Isolated SMS Film",
+         default=False,
+-        description="Render only the experimental SMS film contributions",
++        description="Display only SMS contributions with their normal render weights",
+     )
+ 
+     ml_hero_sms_probe: BoolProperty(
+diff --git a/ui/render/config.py b/ui/render/config.py
+--- a/ui/render/config.py
++++ b/ui/render/config.py
+@@ -124,9 +124,7 @@
+         if method in {"SMS", "LEGACY"}:
+             col.prop(config, "ml_hero_sms_max_chain", text="SMS Max Chain Length" if method == "LEGACY" else "Max Chain Length")
+         if method == "SMS":
+-            row = col.row()
+-            row.enabled = not (config.ml_hero_diagnostics and config.ml_hero_sms_isolated_film)
+-            row.prop(config, "ml_hero_sms_guiding")
++            col.prop(config, "ml_hero_sms_guiding")
+ 
+ 
+ class LUXCORE_RENDER_PT_ml_hero_diagnostics(RenderButtonsPanel, Panel):
+@@ -165,7 +163,9 @@
+         probe = layout.column()
+         probe.enabled = available and config.ml_hero_diagnostics and method != "OFF"
+         if method == "SMS" and config.get("ml_hero_caustics_method") is not None:
+-            probe.prop(config, "ml_hero_sms_isolated_film")
++            row = layout.row()
++            row.enabled = available
++            row.prop(config, "ml_hero_sms_isolated_film")
+         probe.prop(config, "ml_hero_sms_probe")
+         if config.ml_hero_sms_probe:
+             probe.prop(config, "ml_hero_sms_chain_length")
+diff --git a/export/config.py b/export/config.py
+--- a/export/config.py
++++ b/export/config.py
+@@ -114,10 +114,10 @@
+             sms_film = scene.get(sms_film_key, False) is True
+             sms_mis = scene.get(sms_mis_key, False) is True
+         else:
+-            sms_film = method == "SMS" and config.ml_hero_diagnostics and config.ml_hero_sms_isolated_film
++            sms_film = method == "SMS" and config.ml_hero_sms_isolated_film
+             sms_mis = method == "SMS"
+         definitions[sms_film_key] = sms_available and sms_film and not is_viewport_render
+-        definitions[sms_mis_key] = sms_available and sms_mis and not definitions[sms_film_key]
++        definitions[sms_mis_key] = sms_available and (sms_mis or definitions[sms_film_key])
+         definitions["path.mlhero.sms.guiding.enable"] = (
+             luxcore_engine == "PATHCPU"
+             and not is_viewport_render

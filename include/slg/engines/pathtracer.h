@@ -27,6 +27,7 @@
 #include "slg/bsdf/bsdf.h"
 #include "slg/engines/caches/photongi/photongicache.h"
 #include "slg/utils/pathinfo.h"
+#include "slg/engines/mnee/sms_glass_side15th.h"
 
 namespace slg {
 
@@ -46,6 +47,7 @@ class PathTracer;
 class VarianceClamping;
 struct MNEE15rbNativeMeshPrefix;
 struct SMS15scEnvironmentMis;
+struct SMSFilm15tf;
 
 class PathTracerThreadState {
 public:
@@ -119,7 +121,9 @@ public:
 		const bool mlHeroPacketValid = false,
 		const luxrays::Ray *mneePrimaryCameraRay = nullptr,
 		const bool mneeAfterDispersionSnapshot = false,
-		const bool mneeMeshFilmReceiver = false) const;
+		const bool mneeMeshFilmReceiver = false,
+			const BSDF *smsMetalReceiver = nullptr,
+			const float smsMetalReceiverPdf = 0.f) const;
 
 	void RenderEyePath(
 		luxrays::IntersectionDevice *device,
@@ -127,7 +131,7 @@ public:
 		Sampler& sampler,
 		EyePathInfo &pathInfo,
 		luxrays::Ray &eyeRay, const luxrays::Spectrum &eyeTroughput,
-		std::vector<SampleResult> &sampleResults) const;
+		std::vector<SampleResult> &sampleResults, SMSFilm15tf *isolated = nullptr) const;
 	void RenderEyeSample(
 		luxrays::IntersectionDevice *device,
 		SceneConstRef scene, FilmConstRef film,
@@ -163,6 +167,7 @@ public:
 	void LogMLHeroMatteTranslucent15fg(const u_int threadIndex) const;
 // 15fg END
 	// 15rb BEGIN passive MNEE foundation diagnostic
+	void PrepareSMSGlassSide15th(SceneConstRef scene);
 	void ResetMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) const;
 	void LogMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) const;
 	// 15rb END
@@ -208,7 +213,10 @@ public:
 	// 15rn BEGIN isolated film mode
 	bool mlHeroSMSFilm15rn = false;
 	bool mlHeroSMSCombined15rq = false;
-	unsigned mlHeroSMSMaxChain15sf = 8u, mlHeroMNEEMaxChain15sf = 6u;
+	bool mlHeroSMSReflection15td = false;
+	bool mlHeroSMSGuiding15te = false;
+	std::vector<sms15th::Box> smsGlassSideBoxes15th;
+	unsigned mlHeroSMSStartAttempts15tj = 1u, mlHeroMNEEMaxChain15sf = 6u;
 	// 15rn END isolated film mode
 	bool mlHeroMNEEEye15rb;
 	bool mlHeroMNEEHybridAudit15rb;

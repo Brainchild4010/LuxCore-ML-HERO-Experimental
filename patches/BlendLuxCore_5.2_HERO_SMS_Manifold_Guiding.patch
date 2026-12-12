@@ -1,0 +1,47 @@
+diff --git a/properties/config.py b/properties/config.py
+--- a/properties/config.py
++++ b/properties/config.py
+@@ -589,6 +589,12 @@
+         description="Maximum specular interfaces in an SMS chain, subject to the PATH depth settings",
+     )
+ 
++    ml_hero_sms_guiding: BoolProperty(
++        name="Manifold Path Guiding",
++        default=False,
++        description="Learn SMS starts for glass caustics from sphere lights in final CPU PATH renders",
++    )
++
+     ml_hero_mnee_max_chain: IntProperty(
+         name="Max Chain Length",
+         default=6,
+diff --git a/ui/render/config.py b/ui/render/config.py
+--- a/ui/render/config.py
++++ b/ui/render/config.py
+@@ -123,6 +123,10 @@
+             col.prop(config, "ml_hero_mnee_max_chain", text="MNEE Max Chain Length" if method == "LEGACY" else "Max Chain Length")
+         if method in {"SMS", "LEGACY"}:
+             col.prop(config, "ml_hero_sms_max_chain", text="SMS Max Chain Length" if method == "LEGACY" else "Max Chain Length")
++        if method == "SMS":
++            row = col.row()
++            row.enabled = not (config.ml_hero_diagnostics and config.ml_hero_sms_isolated_film)
++            row.prop(config, "ml_hero_sms_guiding")
+ 
+ 
+ class LUXCORE_RENDER_PT_ml_hero_diagnostics(RenderButtonsPanel, Panel):
+diff --git a/export/config.py b/export/config.py
+--- a/export/config.py
++++ b/export/config.py
+@@ -118,6 +118,13 @@
+             sms_mis = method == "SMS"
+         definitions[sms_film_key] = sms_available and sms_film and not is_viewport_render
+         definitions[sms_mis_key] = sms_available and sms_mis and not definitions[sms_film_key]
++        definitions["path.mlhero.sms.guiding.enable"] = (
++            luxcore_engine == "PATHCPU"
++            and not is_viewport_render
++            and definitions[sms_mis_key]
++            and method == "SMS"
++            and config.ml_hero_sms_guiding
++        )
+         sms_length = config.ml_hero_sms_chain_length
+         definitions["path.mlhero.sms.diagnostic.chainlength"] = (
+             sms_length

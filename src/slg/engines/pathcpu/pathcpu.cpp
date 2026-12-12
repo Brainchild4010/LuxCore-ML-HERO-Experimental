@@ -131,6 +131,7 @@ void PathCPURenderEngine::StartLockLess() {
 	//--------------------------------------------------------------------------
 
 	pathTracer.ParseOptions(cfg, *GetDefaultProps());
+	pathTracer.PrepareSMSGlassSide15th(renderConfig.GetScene());
 	// 15rb: reset once before any worker can enter DirectLightSampling().
 	pathTracer.ResetMNEEDiagnostic15rb(GetFilm(), renderConfig.GetScene());
 
@@ -166,6 +167,7 @@ void PathCPURenderEngine::EndSceneEditLockLess(const EditActionList &editActions
 	if (lightSamplerSharedData)
 		lightSamplerSharedData->Reset();
 
+	pathTracer.PrepareSMSGlassSide15th(renderConfig.GetScene());
 	CPURenderEngine::EndSceneEditLockLess(editActions);
 }
 
