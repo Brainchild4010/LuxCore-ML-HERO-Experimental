@@ -19,6 +19,46 @@ enum class GlassRejection : unsigned {
 };
 // 15sh END classify the first failing glass eligibility check
 
+inline thread_local bool eyePathReflectedInGlass = false, eyePathOtherScattering = false;
+inline thread_local std::array<char, 33> eyePathEvents{};
+inline thread_local unsigned eyePathEventCount = 0u;
+
+struct SpherePathStages {
+	struct Counts {
+		std::atomic<unsigned long long> proposed{0}, converged{0}, validated{0}, filmed{0},
+			fallback{0}, trials{0}, terminated{0};
+		std::atomic<double> weight{0.}, inversePdf{0.}, sumY{0.};
+	};
+	std::array<Counts, 2> targets{};
+
+	void Reset() {
+		for (auto &row : targets) {
+			for (auto *n : {&row.proposed, &row.converged, &row.validated, &row.filmed,
+					&row.fallback, &row.trials, &row.terminated})
+				n->store(0, std::memory_order_relaxed);
+			for (auto *v : {&row.weight, &row.inversePdf, &row.sumY})
+				v->store(0., std::memory_order_relaxed);
+		}
+	}
+
+	void Log(FILE *file) const {
+		for (unsigned i = 0; i < targets.size(); ++i) {
+			const auto &row = targets[i];
+			std::fprintf(file, "SMS_CARPORT_STAGES family=%s proposed=%llu converged=%llu validated=%llu "
+				"filmed=%llu fallback=%llu retryTrials=%llu retryTerminated=%llu sumRetryWeight=%.12g "
+				"sumInversePdf=%.12g sumY=%.12g\n", i ? "sixSphereInterfaces" : "glossyGlassGlossy",
+				row.proposed.load(), row.converged.load(), row.validated.load(), row.filmed.load(),
+				row.fallback.load(), row.trials.load(), row.terminated.load(), row.weight.load(),
+				row.inversePdf.load(), row.sumY.load());
+		}
+	}
+};
+
+struct SeedStages {
+	unsigned interfaces = 0;
+	bool converged = false, usedFallback = false;
+};
+
 struct Region {
 	const char *name;
 	double minX, maxX, minY, maxY;
@@ -41,15 +81,66 @@ struct Region {
 	// 15sh END record material rejections by cause
 	std::atomic<double> smsY{0.}, mneeY{0.}, smsCameraY{0.}, smsCameraReflectedY{0.};
 
-	void RecordSeed(const SeedOutcome outcome) {
-		seed[static_cast<unsigned>(outcome)].fetch_add(1, std::memory_order_relaxed);
+	struct ChainContribution {
+		std::atomic<unsigned long long> added{0};
+		std::atomic<double> sumY{0.};
+
+		void Record(const double y) {
+			added.fetch_add(1, std::memory_order_relaxed);
+			sumY.fetch_add(y, std::memory_order_relaxed);
+		}
+
+		void Reset() {
+			added.store(0, std::memory_order_relaxed);
+			sumY.store(0., std::memory_order_relaxed);
+		}
+	};
+	// Diagnostic buckets only. The renderer still uses the configured path depth.
+	static constexpr unsigned chainOverflow = 33;
+	using SeedCounts = std::array<std::atomic<unsigned long long>, static_cast<unsigned>(SeedOutcome::Count)>;
+	std::array<std::array<ChainContribution, chainOverflow + 1>, 2> chains{};
+	std::array<SeedCounts, chainOverflow + 1> seedsByInterfaces{};
+	std::atomic<unsigned long long> metal2Blockers{0};
+	std::array<ChainContribution, 2> eyeReflections{}, mixedEyeReflections{};
+	std::array<ChainContribution, 2> lightSideReflections{};
+
+	void RecordChain(const bool sms, const unsigned interfaces, const double y) {
+		const unsigned bin = interfaces < chainOverflow ? interfaces : chainOverflow;
+		chains[sms][bin].Record(y);
+		if (eyePathReflectedInGlass) {
+			eyeReflections[sms].Record(y);
+			if (eyePathOtherScattering)
+				mixedEyeReflections[sms].Record(y);
+		}
+	}
+
+	void RecordSeed(const SeedOutcome outcome, const unsigned interfaces) {
+		const auto reason = static_cast<unsigned>(outcome);
+		seed[reason].fetch_add(1, std::memory_order_relaxed);
+		if (interfaces) {
+			const unsigned bin = interfaces < chainOverflow ? interfaces : chainOverflow;
+			seedsByInterfaces[bin][reason].fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 
 	void Reset() {
+		metal2Blockers.store(0, std::memory_order_relaxed);
+		for (auto &technique : chains)
+			for (auto &chain : technique)
+				chain.Reset();
+		for (auto &reflection : eyeReflections)
+			reflection.Reset();
+		for (auto &reflection : mixedEyeReflections)
+			reflection.Reset();
+		for (auto &reflection : lightSideReflections)
+			reflection.Reset();
 		for (auto *counter : {&samples, &smsAdded, &mneeAdded, &smsCameraAdded, &smsCameraReflected})
 			counter->store(0, std::memory_order_relaxed);
 		for (auto &counter : seed)
 			counter.store(0, std::memory_order_relaxed);
+		for (auto &bin : seedsByInterfaces)
+			for (auto &counter : bin)
+				counter.store(0, std::memory_order_relaxed);
 		// 15st BEGIN reset the alternate-start counts
 		for (auto &row : alternateStart)
 			for (auto &counter : row)
@@ -71,6 +162,31 @@ struct Region {
 			"cameraSamples=%llu smsAdded=%llu mneeAdded=%llu smsMeanY=%.12g mneeMeanY=%.12g\n",
 			name, minX, maxX, minY, maxY, count, smsAdded.load(), mneeAdded.load(),
 			count ? sms / count : 0., count ? mnee / count : 0.);
+		for (unsigned bin = 0; bin < chains[0].size(); ++bin) {
+			const auto mneeAdded = chains[0][bin].added.load();
+			const auto smsAdded = chains[1][bin].added.load();
+			if (smsAdded || mneeAdded)
+				std::fprintf(file, "phase15tx SPHERE_CHAIN_REGION region=%s minInterfaces=%u overflow=%u "
+					"smsAdded=%llu mneeAdded=%llu smsMeanY=%.12g mneeMeanY=%.12g\n",
+					name, bin, static_cast<unsigned>(bin == chainOverflow), smsAdded, mneeAdded,
+					count ? chains[1][bin].sumY.load() / count : 0.,
+					count ? chains[0][bin].sumY.load() / count : 0.);
+		}
+		const auto blocked = seed[static_cast<unsigned>(SeedOutcome::Blocked)].load();
+		const auto metal2 = metal2Blockers.load();
+		std::fprintf(file, "phase15tx SMS_SEED_BLOCKERS region=%s metal2=%llu other=%llu total=%llu\n",
+			name, metal2, blocked - metal2, blocked);
+		std::fprintf(file, "phase15ue SPHERE_REFLECTION_REGION region=%s "
+			"smsEyeAdded=%llu smsEyeMeanY=%.12g mneeEyeAdded=%llu mneeEyeMeanY=%.12g "
+			"smsLightSideAdded=%llu smsLightSideMeanY=%.12g smsBothAdded=%llu smsBothMeanY=%.12g\n",
+			name, eyeReflections[1].added.load(), count ? eyeReflections[1].sumY.load() / count : 0.,
+			eyeReflections[0].added.load(), count ? eyeReflections[0].sumY.load() / count : 0.,
+			lightSideReflections[0].added.load(), count ? lightSideReflections[0].sumY.load() / count : 0.,
+			lightSideReflections[1].added.load(), count ? lightSideReflections[1].sumY.load() / count : 0.);
+		std::fprintf(file, "phase15uf SPHERE_MIXED_EYE_REFLECTION region=%s "
+			"smsAdded=%llu smsMeanY=%.12g mneeAdded=%llu mneeMeanY=%.12g\n",
+			name, mixedEyeReflections[1].added.load(), count ? mixedEyeReflections[1].sumY.load() / count : 0.,
+			mixedEyeReflections[0].added.load(), count ? mixedEyeReflections[0].sumY.load() / count : 0.);
 		// 15sl BEGIN compare the sphere contribution seen through camera glass
 		std::fprintf(file, "phase15sl SMS_SPHERE_THROUGH_GLASS region=%s added=%llu meanY=%.12g\n",
 			name, smsCameraAdded.load(), count ? smsCameraY.load() / count : 0.);
@@ -86,6 +202,21 @@ struct Region {
 		for (unsigned i = 0; i < seed.size(); ++i)
 			std::fprintf(file, " %s=%llu", names[i], seed[i].load());
 		std::fputc('\n', file);
+		for (unsigned bin = 1u; bin < seedsByInterfaces.size(); ++bin) {
+			std::array<unsigned long long, std::size(names)> counts{};
+			unsigned long long total = 0;
+			for (unsigned i = 0; i < counts.size(); ++i) {
+				counts[i] = seedsByInterfaces[bin][i].load();
+				total += counts[i];
+			}
+			if (!total)
+				continue;
+			std::fprintf(file, "phase15tx SMS_SEED_CHAIN_REGION region=%s minInterfaces=%u overflow=%u total=%llu",
+				name, bin, static_cast<unsigned>(bin == chainOverflow), total);
+			for (unsigned i = 0; i < counts.size(); ++i)
+				std::fprintf(file, " %s=%llu", names[i], counts[i]);
+			std::fputc('\n', file);
+		}
 		// 15st BEGIN log valid alternate starts with the same endpoint and wavelength
 		const auto neither = alternateStart[0][0].load(), straightOnly = alternateStart[1][0].load(),
 			randomOnly = alternateStart[0][1].load(), both = alternateStart[1][1].load();
@@ -125,6 +256,10 @@ inline Region regions[] = {
 inline thread_local Region *current = nullptr;
 
 inline void SetPixel(const double x, const double y) {
+	eyePathReflectedInGlass = false;
+	eyePathOtherScattering = false;
+	eyePathEventCount = 0u;
+	eyePathEvents[0] = 0;
 	current = &regions[std::size(regions) - 1];
 	for (auto &region : regions) {
 		if (x >= region.minX && x < region.maxX && y >= region.minY && y < region.maxY) {

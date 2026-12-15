@@ -53,6 +53,7 @@ void PathCPURenderThread::RenderFunc(std::stop_token stop_token) {
 
 	PathCPURenderEngine *engine = (PathCPURenderEngine *)renderEngine;
 	const PathTracer &pathTracer = engine->pathTracer;
+	sms15tn::Worker smsTiming(engine->smsTiming15tn, threadIndex);
 // 15fh BEGIN diagnostic-only
 	pathTracer.ResetMLHeroEstimator15fh();
 // 15fh END

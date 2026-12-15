@@ -23,6 +23,7 @@
 #include "slg/slg.h"
 #include "slg/engines/cpurenderengine.h"
 #include "slg/engines/pathtracer.h"
+#include "slg/engines/mnee/sms_timing15tn.h"
 #include "slg/engines/caches/photongi/photongicache.h"
 #include "slg/samplers/sampler.h"
 #include "slg/film/film.h"
@@ -91,6 +92,7 @@ protected:
 	virtual void EndSceneEditLockLess(const EditActionList &editActions);
 
 	PathTracer pathTracer;
+	sms15tn::Totals smsTiming15tn;
 	FilmSampleSplatterUPtr lightSampleSplatter;
 	SamplerSharedDataSPtr lightSamplerSharedData;  // Shared data, shared ownership
 	PhotonGICache *photonGICache;

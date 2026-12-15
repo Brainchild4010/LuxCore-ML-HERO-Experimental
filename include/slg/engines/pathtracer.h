@@ -28,6 +28,7 @@
 #include "slg/engines/caches/photongi/photongicache.h"
 #include "slg/utils/pathinfo.h"
 #include "slg/engines/mnee/sms_glass_side15th.h"
+#include "slg/engines/mnee/sms_glass_transmission15to.h"
 
 namespace slg {
 
@@ -216,6 +217,9 @@ public:
 	bool mlHeroSMSReflection15td = false;
 	bool mlHeroSMSGuiding15te = false;
 	std::vector<sms15th::Box> smsGlassSideBoxes15th;
+	sms15to::Stack smsParallelStack15to;
+	bool mlHeroSMSParallelTT15to = false;
+	bool smsGlossyGlassEye = false, smsSphereFaceFallback = false;
 	unsigned mlHeroSMSStartAttempts15tj = 1u, mlHeroMNEEMaxChain15sf = 6u;
 	// 15rn END isolated film mode
 	bool mlHeroMNEEEye15rb;

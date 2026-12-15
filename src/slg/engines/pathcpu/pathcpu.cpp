@@ -18,6 +18,9 @@
 
 #include "slg/engines/pathcpu/pathcpu.h"
 #include "../mlherolog.h"
+#include "slg/engines/mlhero_version.h"
+#include <cstdlib>
+#include <string_view>
 
 #include "slg/engines/pathcpu/pathcpurenderstate.h"
 #include "slg/film/filters/filter.h"
@@ -134,6 +137,13 @@ void PathCPURenderEngine::StartLockLess() {
 	pathTracer.PrepareSMSGlassSide15th(renderConfig.GetScene());
 	// 15rb: reset once before any worker can enter DirectLightSampling().
 	pathTracer.ResetMNEEDiagnostic15rb(GetFilm(), renderConfig.GetScene());
+	// 15tn BEGIN opt-in timing with the existing diagnostics independent of the switch.
+	const char *smsTiming = std::getenv("MLHERO_SMS_TIMING");
+	smsTiming15tn.Reset(GetType() == PATHCPU && smsTiming && std::string_view(smsTiming) == "1" &&
+		pathTracer.mlHeroSMSCombined15rq && !pathTracer.hybridBackForwardEnable && !photonGICache);
+	if (smsTiming15tn.enabled && mlhero15gb::ActivePath().empty())
+		mlhero15gb::Begin("PATH", true, ML_HERO_BUILD);
+	// 15tn END
 
 	if (pathTracer.hybridBackForwardEnable)
 		lightSamplerSharedData = MetropolisSamplerSharedData::FromProperties(Properties(), seedBaseGenerator, GetFilm());
@@ -145,6 +155,26 @@ void PathCPURenderEngine::StartLockLess() {
 		lightSampleSplatter = std::make_unique<FilmSampleSplatter>(GetPixelFilter());
 
 	pathTracer.SetPhotonGICache(photonGICache);
+	const auto &lights = renderConfig.GetScene().GetLightSources();
+	const bool sphereSMS = pathTracer.mlHeroSMSCombined15rq && !pathTracer.hybridBackForwardEnable &&
+		!photonGICache && (lights.GetLightTypeCount(TYPE_SPHERE) || lights.GetLightTypeCount(TYPE_MAPSPHERE));
+	if (pathTracer.mlHeroEnabled) {
+		const bool glossyGlassEye = sphereSMS && !pathTracer.mlHeroMNEEEye15rb &&
+			pathTracer.smsGlossyGlassEye;
+		const bool sphereFaceFallback = sphereSMS &&
+			(!pathTracer.mlHeroMNEEEye15rb || lights.GetLightTypeCount(TYPE_MAPSPHERE)) &&
+			pathTracer.smsSphereFaceFallback;
+		std::ostringstream settings;
+		settings << "SMS_EXPERIMENTAL_EFFECTIVE path.mlhero.sms.glossyglasseye.enable=" << glossyGlassEye
+			<< " path.mlhero.sms.spherefacefallback.enable=" << sphereFaceFallback;
+		SLG_LOG(settings.str());
+		if (!mlhero15gb::ActivePath().empty()) {
+			if (FILE *file = std::fopen(mlhero15gb::FilePath(), "a")) {
+				std::fprintf(file, "%s\n", settings.str().c_str());
+				std::fclose(file);
+			}
+		}
+	}
 
 	//--------------------------------------------------------------------------
 
@@ -155,6 +185,19 @@ void PathCPURenderEngine::StopLockLess() {
 	CPUNoTileRenderEngine::StopLockLess();
 	// 15rb: all workers are stopped; emit one process-wide snapshot.
 	pathTracer.LogMNEEDiagnostic15rb(GetFilm(), renderConfig.GetScene());
+	// 15tn BEGIN merge the timing report after all workers have stopped.
+	if (smsTiming15tn.enabled) {
+		if (FILE *file = std::fopen(mlhero15gb::FilePath(), "a")) {
+			std::fprintf(file, "phase15tn SMS_TIMING_CONFIG interval=%u unit=worker_elapsed "
+				"guiding=%u startAttempts=%u existingAudit=%u eyeSamples=%.0f\n", sms15tn::sampleInterval,
+				pathTracer.mlHeroSMSGuiding15te ? 1u : 0u, pathTracer.mlHeroSMSStartAttempts15tj,
+				pathTracer.mlHeroMNEEDiagnostic15rb ? 1u : 0u,
+				GetFilm().GetTotalEyeSampleCount());
+			smsTiming15tn.Log(file);
+			std::fclose(file);
+		}
+	}
+	// 15tn END
 	slg::mlhero15gb::Finish("PATH");
 
 	pathTracer.DeletePixelFilterDistribution();

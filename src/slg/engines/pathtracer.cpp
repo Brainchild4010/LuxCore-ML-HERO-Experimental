@@ -18,6 +18,7 @@
 
 
 #include <atomic>
+#include <bit>
 #include <map>
 #include <numeric>
 #include <tuple>
@@ -76,6 +77,7 @@
 #include "slg/engines/mnee/sms_smooth_glass15sj.h"
 #include "slg/engines/mnee/sms_metal_reflection15ta.h"
 #include "slg/engines/mnee/sms_start_guiding15te.h"
+#include "slg/engines/mnee/sms_timing15tn.h"
 // 15sj END interpolated normals for analytic sphere connections
 // 15so BEGIN report sphere Newton termination causes
 #include "slg/engines/mnee/sms_newton_diagnostic15so.h"
@@ -3089,30 +3091,112 @@ static sms15sg::GlassRejection SMS15ruGlassRejection(const GlassMaterial &glass,
 static bool SMS15ruSupportedGlass(const GlassMaterial &glass, const HitPoint &hitPoint) {
 	return SMS15ruGlassRejection(glass, hitPoint) == sms15sg::GlassRejection::None;
 }
+// Trace from the actual dielectric interface. Only discard a rounded hit on
+// that surface, so a nearby transmission interface still reaches Scene::Intersect.
+static bool PretraceSMSGlassContinuation(IntersectionDevice &device, const Ray &ray,
+        const HitPoint &origin, const unsigned originMesh, RayHit &hit) {
+    Ray search = ray;
+    search.mint = std::numeric_limits<float>::min();
+    const float tolerance = mnee15rb::GlassSegmentRoundoff15tt(ray.o, ray.o);
+    for (unsigned retry = 0u; retry < 4u; ++retry) {
+        if (!device.TraceRay(&search, &hit)) {
+            hit.SetMiss();
+            return true;
+        }
+        // An unbeveled triangle can only meet the outgoing line once.
+        // For a neighboring triangle, still require a local coplanar edge hit.
+        if (hit.meshIndex != originMesh || (hit.triangleIndex != origin.triangleIndex &&
+                (hit.t > tolerance ||
+                    !mnee15rb::IsAdjacentGlassTriangle15tr(origin, origin.triangleIndex, hit.triangleIndex))))
+            return true;
+        if (!mnee15rb::AdvanceGlassTraversal15ts(search, hit.t))
+            break;
+    }
+    return false;
+}
+enum class SMSFaceReplay { NotTested, NewtonRejected, SidesRejected, PathRejected, Valid };
+
+struct SMSSphereReplaySample {
+	SMSFaceReplay faceReplay = SMSFaceReplay::NotTested;
+	luxrays::Vector retryDirection;
+	sms15sg::SeedOutcome outcome = sms15sg::SeedOutcome::NoGlass;
+	mnee15rb::Result solve;
+	mnee15rb::NewtonTerminalProjection projection;
+	mnee15rb::NewtonTerminalTransmission transmission;
+	bool stalledAudit = false, transmissionSides = false;
+	unsigned firstBlockedSegment = 0, firstInvalidRefraction = 0;
+	float maxDirectionDelta = 0.f;
+	bool transferValid = false;
+	float retryDirectionDelta = -1.f;
+	float receiverDirectionDelta = 0.f, geometryRatio = 0.f, transmissionRatio = 0.f;
+	float firstCosineRatio = 0.f, transferDeterminantRatio = 0.f;
+	std::array<float, 3> finiteGeometryOverSMS{};
+	bool mixedEye = false;
+	unsigned mneeInterfaces = 0, receiverMaterial = 0;
+	std::array<char, 33> eyeEvents{};
+};
+
+static std::array<SMSSphereReplaySample, 512> smsSphereReplaySamples;
+static std::atomic<unsigned> smsSphereReplayCount{0};
+static bool smsProfileSeedReplay = false, smsProfileReflectedReplay = false;
+static sms15sg::SpherePathStages smsCarportStages;
+struct SMSSpherePdfCheck {
+	unsigned matches = 0, lockedMatches = 0, strictMatches = 0;
+	double meanRetryWeight = 0., ratio = 0., basePdf = 0., geometry = 0.;
+	std::array<float, 3> finiteOverGeometry{};
+};
+static constexpr unsigned smsPdfEndpoints = 8, smsPdfStarts = 512, smsPdfWeightSamples = 96;
+static bool smsCheckCarportPdf = false, smsReferenceFaceSolver = false;
+static std::array<std::atomic<unsigned>, 2> smsPdfSlots{};
+static std::array<std::array<SMSSpherePdfCheck, smsPdfEndpoints>, 2> smsPdfResults{};
+struct SMSRarePdfCheck {
+	unsigned candidates = 0, hits = 0, legacyHits = 0, pixelX = 0, pixelY = 0;
+	double geometry = 0., wavelength = 0., legacyWeight = 0., meanWeight = 0., weightSE = 0.;
+	luxrays::Point receiver, endpoint;
+};
+static constexpr unsigned rareProbabilityTrials = 4096, rareWeightTrials = 4096;
+static constexpr unsigned rareProbabilitySeed = 526777u, rareWeightSeed = 925067u, rareRouletteSeed = 742399u;
+static bool smsCheckRarePdf = false;
+static std::atomic<unsigned> smsRareProbes{0};
+static std::array<std::atomic<bool>, 2> smsRareClaims{};
+static std::array<SMSRarePdfCheck, 2> smsRareResults{};
+
 static bool FindSMS15rnPath(IntersectionDevice *device, SceneConstRef scene, const BSDF &receiver,
 		const PathVolumeInfo &volume, const unsigned endpointMesh, const Point &endpoint,
 		const Ray &seed, const float wavelength, std::span<mnee15rb::Vertex> &vertices, Spectrum &transmission,
 		double *nativeEventProduct = nullptr, const bool variableLength = false,
 		sms15sg::Region *sphereAudit = nullptr, const bool useSphereManifold = false,
 		// 15st BEGIN expose the first failure category to the alternate-start audit
-		sms15sg::SeedOutcome *seedOutcome = nullptr) {
+		sms15sg::SeedOutcome *seedOutcome = nullptr, SMSSphereReplaySample *pairAudit = nullptr,
+		const bool sphereFaceFallback = false, sms15sg::SeedStages *stages = nullptr,
+		const bool initialSearch = false) {
 	using Outcome = sms15sg::SeedOutcome;
-	const auto finish = [sphereAudit, seedOutcome](const Outcome outcome) {
+	mnee15rb::Result result;
+	const auto finish = [&](const Outcome outcome) {
 		if (sphereAudit)
-			sphereAudit->RecordSeed(outcome);
+			sphereAudit->RecordSeed(outcome, result.vertexCount);
 		if (seedOutcome)
 			*seedOutcome = outcome;
+		if (stages)
+			stages->interfaces = result.vertexCount;
+		if (pairAudit) {
+			pairAudit->outcome = outcome;
+			pairAudit->solve = result;
+		}
 		return outcome == Outcome::Solved;
 	};
 	// 15st END expose the first failure category to the alternate-start audit
 	const Point &origin = receiver.hitPoint.p;
-	mnee15rb::Result result;
 	// 15sg BEGIN classify the first sphere seed using the production checks
+	MaterialType blockingMaterial = MATTE;
 	if (!mnee15rb::BuildSeed(device, scene, volume, seed, wavelength, vertices.data(),
-			&result, vertices.size(), endpointMesh)) {
+			&result, vertices.size(), endpointMesh, sphereAudit ? &blockingMaterial : nullptr)) {
 		switch (result.failure) {
 			case mnee15rb::FAIL_NO_GLASS: return finish(Outcome::NoGlass);
-			case mnee15rb::FAIL_NON_GLASS_BLOCKER: return finish(Outcome::Blocked);
+			case mnee15rb::FAIL_NON_GLASS_BLOCKER:
+				if (sphereAudit && blockingMaterial == METAL2)
+					sphereAudit->metal2Blockers.fetch_add(1, std::memory_order_relaxed);
+				return finish(Outcome::Blocked);
 			case mnee15rb::FAIL_VERTEX_OVERFLOW: return finish(Outcome::Capacity);
 			default: return finish(Outcome::VertexSetup);
 		}
@@ -3155,9 +3239,78 @@ static bool FindSMS15rnPath(IntersectionDevice *device, SceneConstRef scene, con
 	mnee15rb::NewtonTerminalProjection terminalProjection;
 	// 15sq BEGIN capture terminal transmission rejection for the first sphere seed
 	mnee15rb::NewtonTerminalTransmission terminalTransmission;
-	if (!mnee15rb::NewtonSolve(device, scene, volume, receiver, endpoint, seed.time, vertices.data(),
-			&result, wavelength, nullptr, 1e-5f, false, sphereAudit ? &terminalProjection : nullptr, true,
-			useSphereManifold ? sms15sj::PrepareVertex : nullptr, sphereAudit ? &terminalTransmission : nullptr)) {
+	const auto prepareVertex = useSphereManifold ? sms15sj::PrepareVertex : nullptr;
+	const bool optimize = sphereFaceFallback && !smsReferenceFaceSolver;
+	bool converged;
+	{
+		const sms15tn::Scope timing(initialSearch ? sms15tn::InitialLockedNewton : sms15tn::StageCount);
+		converged = mnee15rb::NewtonSolve(device, scene, volume, receiver, endpoint, seed.time, vertices.data(),
+			&result, wavelength, nullptr, 1e-5f, false, (sphereAudit || pairAudit) ? &terminalProjection : nullptr, true,
+			prepareVertex, (sphereAudit || pairAudit || sphereFaceFallback) ? &terminalTransmission : nullptr,
+			false, false, sphereAudit || pairAudit, optimize);
+	}
+	// The first solver leaves the last accepted chain in place. Retry on that chain
+	// only when the projected face changed but the glass crossing side stayed the same.
+	if (!converged && useSphereManifold && sphereFaceFallback &&
+			terminalTransmission.outcome == mnee15rb::NEWTON_TRANS_PLANE) {
+		if (stages)
+			stages->usedFallback = true;
+		const sms15tn::Scope timing(initialSearch ? sms15tn::InitialFallbackNewton : sms15tn::StageCount);
+		mnee15rb::Result retry;
+		retry.vertexCount = result.vertexCount;
+		converged = mnee15rb::NewtonSolve(device, scene, volume, receiver, endpoint, seed.time, vertices.data(),
+			&retry, wavelength, nullptr, 1e-5f, false, nullptr, true, prepareVertex, nullptr, false, true, false, optimize);
+		result = retry;
+	}
+	if (stages)
+		stages->converged = converged;
+	if (!converged) {
+		if (pairAudit) {
+			pairAudit->projection = terminalProjection;
+			pairAudit->transmission = terminalTransmission;
+			if (smsProfileSeedReplay && !smsProfileReflectedReplay &&
+					terminalTransmission.outcome == mnee15rb::NEWTON_TRANS_PLANE) {
+				// Measure recovery on a private chain. Keep the same mesh and entering/exiting side.
+				std::vector<mnee15rb::Vertex> candidate(vertices.begin(), vertices.end());
+				mnee15rb::Result retry;
+				retry.vertexCount = result.vertexCount;
+				if (!mnee15rb::NewtonSolve(device, scene, volume, receiver, endpoint, seed.time,
+						candidate.data(), &retry, wavelength, nullptr, 1e-5f, false, nullptr, true,
+						useSphereManifold ? sms15sj::PrepareVertex : nullptr, nullptr, false, true))
+					pairAudit->faceReplay = SMSFaceReplay::NewtonRejected;
+				else if (useSphereManifold && !sms15sj::ValidTransmissionSides(candidate, origin, endpoint))
+					pairAudit->faceReplay = SMSFaceReplay::SidesRejected;
+				else {
+					Spectrum retryTransmission;
+					pairAudit->faceReplay = mnee15rb::AuditSolutionPath(device, candidate.size(), candidate.data(),
+						origin, endpoint, wavelength, seed.time, &retryTransmission, nullptr, false) ?
+						SMSFaceReplay::Valid : SMSFaceReplay::PathRejected;
+					pairAudit->retryDirection = Normalize(candidate.front().p - origin);
+				}
+			}
+			if (result.failure == mnee15rb::FAIL_PROGRESS) {
+				pairAudit->stalledAudit = true;
+				pairAudit->transmissionSides = sms15sj::ValidTransmissionSides(vertices, origin, endpoint);
+				for (unsigned i = 0; i < vertices.size(); ++i) {
+					const auto *previous = i ? &vertices[i - 1u] : nullptr;
+					const auto segment = mnee15rb::TraceExpectedGlassSegment(device,
+						previous ? previous->p : origin, vertices[i], seed.time, previous);
+					if (!pairAudit->firstBlockedSegment && segment != mnee15rb::SOLUTION_SEGMENT_EXACT_TRIANGLE &&
+							segment != mnee15rb::SOLUTION_SEGMENT_ADJACENT_TRIANGLE)
+						pairAudit->firstBlockedSegment = i + 1u;
+					float delta;
+					const auto material = mnee15rb::AuditMaterialInterface(vertices.size(), i, vertices.data(),
+						origin, endpoint, wavelength, nullptr, &delta, nullptr);
+					if (!pairAudit->firstInvalidRefraction && (material != mnee15rb::MATERIAL_OK ||
+							!(delta <= mnee15rb::SOLVER_THRESHOLD)))
+						pairAudit->firstInvalidRefraction = i + 1u;
+					pairAudit->maxDirectionDelta = std::max(pairAudit->maxDirectionDelta, delta);
+				}
+				if (!pairAudit->firstBlockedSegment && mnee15rb::TraceLightSegment(device,
+						vertices.back().p, endpoint, vertices.back().meshIndex, seed.time) != mnee15rb::LIGHT_SEGMENT_CLEAR)
+					pairAudit->firstBlockedSegment = vertices.size() + 1u;
+			}
+		}
 		if (sphereAudit) {
 			auto &counters = sms15so::counters[sphereAudit - sms15sg::regions];
 			counters.Record(result, terminalProjection, terminalTransmission);
@@ -3195,6 +3348,52 @@ static bool FindSMS15rnPath(IntersectionDevice *device, SceneConstRef scene, con
 			wavelength, seed.time, &transmission, nullptr, false, nativeEventProduct) ?
 			Outcome::Solved : Outcome::Validation);
 	// 15sg END classify the first sphere seed using the production checks
+}
+
+// Probe the same smooth path branch with centered offsets along the sphere.
+static void AuditSMSProfileGeometry(IntersectionDevice *device, SceneConstRef scene,
+		const BSDF &receiver, const PathVolumeInfo &volume, const float time, const float wavelength,
+		const Point &center, const float radius, const Point &endpoint,
+		const std::span<const mnee15rb::Vertex> chain, const float smsGeometry, SMSSphereReplaySample &audit) {
+	if (!(smsGeometry > 0.f) || !(radius > 0.f))
+		return;
+	const Point &origin = receiver.hitPoint.p;
+	const Vector normal = Normalize(endpoint - center);
+	Vector lightU, lightV;
+	CoordinateSystem(normal, &lightU, &lightV);
+	SMS15rnChain storage(chain.size());
+	const std::span perturbed(storage.data(), chain.size());
+	const auto receiverDirection = [&](const Vector &offset, Vector &direction) {
+		const Point lightPoint = center + radius * Normalize(normal + offset / radius);
+		std::copy(chain.begin(), chain.end(), perturbed.begin());
+		mnee15rb::Result result;
+		result.vertexCount = chain.size();
+		if (!mnee15rb::NewtonSolve(device, scene, volume, receiver, lightPoint, time,
+				perturbed.data(), &result, wavelength, nullptr, 1e-6f, false, nullptr, true,
+				sms15sj::PrepareVertex))
+			return false;
+		Spectrum transmission;
+		if (!std::equal(chain.begin(), chain.end(), perturbed.begin(), [](const auto &a, const auto &b) {
+				return a.meshIndex == b.meshIndex && a.triangleIndex == b.triangleIndex &&
+					a.materialHitPoint.intoObject == b.materialHitPoint.intoObject;
+			}) || !sms15sj::ValidTransmissionSides(perturbed, origin, lightPoint) ||
+				!mnee15rb::AuditSolutionPath(device, result.vertexCount, perturbed.data(), origin,
+					lightPoint, wavelength, time, &transmission, nullptr, false))
+			return false;
+		direction = Normalize(perturbed.front().p - origin);
+		return true;
+	};
+	const Vector axis = Normalize(chain.front().p - origin);
+	for (unsigned i = 0; i < audit.finiteGeometryOverSMS.size(); ++i) {
+		const float step = radius * (.008f * static_cast<float>(1u << i));
+		Vector uPlus, uMinus, vPlus, vMinus;
+		if (receiverDirection(step * lightU, uPlus) && receiverDirection(-step * lightU, uMinus) &&
+				receiverDirection(step * lightV, vPlus) && receiverDirection(-step * lightV, vMinus)) {
+			const Vector du = (uPlus - uMinus) / (2.f * step);
+			const Vector dv = (vPlus - vMinus) / (2.f * step);
+			audit.finiteGeometryOverSMS[i] = std::abs(Dot(Cross(du, dv), axis)) / smsGeometry;
+		}
+	}
 }
 
 static bool SameSMS15rnPath(const std::span<const mnee15rb::Vertex> reference,
@@ -3959,14 +4158,18 @@ static bool TraceSMSGlassSide15th(IntersectionDevice *device, SceneConstRef scen
         const Point &target = hits[i].point;
         const Vector delta = target - origin;
         const float length = delta.Length();
-        if (!(length > mnee15rb::MIN_DISTANCE))
+        if (!mnee15rb::IsResolvableGlassSegment15tt(origin, target, length))
             return false;
-        const float tolerance = mnee15rb::SegmentTolerance(origin, target, length);
         Ray ray(origin, delta / length);
+        const auto *previous = i ? &chain[i - 1u] : nullptr;
+        const bool surfaceOrigin = mnee15rb::SetGlassSurfaceOrigin(ray, previous, length);
+        const float tolerance = surfaceOrigin ?
+            mnee15rb::GlassSegmentRoundoff15tt(origin, target) :
+            mnee15rb::GlassSegmentTolerance15tt(origin, target, length);
         ray.time = time;
         ray.maxt = length + tolerance;
         RayHit hit;
-        if (!device->TraceRay(&ray, &hit) || hit.meshIndex != hits[i].mesh ||
+        if (!mnee15rb::TraceGlassSegment15tt(device, ray, surfaceOrigin ? previous : nullptr, hit) || hit.meshIndex != hits[i].mesh ||
                 std::abs(hit.t - length) > tolerance)
             return false;
         const BSDF glass(false, false, scene, ray, hit, .5f, &volume);
@@ -4263,6 +4466,305 @@ static bool SMSGlassSideOwnsNative15th(IntersectionDevice *device, SceneConstRef
 // 15th END deterministic SMS glass side reflection
 
 
+// 15to BEGIN certify a stack before allowing the exact sphere TT proposal to own it.
+static std::atomic<unsigned long long> smsExactTTAdded15to{0};
+
+// 15tq BEGIN accept rotated boxes whose planes share the same orthogonal axes.
+static unsigned SMSBoxAxis15tq(const Normal &n, const float tolerance) {
+    unsigned axis = 0u;
+    for (unsigned d = 1u; d < 3u; ++d)
+        if (std::abs(n[d]) > std::abs(n[axis]))
+            axis = d;
+    return std::abs(n[axis]) > .5f && std::abs(n[(axis + 1u) % 3u]) <= tolerance &&
+        std::abs(n[(axis + 2u) % 3u]) <= tolerance ? axis : 3u;
+}
+
+static constexpr float SMSAxisRoundoff15tq = 16.f * std::numeric_limits<float>::epsilon();
+// 15tq END
+
+static sms15to::Certification CertifySMSParallelMesh15to(const ExtMesh &mesh,
+        const std::span<const sms15to::Slab> slabs, const int meshIndex, const sms15to::Stack &stack) {
+    const float axisTolerance = stack.localFrame ? SMSAxisRoundoff15tq : 0.f;
+    const auto matchesBoundary = [&](const float x, const float y) { return std::abs(x - y) <= stack.coordinateTolerance; };
+    if (mesh.GetTotalTriangleCount() != 12u * slabs.size())
+        return {"triangle_count", meshIndex, -1, mesh.GetTotalTriangleCount(), 12u * slabs.size()};
+    // Each face must consist of two outward-facing corner triangles with a shared diagonal.
+    std::vector<std::array<unsigned, 6>> faceMasks(slabs.size());
+    Transform transform;
+    mesh.GetLocal2World(0.f, transform);
+    for (unsigned i = 0; i < mesh.GetTotalTriangleCount(); ++i) {
+        const auto &triangle = mesh.GetTriangles()[i];
+        const std::array<Point, 3> points{{stack.ToStack(mesh.GetVertex(transform, triangle.v[0])),
+            stack.ToStack(mesh.GetVertex(transform, triangle.v[1])), stack.ToStack(mesh.GetVertex(transform, triangle.v[2]))}};
+        const auto normal = stack.ToStack(mesh.GetGeometryNormal(transform, i));
+        const unsigned axis = SMSBoxAxis15tq(normal, axisTolerance);
+        if (axis == 3u)
+            return {"triangle_normal_off_axis", meshIndex, static_cast<int>(i)};
+        const auto slab = std::ranges::find_if(slabs, [&](const auto &candidate) {
+            return std::ranges::all_of(points, [&](const auto &p) {
+                for (unsigned d = 0; d < 3u; ++d)
+                    if (!matchesBoundary(p[d], candidate.lo[d]) && !matchesBoundary(p[d], candidate.hi[d]))
+                        return false;
+                return true;
+            });
+        });
+        if (slab == slabs.end())
+            return {"vertex_not_box_corner", meshIndex, static_cast<int>(i)};
+        const bool upper = normal[axis] > 0.f;
+        const float plane = upper ? slab->hi[axis] : slab->lo[axis];
+        unsigned corners = 0;
+        for (unsigned j = 0; j < points.size(); ++j) {
+            const auto &p = points[j];
+            if (!matchesBoundary(p[axis], plane))
+                return {"triangle_plane_or_winding", meshIndex, static_cast<int>(i)};
+            if (mesh.HasNormals()) {
+                const auto n = stack.ToStack(mesh.GetShadeNormal(transform, i, j));
+                if (SMSBoxAxis15tq(n, axisTolerance) != axis || !(n[axis] * normal[axis] > 0.f))
+                    return {"shading_normal_off_axis", meshIndex, static_cast<int>(i)};
+            }
+            const unsigned u = (axis + 1u) % 3u, v = (axis + 2u) % 3u;
+            corners |= 1u << (static_cast<unsigned>(matchesBoundary(p[u], slab->hi[u])) +
+                2u * static_cast<unsigned>(matchesBoundary(p[v], slab->hi[v])));
+        }
+        if (std::popcount(corners) != 3)
+            return {"degenerate_face_triangle", meshIndex, static_cast<int>(i)};
+        auto &face = faceMasks[slab - slabs.begin()][2 * axis + upper];
+        if (face == 0u)
+            face = corners;
+        else {
+            const unsigned diagonal = face & corners;
+            if ((face | corners) != 15u || (diagonal != 6u && diagonal != 9u))
+                return {"invalid_face_diagonal", meshIndex, static_cast<int>(i)};
+            face = 15u;
+        }
+    }
+    if (!std::ranges::all_of(faceMasks, [](const auto &faces) {
+            return std::ranges::all_of(faces, [](const unsigned face) { return face == 15u; });
+        }))
+        return {"incomplete_faces", meshIndex};
+    return {};
+}
+
+static sms15to::Stack PrepareSMSParallelStack15to(SceneConstRef scene, const std::vector<sms15th::Box> &boxes) {
+    sms15to::Stack stack;
+    const auto rejected = [](const sms15to::Certification check) {
+        sms15to::Stack failed;
+        failed.certification = check;
+        return failed;
+    };
+    // 15tq BEGIN derive the common axes from the exported planes, also for baked rotation.
+    if (!boxes.empty()) {
+        const auto &planes = boxes.front().planes;
+        stack.localFrame = std::ranges::any_of(planes, [](const auto &plane) {
+            return SMSBoxAxis15tq(plane.normal, 0.f) == 3u;
+        });
+        if (stack.localFrame) {
+            const auto &first = planes.front();
+            const auto perpendicular = std::ranges::find_if(planes, [&](const auto &plane) {
+                return std::abs(Dot(plane.normal, first.normal)) <= SMSAxisRoundoff15tq;
+            });
+            if (perpendicular == planes.end())
+                return rejected({"no_orthogonal_stack_frame", static_cast<int>(boxes.front().meshIndex)});
+            stack.frameOrigin = first.point;
+            stack.frame = Frame(Normalize(Vector(first.normal)), Vector(), Normalize(perpendicular->normal));
+            float worldMagnitude = 1.f;
+            for (const auto &box : boxes)
+                for (const auto &plane : box.planes)
+                    for (unsigned d = 0; d < 3u; ++d)
+                        worldMagnitude = Max(worldMagnitude, std::abs(plane.point[d]));
+            stack.coordinateTolerance = worldMagnitude * SMSAxisRoundoff15tq;
+        }
+    }
+    const float axisTolerance = stack.localFrame ? SMSAxisRoundoff15tq : 0.f;
+    const float margin = 2.f * stack.coordinateTolerance;
+    // 15tq END
+    const Material *glass = nullptr;
+    const auto &objects = scene.GetObjects();
+    for (unsigned i = 0; i < objects.GetSize(); ++i) {
+        const auto &object = objects.GetSceneObject(i);
+        const auto &material = object.GetMaterial();
+        if (!(material.GetEventTypes() & TRANSMIT))
+            continue;
+        if (material.GetType() != GLASS)
+            return rejected({"other_transmissive_material", static_cast<int>(i)});
+        if (glass && glass != &material)
+            return rejected({"different_glass_material", static_cast<int>(i)});
+        glass = &material;
+        const size_t first = stack.slabs.size();
+        for (const auto &box : boxes) {
+            if (box.meshIndex != i)
+                continue;
+            sms15to::Slab slab{i, Point(), Point()};
+            unsigned faces = 0;
+            for (const auto &plane : box.planes) {
+                const auto normal = stack.ToStack(plane.normal);
+                const unsigned axis = SMSBoxAxis15tq(normal, axisTolerance);
+                if (axis == 3u)
+                    return rejected({"pane_plane_off_axis", static_cast<int>(i)});
+                const bool upper = normal[axis] > 0.f;
+                faces |= 1u << (2 * axis + upper);
+                (upper ? slab.hi : slab.lo)[axis] = stack.ToStack(plane.point)[axis];
+            }
+            const Vector extent = slab.hi - slab.lo;
+            if (faces != 63u || !(extent.x > margin && extent.y > margin && extent.z > margin))
+                return rejected({"invalid_box_bounds", static_cast<int>(i)});
+            stack.slabs.push_back(slab);
+        }
+        const auto slabs = std::span<const sms15to::Slab>(stack.slabs).subspan(first);
+        if (slabs.empty())
+            return rejected({"no_recognized_box_for_glass", static_cast<int>(i)});
+        const auto check = CertifySMSParallelMesh15to(object.GetExtMesh(), slabs, static_cast<int>(i), stack);
+        if (check.mesh >= 0)
+            return rejected(check);
+    }
+    if (stack.slabs.empty())
+        return rejected({"no_transmissive_objects"});
+
+    const auto &first = stack.slabs.front();
+    const Vector extent = first.hi - first.lo;
+    const auto axis = Min(extent.x, extent.y) <= extent.z ? (extent.x <= extent.y ? 0u : 1u) : 2u;
+    stack.axis = axis;
+    stack.commonLo = first.lo;
+    stack.commonHi = first.hi;
+    for (const auto &slab : stack.slabs) {
+        stack.thickness += static_cast<double>(slab.hi[axis]) - slab.lo[axis];
+        for (unsigned d = 0; d < 3u; ++d) {
+            stack.commonLo[d] = Max(stack.commonLo[d], slab.lo[d]);
+            stack.commonHi[d] = Min(stack.commonHi[d], slab.hi[d]);
+            if (d != axis && !(stack.commonHi[d] - stack.commonLo[d] > margin))
+                return rejected({"no_common_footprint", static_cast<int>(slab.mesh)});
+        }
+    }
+    std::ranges::sort(stack.slabs, [axis](const auto &a, const auto &b) { return a.lo[axis] < b.lo[axis]; });
+    const auto overlap = std::adjacent_find(stack.slabs.begin(), stack.slabs.end(), [axis, margin](const auto &a, const auto &b) {
+        return b.lo[axis] - a.hi[axis] <= margin;
+    });
+    if (overlap != stack.slabs.end())
+        return rejected({"overlapping_depth_ranges", static_cast<int>(overlap->mesh)});
+    return stack;
+}
+
+static bool EvaluateSMSParallelTT15to(IntersectionDevice *device, SceneConstRef scene,
+        const sms15to::Stack &stack, const BSDF &receiver, const Point &endpoint, const Normal &normal,
+        const float time, const SphereLight &light, const SampleableSphericalFunction *emissionMap,
+        const Spectrum &emission, const double pdf, const Spectrum *throughput, const unsigned lanes,
+        const unsigned vertexBudget, Spectrum &rgb) {
+    const sms15tn::Scope timing(sms15tn::ExactTransmission);
+    if (stack.slabs.size() > vertexBudget / 2u)
+        return false;
+    const auto &origin = receiver.hitPoint.p;
+    const unsigned axis = stack.axis;
+    // 15tq BEGIN solve in the common frame, then verify the resulting path in world space.
+    const Point localOrigin = stack.ToStack(origin), localEndpoint = stack.ToStack(endpoint);
+    const float tolerance = Max(mnee15rb::SegmentTolerance(origin, endpoint, Distance(origin, endpoint)),
+        4.f * stack.coordinateTolerance);
+    const bool ascending = localOrigin[axis] < stack.slabs.front().lo[axis] - tolerance &&
+        localEndpoint[axis] > stack.slabs.back().hi[axis] + tolerance;
+    const bool descending = localEndpoint[axis] < stack.slabs.front().lo[axis] - tolerance &&
+        localOrigin[axis] > stack.slabs.back().hi[axis] + tolerance;
+    if (!ascending && !descending)
+        return false;
+    // Refraction at a box face preserves the signs of the three direction components.
+    // Between endpoints inside every footprint, any TT path must cross each slab's broad faces.
+    for (unsigned d = 0; d < 3u; ++d) {
+        if (d != axis && !(Min(localOrigin[d], localEndpoint[d]) > stack.commonLo[d] + tolerance &&
+                Max(localOrigin[d], localEndpoint[d]) < stack.commonHi[d] - tolerance))
+            return false;
+    }
+    if (!(pdf > 0.) || !std::isfinite(pdf) || emission.Black())
+        return false;
+    struct SpectralScope {
+        SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
+        ~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
+    } spectralScope;
+    const float hero = GetMLHeroWaveLengthAt(0u);
+    const auto &glass = static_cast<const GlassMaterial &>(scene.GetObjects().GetSceneObject(stack.slabs.front().mesh).GetMaterial());
+    const HitPoint hit{};
+    const double eta = static_cast<double>(glass.GetMLHeroInteriorIorAtWavelength(hit, hero)) /
+        ExtractExteriorIors(hit, glass.GetExteriorIOR());
+    const float sign = ascending ? 1.f : -1.f;
+    const double height = sign * (static_cast<double>(localEndpoint[axis]) - localOrigin[axis]);
+    Vector direction;
+    direction[axis] = sign;
+    Vector lateral = localEndpoint - localOrigin;
+    const Normal localNormal = stack.ToStack(normal);
+    lateral[axis] = 0.f;
+    sms15to::Angles angles;
+    if (!sms15to::Solve(lateral, height, stack.thickness, eta, direction, localNormal, angles))
+        return false;
+    const float rho = lateral.Length();
+    const Vector tangent = rho > 0.f ? lateral / rho : Vector();
+    const Vector lastDirection = direction + static_cast<float>(angles.slopeAir) * tangent;
+    const float lightCosine = Dot(localNormal, -Normalize(lastDirection));
+    if (stack.localFrame && std::abs(lightCosine) <= 4.f * SMSAxisRoundoff15tq)
+        return false;
+    if (lightCosine <= DEFAULT_COS_EPSILON_STATIC) {
+        // A back-facing sphere sample has zero radiance on the unique TT path.
+        rgb = Spectrum();
+        return true;
+    }
+
+    const unsigned vertexCount = 2 * static_cast<unsigned>(stack.slabs.size());
+    mnee15rb::ChainScratch<sms15th::StackPath::Hit, 8u> hitStorage(vertexCount);
+    std::span hits(hitStorage.data(), vertexCount);
+    unsigned hitIndex = 0;
+    double depth = 0., travel = 0.;
+    const auto append = [&](const sms15to::Slab &slab) {
+        const float enter = ascending ? slab.lo[axis] : slab.hi[axis];
+        const float leave = ascending ? slab.hi[axis] : slab.lo[axis];
+        const double a = sign * (static_cast<double>(enter) - localOrigin[axis]);
+        const double b = sign * (static_cast<double>(leave) - localOrigin[axis]);
+        const auto add = [&](const float plane, const bool entering) {
+            Point p = localOrigin + static_cast<float>(travel) * tangent;
+            p[axis] = plane;
+            hits[hitIndex++] = {stack.ToWorld(p), slab.mesh, entering};
+        };
+        travel += (a - depth) * angles.slopeAir;
+        add(enter, true);
+        travel += (b - a) * angles.slopeGlass;
+        add(leave, false);
+        depth = b;
+    };
+    if (ascending)
+        for (const auto &slab : stack.slabs) append(slab);
+    else
+        for (auto slab = stack.slabs.rbegin(); slab != stack.slabs.rend(); ++slab) append(*slab);
+
+    // 15tq END
+    SMS15rnChain storage(vertexCount);
+    std::span chain(storage.data(), vertexCount);
+    if (!TraceSMSGlassSide15th(device, scene, hits, receiver, endpoint, normal, time, hero, chain))
+        return false;
+    float transport = 1.f;
+    for (unsigned i = 0; i < chain.size(); ++i) {
+        Spectrum transmission;
+        float delta;
+        if (mnee15rb::AuditMaterialInterface(chain.size(), i, chain.data(), origin, endpoint, hero,
+                &transmission, &delta, nullptr) != mnee15rb::MATERIAL_OK ||
+                !(delta <= mnee15rb::SOLVER_THRESHOLD) || !MLHeroPathIsScalarSpectrum15ev(transmission, 0.f))
+            return false;
+        transport *= transmission.c[0];
+    }
+    const auto toGlass = Normalize(chain.back().p - endpoint);
+    const Spectrum radiance = SMS15tiMappedEmission(light, emissionMap, emission, toGlass);
+    const unsigned activeLanes = SMS15ruDispersive(chain) ? 1u : lanes;
+    const Vector wi = Normalize(chain.front().p - origin);
+    BSDFEvent event;
+    float receiverPdf;
+    const Spectrum response = receiver.Evaluate(wi, &event, &receiverPdf);
+    std::array<float, 8> factors;
+    if (!SMS15svReceiverFactors(receiver, wi, event, response, activeLanes, factors))
+        return false;
+    float values[8]{};
+    const double scale = transport * angles.geometry / pdf;
+    for (unsigned i = 0; i < activeLanes; ++i)
+        values[i] = throughput[i].c[0] * factors[i] * scale *
+            MLHeroPathRGBIllumSample15ev(radiance, GetMLHeroWaveLengthAt(i));
+    rgb = MLHeroPathReconstructEndpoint15ev(activeLanes, values, true);
+    return !rgb.IsNaN() && !rgb.IsInf();
+}
+// 15to END
+
 static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene,
 		const BSDF &receiver, const PathVolumeInfo &volume, const float time,
 		const float lightU, const float u0, const float u1, const float seedU,
@@ -4274,13 +4776,16 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 		const unsigned meshVertexBudget = 8u, const bool allowShortMesh = false,
 		const bool sphereOnly = false, const bool cameraReflected = false,
 		const bool mneeSunOnly = false, const bool guiding = false,
-		const std::vector<sms15th::Box> *sideBoxes = nullptr, const unsigned startAttempts = 1u) {
+		const std::vector<sms15th::Box> *sideBoxes = nullptr, const unsigned startAttempts = 1u,
+		const sms15to::Stack *parallelStack = nullptr, const bool glossyGlassEye = false,
+		const bool sphereFaceFallback = false) {
 	if (selectU >= SMS15rnSelectionProbability || !SMS15rsValidCameraLanes(cameraThroughput, lanes))
 		return;
 	const bool matteReceiver = MNEE15rbMeshFilmMatte(receiver);
 	const bool directionalCaustics = combined || mneeSunOnly;
 	const bool metal2Receiver = directionalCaustics && SMS15svMetal2Receiver(receiver);
-	if (!matteReceiver && !metal2Receiver && !(directionalCaustics && SMS15seGlossy2Receiver(receiver)))
+	const bool glossy2Receiver = directionalCaustics && SMS15seGlossy2Receiver(receiver);
+	if (!matteReceiver && !metal2Receiver && !glossy2Receiver)
 		return;
 
 	const Point origin = receiver.hitPoint.p;
@@ -4308,7 +4813,8 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 		return;
 	}
 	// 15sz END dispatch the closed-slab proposal for HDRI or the Sun disc
-	if (!matteReceiver && !metal2Receiver)
+	const bool sphereGlossy2Receiver = sphere && combined && glossy2Receiver;
+	if (!matteReceiver && !metal2Receiver && !sphereGlossy2Receiver)
 		return;
 	const auto *triangle = type == slg::TYPE_TRIANGLE ? static_cast<const TriangleLight *>(source.get()) : nullptr;
 	// Legacy MNEE handles plain spheres only.
@@ -4363,7 +4869,11 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 		return;
 	// 15rv END sample the analytic emitter in its own measure
     // 15ti BEGIN use the same fixed emitter point for TT and TRT.
-    if (sideBoxes && matteReceiver && (triangle || sphere) && meshVertexBudget >= 3u && !receiver.IsHoldout()) {
+    const auto planeReceiverEvent = static_cast<BSDFEvent>(
+        (sphereGlossy2Receiver ? GLOSSY : DIFFUSE) | REFLECT);
+    if (sideBoxes && ((matteReceiver && (triangle || sphere)) || sphereGlossy2Receiver) &&
+            meshVertexBudget >= 3u && !receiver.IsHoldout()) {
+        const sms15tn::Scope timing(sms15tn::SideReflection);
         bool unused;
         unsigned stackLength = 0u;
         Spectrum rgb;
@@ -4386,12 +4896,14 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
                 lightPickPdf, cameraThroughput, lanes, radiance, nullptr, unused, meshVertexBudget, &stackLength);
         }
         if (!rgb.Black() && !rgb.IsNaN() && !rgb.IsInf()) {
-            AddSMSDirect15tf(sample, isolated, source->GetID(), static_cast<BSDFEvent>(DIFFUSE | REFLECT), rgb);
+            AddSMSDirect15tf(sample, isolated, source->GetID(), planeReceiverEvent, rgb);
             if (afterDispersionSnapshot)
                 MLHeroPathContinuationRecord15ev(source->GetID(), rgb);
             if (recordCombined) {
                 auto &added = sphere ? smsGlassSideSphereAdded15ti : smsGlassSide15th.added;
                 added[receiverDepth != 0u].fetch_add(1u, std::memory_order_relaxed);
+                if (sphere && sms15sg::current)
+                    sms15sg::current->lightSideReflections[sms15sg::eyePathReflectedInGlass].Record(rgb.Y());
                 SMS15sfRecordLength(receiverDepth, std::max(3u, stackLength), false);
                 if (stackLength) {
                     smsGlassStackAdded15tj[receiverDepth != 0u].fetch_add(1u, std::memory_order_relaxed);
@@ -4402,6 +4914,28 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
         }
     }
     // 15ti END
+	// 15to BEGIN account for the exact sphere transmission once per sampled endpoint.
+	if (parallelStack && useSphereManifold && (matteReceiver || sphereGlossy2Receiver) &&
+			!receiver.IsHoldout()) {
+		Spectrum rgb;
+		const double pdf = static_cast<double>(endpointPdf) * lightPickPdf * SMS15rnSelectionProbability;
+		if (EvaluateSMSParallelTT15to(device, scene, *parallelStack, receiver, endpoint, normal, time,
+				static_cast<const SphereLight &>(*source), emissionMap, emission, pdf,
+				cameraThroughput, lanes, vertexCapacity, rgb)) {
+			if (!rgb.Black()) {
+				AddSMSDirect15tf(sample, isolated, source->GetID(), planeReceiverEvent, rgb);
+				if (afterDispersionSnapshot)
+					MLHeroPathContinuationRecord15ev(source->GetID(), rgb);
+				if (recordCombined) {
+					smsExactTTAdded15to.fetch_add(1u, std::memory_order_relaxed);
+					SMS15sfRecordLength(receiverDepth, 2 * parallelStack->slabs.size(), false);
+				}
+				MLHeroRecord15fh(receiverDepth == 0u ? 0u : 1u, rgb, true, receiverDepth + 1u);
+			}
+			return;
+		}
+	}
+	// 15to END
 	const Vector delta = endpoint - origin;
 	const float distance = delta.Length();
 	if (!(distance > mnee15rb::MIN_DISTANCE))
@@ -4458,16 +4992,32 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 		// 15st BEGIN compare an unperturbed start with an independent disk sample after Newton failure
 		auto *sphereAudit = sphere && recordCombined ? sms15sg::current : nullptr;
 		auto firstOutcome = sms15sg::SeedOutcome::NoGlass;
-		if (!FindSMS15rnPath(device, scene, receiver, volume, endpointMesh, endpoint, seedRay,
+		sms15sg::SeedStages stages;
+		const bool solved = [&]() {
+			const sms15tn::Scope timing(sms15tn::InitialSearch);
+			return FindSMS15rnPath(device, scene, receiver, volume, endpointMesh, endpoint, seedRay,
 				wavelength, vertices, transmission, triangle && combined ? &nativeEventProduct : nullptr,
-				variableLength, sphereAudit, useSphereManifold, sphereAudit ? &firstOutcome : nullptr)) {
+				variableLength, sphereAudit, useSphereManifold, sphereAudit ? &firstOutcome : nullptr, nullptr,
+				useSphereManifold && sphereFaceFallback, sphereAudit ? &stages : nullptr, true);
+		}();
+		auto *mixedStats = sphereAudit && glossyGlassEye ? &smsCarportStages.targets[0] : nullptr;
+		auto *sixStats = sphereAudit && stages.interfaces == 6u ? &smsCarportStages.targets[1] : nullptr;
+		for (auto *stats : {mixedStats, sixStats}) {
+			if (!stats)
+				continue;
+			stats->proposed.fetch_add(1, std::memory_order_relaxed);
+			stats->converged.fetch_add(stages.converged, std::memory_order_relaxed);
+			stats->validated.fetch_add(solved, std::memory_order_relaxed);
+			stats->fallback.fetch_add(stages.usedFallback, std::memory_order_relaxed);
+		}
+		if (!solved) {
 			if (sphereAudit && firstOutcome == sms15sg::SeedOutcome::Newton) {
 				const auto hasValidPath = [&](const Ray &start) {
 					std::span<mnee15rb::Vertex> candidate(vertexStorage.data(), vertexCapacity);
 					Spectrum candidateTransmission;
 					return FindSMS15rnPath(device, scene, receiver, volume, endpointMesh, endpoint,
 							start, wavelength, candidate, candidateTransmission, nullptr, variableLength,
-							nullptr, useSphereManifold) &&
+							nullptr, useSphereManifold, nullptr, nullptr, useSphereManifold && sphereFaceFallback) &&
 						MLHeroPathIsScalarSpectrum15ev(candidateTransmission, 0.f) && !candidateTransmission.Black() &&
 						Dot(normal, Normalize(candidate.back().p - endpoint)) > 0.f;
 				};
@@ -4505,51 +5055,168 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 
 		BSDFEvent event;
 		float receiverPdfW;
-		const Vector receiverDirection = Normalize(vertices.front().p - origin);
-		const Spectrum response = receiver.Evaluate(receiverDirection, &event, &receiverPdfW);
+		const auto evaluateReceiver = [&](const std::span<mnee15rb::Vertex> path, BSDFEvent &event, float &pdf,
+				Spectrum &response, std::array<float, 8> &factors, float &geometry) {
+			const auto direction = Normalize(path.front().p - origin);
+			response = receiver.Evaluate(direction, &event, &pdf);
+			const unsigned activeLanes = SMS15ruDispersive(path) ? 1u : lanes;
+			if (!SMS15svReceiverFactors(receiver, direction, event, response, activeLanes, factors))
+				return false;
+			float dx1DxLight, dhDx;
+			return mnee15rb::ComputeTransferDiagnostics(path.size(), path.data(), origin, endpoint, Vector(normal),
+				true, &dx1DxLight, &dhDx, &geometry, useSphereManifold) == mnee15rb::TRANSFER_OK && geometry > 0.f;
+		};
+		Spectrum response;
+		std::array<float, 8> receiverFactors;
+		float geometry;
+		if (!evaluateReceiver(vertices, event, receiverPdfW, response, receiverFactors, geometry))
+			return;
 		const bool dispersive = SMS15ruDispersive(vertices);
 		const unsigned activeLanes = dispersive ? 1u : lanes;
-		std::array<float, 8> receiverFactors;
-		if (!SMS15svReceiverFactors(receiver, receiverDirection, event, response, activeLanes, receiverFactors))
-			return;
-		float dx1DxLight, dhDx, geometry;
-		if (mnee15rb::ComputeTransferDiagnostics(vertices.size(), vertices.data(), origin, endpoint, Vector(normal),
-				true, &dx1DxLight, &dhDx, &geometry, useSphereManifold) != mnee15rb::TRANSFER_OK || !(geometry > 0.f))
-			return;
 
 		SMS15rnChain replayStorage(vertexCapacity);
 		const float positionTolerance = 1e-4f * distance;
 		std::mt19937 roulette(seeds());
-		const auto matchesPath = [&](std::mt19937 &rng) {
+		const auto matchesPath = [&](std::mt19937 &rng, const bool faceFallback, const float tolerance,
+				const bool matchContribution = true) {
+			const sms15tn::Scope timing(sms15tn::WeightReplay);
 			Spectrum unused;
 			std::span<mnee15rb::Vertex> repeated(replayStorage.data(), vertexCapacity);
 			// 15su BEGIN replay the start distribution used by the first proposal
 			const Ray retry = drawStart(rng);
 			// 15su END replay the start distribution used by the first proposal
-			return FindSMS15rnPath(device, scene, receiver, volume, endpointMesh, endpoint, retry,
-					wavelength, repeated, unused, nullptr, variableLength, nullptr, useSphereManifold) &&
-				SameSMS15rnPath(vertices, repeated, positionTolerance, useSphereManifold);
+			if (!FindSMS15rnPath(device, scene, receiver, volume, endpointMesh, endpoint, retry,
+					wavelength, repeated, unused, nullptr, variableLength, nullptr, useSphereManifold,
+					nullptr, nullptr, useSphereManifold && faceFallback) ||
+					!SameSMS15rnPath(vertices, repeated, tolerance, useSphereManifold))
+				return false;
+			if (!sphere || !sphereFaceFallback || !matchContribution)
+				return true;
+			// A repeated root must pass the same endpoint and transfer gates as the initial root.
+			const auto direction = Normalize(repeated.back().p - endpoint);
+			if (!MLHeroPathIsScalarSpectrum15ev(unused, 0.f) || unused.Black() || Dot(normal, direction) <= 0.f ||
+					(emissionMap && SMS15tiMappedEmission(static_cast<const PointLight &>(*source), emissionMap,
+						sampledEmission, direction).Black()))
+				return false;
+			BSDFEvent repeatedEvent;
+			float repeatedPdf, repeatedGeometry;
+			Spectrum repeatedResponse;
+			std::array<float, 8> repeatedFactors;
+			return evaluateReceiver(repeated, repeatedEvent, repeatedPdf, repeatedResponse, repeatedFactors, repeatedGeometry);
 		};
+		const auto repeatPath = [&]() { return matchesPath(seeds, sphereFaceFallback, positionTolerance); };
 		const double smsBasePdf = static_cast<double>(lightPickPdf) * endpointPdf * SMS15rnSelectionProbability;
 		if (!(smsBasePdf > 0.) || !std::isfinite(smsBasePdf))
 			return;
 		const double nativePdfA = receiverPdfW * nativeEventProduct * geometry;
 		double inversePdfA;
+		sms15rm::RetryWeight sphereRetry;
 		// 15rq BEGIN balance through the bounded race
 		// Analytic lights are absent from native PATH surface hits, so SMS owns their paths.
 		if (triangle && combined && nativePdfA > 0. && std::isfinite(nativePdfA)) {
 			const auto race = sms15rq::SampleRace(nativePdfA, smsBasePdf,
-				[&]() { return matchesPath(seeds); }, roulette);
+				repeatPath, roulette);
 			inversePdfA = race.trials / (nativePdfA + smsBasePdf);
 			if (recordCombined && race.winner == sms15rq::EXHAUSTED)
 				sms15rq::counters.smsExhausted.fetch_add(1u, std::memory_order_relaxed);
 		} else {
-			const auto retry = sms15rm::SampleRetryWeight([&]() { return matchesPath(seeds); }, roulette);
+			const auto retry = sms15rm::SampleRetryWeight(repeatPath, roulette);
 			inversePdfA = retry.weight / smsBasePdf;
+			if (sphere)
+				sphereRetry = retry;
 			if (history && recordCombined)
 				sms15te::counters.retries.fetch_add(retry.trials, std::memory_order_relaxed);
 		}
 		// 15rq END balance through the bounded race
+		if (smsCheckCarportPdf && recordCombined && type == TYPE_SPHERE &&
+				(glossyGlassEye || (sphereFaceFallback && stages.usedFallback && stages.interfaces == 6u))) {
+			const unsigned family = glossyGlassEye ? 0u : 1u;
+			const unsigned slot = smsPdfSlots[family].fetch_add(1, std::memory_order_relaxed);
+			if (slot < smsPdfEndpoints) {
+				auto &audit = smsPdfResults[family][slot];
+				audit.basePdf = smsBasePdf;
+				audit.geometry = geometry;
+				// Separate RNGs keep this optional check out of the estimator.
+				std::seed_seq auditSeed{sample.pixelX, sample.pixelY, slot, family, 0x7f18u};
+				std::mt19937 rng(auditSeed), locked = rng, strict = rng;
+				for (unsigned i = 0; i < smsPdfStarts; ++i) {
+					audit.matches += matchesPath(rng, sphereFaceFallback, positionTolerance);
+					audit.lockedMatches += matchesPath(locked, false, positionTolerance);
+					audit.strictMatches += matchesPath(strict, sphereFaceFallback, positionTolerance * .25f);
+				}
+				std::mt19937 auditRoulette(rng());
+				for (unsigned i = 0; i < smsPdfWeightSamples; ++i)
+					audit.meanRetryWeight += sms15rm::SampleRetryWeight(
+						[&]() { return matchesPath(rng, sphereFaceFallback, positionTolerance); }, auditRoulette).weight;
+				audit.meanRetryWeight /= smsPdfWeightSamples;
+				audit.ratio = audit.meanRetryWeight * audit.matches / smsPdfStarts;
+				const auto &light = static_cast<const SphereLight &>(*source);
+				SMSSphereReplaySample transfer;
+				AuditSMSProfileGeometry(device, scene, receiver, volume, time, wavelength,
+					endpoint - light.radius * Vector(normal), light.radius, endpoint, vertices, geometry, transfer);
+				audit.finiteOverGeometry = transfer.finiteGeometryOverSMS;
+			}
+		}
+		if (smsCheckRarePdf && recordCombined && type == TYPE_SPHERE && sphereFaceFallback &&
+				stages.usedFallback && stages.interfaces == 6u) {
+			// The old log has no endpoint coordinates. Verify any geometry candidate using its old
+			// deterministic 512-start result and the exact old retry-weight fingerprint.
+			const bool geometryMatch = std::abs(geometry - 0.00118835003) < 6e-11;
+			const unsigned probe = (!smsRareClaims[0].load(std::memory_order_relaxed) || geometryMatch) ?
+				smsRareProbes.fetch_add(1, std::memory_order_relaxed) : 0u;
+			if (geometryMatch || (!smsRareClaims[0].load(std::memory_order_relaxed) && probe % 32u == 0u)) {
+				unsigned oldHits = 0;
+				double oldWeight = 0.;
+				bool exact = false;
+				if (geometryMatch && !smsRareClaims[1].load(std::memory_order_relaxed)) {
+					std::seed_seq oldSeed{sample.pixelX, sample.pixelY, 1u, 1u, 0x7f18u};
+					std::mt19937 oldRng(oldSeed);
+					for (unsigned i = 0; i < 512; ++i)
+						oldHits += matchesPath(oldRng, true, positionTolerance, false);
+					if (oldHits == 22u) {
+						std::mt19937 oldRoulette(oldRng());
+						for (unsigned i = 0; i < 96; ++i)
+							oldWeight += sms15rm::SampleRetryWeight(
+								[&]() { return matchesPath(oldRng, true, positionTolerance, false); }, oldRoulette).weight;
+						oldWeight /= 96.;
+						exact = std::abs(oldWeight - 16.1002604) < 1e-6;
+					}
+				}
+				unsigned discoveryHits = 0;
+				if (!exact && !smsRareClaims[0].load(std::memory_order_relaxed)) {
+					std::seed_seq discoverySeed{sample.pixelX, sample.pixelY, probe, 0x9f4bu};
+					std::mt19937 discovery(discoverySeed);
+					for (unsigned i = 0; i < 256; ++i)
+						discoveryHits += matchesPath(discovery, true, positionTolerance);
+				}
+				if ((exact || (discoveryHits >= 8u && discoveryHits <= 14u)) &&
+						!smsRareClaims[exact].exchange(true, std::memory_order_relaxed)) {
+					auto &rare = smsRareResults[exact];
+					rare.candidates = probe + 1;
+					rare.pixelX = sample.pixelX;
+					rare.pixelY = sample.pixelY;
+					rare.receiver = origin;
+					rare.endpoint = endpoint;
+					rare.wavelength = wavelength;
+					rare.geometry = geometry;
+					rare.legacyHits = oldHits;
+					rare.legacyWeight = oldWeight;
+					std::mt19937 probabilityRng(rareProbabilitySeed), weightRng(rareWeightSeed),
+						weightRoulette(rareRouletteSeed);
+					for (unsigned i = 0; i < rareProbabilityTrials; ++i)
+						rare.hits += matchesPath(probabilityRng, true, positionTolerance);
+					double sumSquaredDeviation = 0.;
+					for (unsigned i = 0; i < rareWeightTrials; ++i) {
+						const double weight = sms15rm::SampleRetryWeight(
+							[&]() { return matchesPath(weightRng, true, positionTolerance); }, weightRoulette).weight;
+						const double delta = weight - rare.meanWeight;
+						rare.meanWeight += delta / (i + 1);
+						sumSquaredDeviation += delta * (weight - rare.meanWeight);
+					}
+					rare.weightSE = std::sqrt(sumSquaredDeviation / (rareWeightTrials - 1.) / rareWeightTrials);
+				}
+			}
+		}
 		// 15ru BEGIN dispersive geometry and film use the same HERO wavelength
 		const double factor = transmission.c[0] * geometry * inversePdfA / startAttempts;
 		float values[8]{};
@@ -4570,10 +5237,23 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 				}
 			}
 			// 15te END train after completing the estimator using the frozen distribution
+			if (!rgb.Black()) {
+				for (auto *stats : {mixedStats, sixStats}) {
+					if (!stats)
+						continue;
+					stats->filmed.fetch_add(1, std::memory_order_relaxed);
+					stats->trials.fetch_add(sphereRetry.trials, std::memory_order_relaxed);
+					stats->terminated.fetch_add(sphereRetry.terminated, std::memory_order_relaxed);
+					AtomicAddMNEE15rb(stats->weight, sphereRetry.weight);
+					AtomicAddMNEE15rb(stats->inversePdf, inversePdfA);
+					AtomicAddMNEE15rb(stats->sumY, rgb.Y());
+				}
+			}
 			// 15sg BEGIN sum actual sphere contributions before the display transform
 			if (sphere && recordCombined && sms15sg::current) {
 				sms15sg::current->smsAdded.fetch_add(1, std::memory_order_relaxed);
 				AtomicAddMNEE15rb(sms15sg::current->smsY, rgb.Y());
+				sms15sg::current->RecordChain(true, vertices.size(), rgb.Y());
 				// 15sn BEGIN distinguish reflected camera paths in the sphere audit
 				if (cameraReflected) {
 					sms15sg::current->smsCameraReflected.fetch_add(1, std::memory_order_relaxed);
@@ -4804,7 +5484,10 @@ static bool KeepSMS15rqNativeHit(IntersectionDevice *device, SceneConstRef scene
 		sms15rzPairCount.load(std::memory_order_relaxed) < SMS15rzPairCapacity;
 	double replayEventProduct = 0.;
 	const auto race = sms15rq::SampleRace(record.sampledNativePdfA, record.smsBasePdfA,
-		[&]() { return matchesPath(seeds, auditPair ? &replayEventProduct : nullptr); }, branch);
+		[&]() {
+			const sms15tn::Scope timing(sms15tn::WeightReplay);
+			return matchesPath(seeds, auditPair ? &replayEventProduct : nullptr);
+		}, branch);
 	const bool keep = race.winner != sms15rq::SMS;
 	if (!keep && auditPair) {
 		const unsigned i = sms15rzPairCount.fetch_add(1u, std::memory_order_relaxed);
@@ -5591,6 +6274,9 @@ void PathTracer::PrepareSMSGlassSide15th(SceneConstRef scene) {
             (lights.GetLightTypeCount(slg::TYPE_TRIANGLE) ||
                 lights.GetLightTypeCount(TYPE_SPHERE) || lights.GetLightTypeCount(TYPE_MAPSPHERE)))
         CollectSMSGlassSideBoxes15th(scene, smsGlassSideBoxes15th);
+    // 15to: only scenes with a certified stack use the specialized sphere proposal.
+    smsParallelStack15to = mlHeroSMSParallelTT15to ?
+        PrepareSMSParallelStack15to(scene, smsGlassSideBoxes15th) : sms15to::Stack{};
 }
 // 15th END
 
@@ -5617,6 +6303,7 @@ void PathTracer::ResetMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene)
     }
     smsGlassStackLongest15tj.store(0u, std::memory_order_relaxed);
     smsStartAttempts15tj.store(0u, std::memory_order_relaxed);
+    smsExactTTAdded15to.store(0u, std::memory_order_relaxed);
 	smsGlassReflectPoint15td.store(0u, std::memory_order_relaxed);
 	smsGlassReflectSphere15td.store(0u, std::memory_order_relaxed);
 	// 15sz BEGIN reset Sun counters for either mode
@@ -5630,6 +6317,23 @@ void PathTracer::ResetMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene)
 	for (auto &region : sms15sg::regions)
 		region.Reset();
 	// 15sg END reset sphere diagnostics
+	smsSphereReplayCount.store(0, std::memory_order_relaxed);
+	smsCarportStages.Reset();
+	const char *carportPdfSetting = std::getenv("MLHERO_SMS_PDF_CHECK");
+	smsCheckCarportPdf = carportPdfSetting && std::string_view(carportPdfSetting) == "1";
+	const char *referenceFaceSolver = std::getenv("MLHERO_SMS_REFERENCE_FACE_SOLVER");
+	smsReferenceFaceSolver = referenceFaceSolver && std::string_view(referenceFaceSolver) == "1";
+	for (auto &slots : smsPdfSlots)
+		slots.store(0, std::memory_order_relaxed);
+	smsPdfResults = {};
+	smsCheckRarePdf = carportPdfSetting && std::string_view(carportPdfSetting) == "rare";
+	smsRareProbes.store(0, std::memory_order_relaxed);
+	for (auto &claim : smsRareClaims)
+		claim.store(false, std::memory_order_relaxed);
+	smsRareResults = {};
+	const char *profileReplay = std::getenv("MLHERO_SMS_PROFILE_REPLAY");
+	smsProfileReflectedReplay = profileReplay && std::string_view(profileReplay) == "reflection";
+	smsProfileSeedReplay = smsProfileReflectedReplay || (profileReplay && std::string_view(profileReplay) == "1");
 	for (auto &counter : sms15so::counters)
 		counter.Reset();
 	// 15ri BEGIN exact-length SMS probe reset
@@ -5891,6 +6595,88 @@ void PathTracer::LogMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) c
 			region.Log(f);
 	}
 	// 15sg END log sphere diagnostics
+	if (mlHeroSMSCombined15rq) {
+		fprintf(f, "SMS_CARPORT_OPTIONS glossyGlassEye=%u sphereFaceFallback=%u referenceFaceSolver=%u\n",
+			static_cast<unsigned>(smsGlossyGlassEye), static_cast<unsigned>(smsSphereFaceFallback),
+			static_cast<unsigned>(smsReferenceFaceSolver));
+		smsCarportStages.Log(f);
+		if (smsCheckRarePdf) {
+			fprintf(f, "SMS_RARE_PDF_SEARCH probes=%u exact=%u comparable=%u\n",
+				smsRareProbes.load(), static_cast<unsigned>(smsRareClaims[1].load()),
+				static_cast<unsigned>(smsRareClaims[0].load()));
+			for (unsigned i = 0; i < smsRareResults.size(); ++i) {
+				const auto &r = smsRareResults[i];
+				if (!r.candidates)
+					continue;
+				fprintf(f, "SMS_RARE_PDF exact=%u pixel=(%u,%u) origin=(%.9g,%.9g,%.9g) light=(%.9g,%.9g,%.9g) "
+					"wavelength=%.9g geometry=%.9g legacyHits=%u legacyWeight=%.9g "
+					"probabilitySeed=%u probabilityTrials=%u matches=%u weightSeed=%u rouletteSeed=%u "
+					"weightTrials=%u meanWeight=%.9g weightSE=%.9g\n",
+					i, r.pixelX, r.pixelY, r.receiver.x, r.receiver.y, r.receiver.z,
+					r.endpoint.x, r.endpoint.y, r.endpoint.z, r.wavelength, r.geometry, r.legacyHits,
+					r.legacyWeight, rareProbabilitySeed, rareProbabilityTrials, r.hits,
+					rareWeightSeed, rareRouletteSeed, rareWeightTrials, r.meanWeight, r.weightSE);
+			}
+		}
+		for (unsigned family = 0; family < smsPdfSlots.size(); ++family) {
+			const unsigned count = std::min(smsPdfEndpoints, smsPdfSlots[family].load());
+			for (unsigned slot = 0; slot < count; ++slot) {
+				const auto &audit = smsPdfResults[family][slot];
+				fprintf(f, "SMS_CARPORT_PDF family=%u slot=%u trials=%u matches=%u lockedMatches=%u "
+					"strictMatches=%u weightSamples=%u meanWeight=%.9g probabilityTimesWeight=%.9g "
+					"basePdf=%.9g geometry=%.9g finiteOverGeometry=(%.9g,%.9g,%.9g)\n",
+					family, slot, smsPdfStarts, audit.matches, audit.lockedMatches, audit.strictMatches,
+					smsPdfWeightSamples, audit.meanRetryWeight, audit.ratio, audit.basePdf, audit.geometry,
+					audit.finiteOverGeometry[0], audit.finiteOverGeometry[1], audit.finiteOverGeometry[2]);
+			}
+		}
+	}
+	if (mlHeroMNEEEye15rb)
+		fprintf(f, "phase15ud MNEE_SPHERE_TRANSFER geometric=%llu legacy=%llu\n",
+			mnee15rb::geometricTransferCount.load(), mnee15rb::legacyTransferCount.load());
+	const unsigned replayCount = std::min(smsSphereReplayCount.load(), static_cast<unsigned>(smsSphereReplaySamples.size()));
+	for (unsigned i = 0; i < replayCount; ++i) {
+		const auto &replay = smsSphereReplaySamples[i];
+		fprintf(f, "phase15ty SMS_MNEE_SAME_SEED sample=%u smsOutcome=%u interfaces=%u "
+			"newtonFailure=%u projectionOutcome=%u projectionInterface=%u transmissionOutcome=%u "
+			"transmissionInterface=%u initialResidual=%.9g finalResidual=%.9g\n",
+			i, static_cast<unsigned>(replay.outcome), replay.solve.vertexCount,
+			static_cast<unsigned>(replay.solve.failure), static_cast<unsigned>(replay.projection.outcome),
+			replay.projection.interfaceIndex, static_cast<unsigned>(replay.transmission.outcome),
+			(replay.transmission.outcome ? replay.transmission.interfaceIndex + 1u : 0u), replay.solve.initialResidual, replay.solve.finalResidual);
+		const auto &face = replay.transmission;
+		if (smsProfileSeedReplay && face.expectedMesh != ~0u && face.hitMesh != ~0u) {
+			const auto &expected = scene.GetObjects().GetSceneObject(face.expectedMesh);
+			const auto &hit = scene.GetObjects().GetSceneObject(face.hitMesh);
+			fprintf(f, "CARPORT_REJECTED_FACE sample=%u interface=%u laterProjection=%u "
+				"expectedObject=%s expectedID=%u expectedTriangle=%u expectedNormal=(%.7g,%.7g,%.7g) "
+				"hitObject=%s hitID=%u hitTriangle=%u hitNormal=(%.7g,%.7g,%.7g) replay=%u retryDirectionDelta=%.9g\n",
+				i, face.interfaceIndex + 1u, static_cast<unsigned>(face.laterProjection),
+				expected.GetName().c_str(), expected.GetID(), face.expectedTriangle, face.expectedNormal.x,
+				face.expectedNormal.y, face.expectedNormal.z, hit.GetName().c_str(),
+				hit.GetID(), face.hitTriangle, face.hitNormal.x, face.hitNormal.y, face.hitNormal.z,
+				static_cast<unsigned>(replay.faceReplay), replay.retryDirectionDelta);
+		}
+		if (smsProfileReflectedReplay)
+			fprintf(f, "phase15uf SMS_REFLECTED_EYE_REPLAY sample=%u mneeInterfaces=%u mixedEye=%u receiverMaterial=%u eyeEvents=%s\n",
+				i, replay.mneeInterfaces, static_cast<unsigned>(replay.mixedEye), replay.receiverMaterial,
+				replay.eyeEvents.data());
+		if (smsProfileSeedReplay && replay.outcome == sms15sg::SeedOutcome::Solved)
+			fprintf(f, "phase15ub SMS_MNEE_PROFILE_PAIR sample=%u transferValid=%u "
+				"receiverDirectionDelta=%.9g geometryRatio=%.9g transmissionRatio=%.9g\n",
+				i, static_cast<unsigned>(replay.transferValid), replay.receiverDirectionDelta,
+				replay.geometryRatio, replay.transmissionRatio);
+		if (smsProfileSeedReplay && replay.transferValid)
+			fprintf(f, "phase15uc SMS_MNEE_PROFILE_FINITE sample=%u firstCosineRatio=%.9g "
+				"transferDeterminantRatio=%.9g finiteOverSMS=(%.9g,%.9g,%.9g)\n",
+				i, replay.firstCosineRatio, replay.transferDeterminantRatio,
+				replay.finiteGeometryOverSMS[0], replay.finiteGeometryOverSMS[1], replay.finiteGeometryOverSMS[2]);
+		if (replay.stalledAudit)
+			fprintf(f, "phase15tz SMS_STALLED_PATH sample=%u transmissionSides=%u "
+				"firstBlockedSegment=%u firstInvalidRefraction=%u maxDirectionDelta=%.9g\n",
+				i, static_cast<unsigned>(replay.transmissionSides), replay.firstBlockedSegment,
+				replay.firstInvalidRefraction, replay.maxDirectionDelta);
+	}
 	if (mlHeroSMSCombined15rq) {
 		sms15si::Log(f, scene);
 		for (unsigned i = 0; i < sms15so::counters.size(); ++i)
@@ -6530,6 +7316,17 @@ void PathTracer::LogMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) c
         fprintf(f, "phase15tk SMS_GLASS_COMPONENTS recognizedPanes=%zu sourceMeshes=%zu\n",
             boxes.size(), meshes);
     }
+    // 15tp BEGIN report the first failed condition for the direct TT solver.
+    if (mlHeroSMSParallelTT15to) {
+        fprintf(f, "phase15to SMS_PARALLEL_TT certifiedPanes=%zu added=%llu\n",
+            smsParallelStack15to.slabs.size(), smsExactTTAdded15to.load());
+        const auto &check = smsParallelStack15to.certification;
+        const char *name = check.mesh >= 0 ? scene.GetObjects().GetSceneObject(check.mesh).GetName().c_str() : "-";
+        fprintf(f, "phase15tp SMS_PARALLEL_TT_CERTIFICATION reason=%s mesh=%d object=\"%s\" triangle=%d "
+            "observed=%zu expected=%zu localFrame=%u\n", check.reason, check.mesh, name, check.triangle,
+            check.observed, check.expected, smsParallelStack15to.localFrame ? 1u : 0u);
+    }
+    // 15tp END
     if (mlHeroSMSCombined15rq)
         fprintf(f, "phase15tj SMS_STACK_AND_STARTS directAdded=%llu throughGlassAdded=%llu "
             "longestLight=%u startAttempts=%u evaluatedStarts=%llu lengthLimit=PATH_DEPTH\n",
@@ -7311,9 +8108,10 @@ void PathTracer::LogMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) c
 				const auto other = segment[mnee15rb::SOLUTION_SEGMENT_OTHER_BLOCKER].load(std::memory_order_relaxed);
 				const auto miss = segment[mnee15rb::SOLUTION_SEGMENT_MISS].load(std::memory_order_relaxed);
 				const auto invalid = segment[mnee15rb::SOLUTION_SEGMENT_INVALID].load(std::memory_order_relaxed);
-				fprintf(f, "phase15rb SOLUTION_SEGMENT_SUMMARY vertices=%u segment=%u exactTriangle=%llu adjacentTriangle=%llu prematureTargetMesh=%llu otherBlocker=%llu miss=%llu invalid=%llu accountingPass=%u\n",
-					i + 1u, j + 1u, exact, adjacent, premature, other, miss, invalid,
-					static_cast<unsigned>(audited == exact + adjacent + premature + other + miss + invalid));
+				const auto wrongInterface = segment[mnee15rb::SOLUTION_SEGMENT_WRONG_INTERFACE].load(std::memory_order_relaxed);
+				fprintf(f, "phase15rb SOLUTION_SEGMENT_SUMMARY vertices=%u segment=%u exactTriangle=%llu adjacentTriangle=%llu prematureTargetMesh=%llu otherBlocker=%llu miss=%llu invalid=%llu wrongInterface=%llu accountingPass=%u\n",
+					i + 1u, j + 1u, exact, adjacent, premature, other, miss, invalid, wrongInterface,
+					static_cast<unsigned>(audited == exact + adjacent + premature + other + miss + invalid + wrongInterface));
 				const auto &material = mnee15rb::materialInterfaceCounters[i][j];
 				const auto materialOK = material.outcomes[mnee15rb::MATERIAL_OK].load(std::memory_order_relaxed);
 				const auto invalidWavelength = material.outcomes[mnee15rb::MATERIAL_INVALID_WAVELENGTH].load(std::memory_order_relaxed);
@@ -7606,7 +8404,55 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 												maxPathDepth.depth : 0u,
 											&mneeActiveResult15rb, mnee15rbCurrentFilmRegion ?
 												&mnee15rbCurrentFilmRegion->noProgressAudit : nullptr,
-											mneePrimaryCameraRay, mneeVertexBudget);
+											mneePrimaryCameraRay, mneeVertexBudget, sms15sj::PrepareVertex);
+										// Replay MNEE paths in SMS without adding them to the film.
+										const auto *replayRegion = smsProfileSeedReplay ? &sms15sg::regions[std::size(sms15sg::regions) - 1] : &sms15sg::regions[0];
+										if (mlHeroMNEEDiagnostic15rb && mneeActiveContribution15rb &&
+												(smsProfileReflectedReplay ? sms15sg::eyePathReflectedInGlass :
+													mneeActiveResult15rb.vertexCount == (smsProfileSeedReplay ? 6u : 10u)) &&
+												sms15sg::current == replayRegion && u4 < 1.f / (smsProfileSeedReplay && !smsProfileReflectedReplay ? 512.f : 128.f)) {
+											const auto slot = smsSphereReplayCount.fetch_add(1, std::memory_order_relaxed);
+											if (slot < smsSphereReplaySamples.size()) {
+												struct SpectralScope {
+													SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
+													~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
+												} spectralScope;
+												auto &audit = smsSphereReplaySamples[slot];
+												audit = {};
+												audit.mixedEye = sms15sg::eyePathOtherScattering;
+												audit.mneeInterfaces = mneeActiveResult15rb.vertexCount;
+												audit.receiverMaterial = static_cast<unsigned>(bsdf.GetMaterialType());
+												if (smsProfileReflectedReplay)
+													audit.eyeEvents = sms15sg::eyePathEvents;
+												mnee15rb::ChainScratch<mnee15rb::Vertex> storage(mneeVertexBudget);
+												std::span chain(storage.data(), mneeVertexBudget);
+												Spectrum transmission;
+												const Point endpoint = correctedSeedRay(correctedSeedRay.maxt);
+												const bool solved = FindSMS15rnPath(device, scene, bsdf, pathInfo.volume,
+													std::numeric_limits<unsigned>::max(), endpoint, correctedSeedRay,
+													GetMLHeroWaveLengthAt(0u), chain, transmission, nullptr, true, nullptr, true, nullptr, &audit);
+												if (audit.faceReplay == SMSFaceReplay::Valid)
+													audit.retryDirectionDelta = (audit.retryDirection - mneeActiveResult15rb.receiverDirection).Length();
+												if (smsProfileSeedReplay && solved) {
+													const Point &origin = bsdf.hitPoint.p;
+													audit.receiverDirectionDelta = (Normalize(chain.front().p - origin) - mneeActiveResult15rb.receiverDirection).Length();
+													float dx, jacobian, geometry;
+													audit.transferValid = mnee15rb::ComputeTransferDiagnostics(chain.size(), chain.data(), origin, endpoint,
+														sphere.normal, true, &dx, &jacobian, &geometry, true) == mnee15rb::TRANSFER_OK;
+													if (audit.transferValid && mneeActiveResult15rb.geometryFactor > 0.f) {
+														audit.geometryRatio = geometry / mneeActiveResult15rb.geometryFactor;
+														if (mneeActiveResult15rb.dx1DxLight > 0.f && dx > 0.f) {
+															audit.transferDeterminantRatio = dx / mneeActiveResult15rb.dx1DxLight;
+															audit.firstCosineRatio = audit.geometryRatio / audit.transferDeterminantRatio;
+														}
+														AuditSMSProfileGeometry(device, scene, bsdf, pathInfo.volume, correctedSeedRay.time,
+															GetMLHeroWaveLengthAt(0u), center, sphereLight.radius, endpoint, chain, geometry, audit);
+													}
+													if (mneeActiveResult15rb.glassTransmission.Y() > 0.f)
+														audit.transmissionRatio = transmission.Y() / mneeActiveResult15rb.glassTransmission.Y();
+												}
+											}
+										}
 										if (auto *region = mnee15rbCurrentFilmRegion) {
 											region->solverAttempts.fetch_add(1, std::memory_order_relaxed);
 											if (mneeActiveResult15rb.solverConverged)
@@ -7679,6 +8525,7 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 								sms15sg::current->mneeAdded.fetch_add(1, std::memory_order_relaxed);
 								const Spectrum rgb = spectralApplied ? spectralFilm : pathThroughput * mneeActiveResult15rb.incomingRadiance;
 								AtomicAddMNEE15rb(sms15sg::current->mneeY, rgb.Y());
+								sms15sg::current->RecordChain(false, mneeActiveResult15rb.vertexCount, rgb.Y());
 							}
 							// 15sg END sum sphere MNEE contributions in the same regions
 							if (auto *region = mnee15rbCurrentFilmRegion) {
@@ -8340,6 +9187,8 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 	// 15sx BEGIN check for lights with a shared native and SMS proposal
 	const auto &smsLights = scene.GetLightSources();
 	const bool smsHasMeshLights = smsCombined && smsLights.GetLightTypeCount(TYPE_TRIANGLE) > 0u;
+	const bool smsHasSphereLights = smsCombined &&
+		(smsLights.GetLightTypeCount(TYPE_SPHERE) || smsLights.GetLightTypeCount(TYPE_MAPSPHERE));
 	// 15sx END check for lights with a shared native and SMS proposal
 	// 15sz BEGIN select one directional estimator for the Sun
 	const bool hasSun = smsLights.GetLightTypeCount(TYPE_SUN) > 0u;
@@ -8362,6 +9211,8 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 	// 15sl BEGIN track the actual transmitted camera path for sphere connections
 	bool smsSphereCameraPrefix = smsCombined && !mlHeroMNEEEye15rb;
 	bool smsSphereCameraReflected = false;
+	const bool trackGlossyGlassEye = smsGlossyGlassEye && smsHasSphereLights && !mlHeroMNEEEye15rb;
+	bool firstGlossyReflection = false, exteriorGlassReflection = false;
 	// 15sl END track the actual transmitted camera path for sphere connections
 	unsigned smsCameraMesh = 0u;
 	Normal smsCameraEntryNormal;
@@ -8388,6 +9239,7 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 	bool auditCameraTransmission = false;
 	std::array<float, 8> cameraTransmissionInitial;
 	double cameraTransmissionReference = 1., cameraTransmissionEventMass = 1.;
+	std::optional<unsigned> continuationGlassMesh;
 
 	BSDF bsdf;
 	for (;;) {
@@ -8397,12 +9249,20 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		RayHit eyeRayHit;
 		Spectrum connectionThroughput;
 		const float passThrough = sampler.GetSample(sampleOffset);
+		bool firstHitPrecomputed = false;
+		if (continuationGlassMesh) {
+			firstHitPrecomputed = PretraceSMSGlassContinuation(*device, eyeRay, bsdf.hitPoint,
+					*continuationGlassMesh, eyeRayHit);
+			if (!firstHitPrecomputed)
+				eyeRay.Update(bsdf.GetRayOrigin(eyeRay.d), eyeRay.d);
+			continuationGlassMesh.reset();
+		}
 		const float originalMinT = eyeRay.mint;
 		const bool hit = scene.Intersect(device,
 				EYE_RAY | (sampleResult.firstPathVertex ? CAMERA_RAY : INDIRECT_RAY),
 				&pathInfo.volume, passThrough,
 				&eyeRay, &eyeRayHit, &bsdf, &connectionThroughput,
-				&pathThroughput, &sampleResult);
+				&pathThroughput, &sampleResult, false, firstHitPrecomputed);
 		const bool cleanSMSIntersection = (trackNativeMesh || smsCombined || mneeSun || smsReflection) && hit &&
 			eyeRay.mint == originalMinT && connectionThroughput == Spectrum(1.f) &&
 			!bsdf.IsVolume() && !pathInfo.volume.HasCurrentVolume() && pathInfo.volume.GetListSize() == 0u;
@@ -8471,7 +9331,9 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				mlDispersionSnapshotTaken && mlHeroContinuation15ev.count == 1u :
 				mlHeroContinuation15ev.count == mlHeroLaneCount15ev);
 		const bool smsAfterGlass = smsValidCameraThroughput && smsCameraPrefix && receiverDepth % 2u == 0u;
-		const bool smsSphereOnly = smsValidCameraThroughput && smsSphereCameraPrefix && !smsAfterGlass;
+		const bool mixedSphereEye = trackGlossyGlassEye && receiverDepth == 2u &&
+			exteriorGlassReflection && cleanSMSIntersection && SMS15seGlossy2Receiver(bsdf);
+		const bool smsSphereOnly = smsValidCameraThroughput && (smsSphereCameraPrefix || mixedSphereEye) && !smsAfterGlass;
 		const bool smsUsesContinuation = smsAfterGlass || smsSphereOnly;
 		const unsigned smsReceiverLanes = smsUsesContinuation ? mlHeroContinuation15ev.count : mlHeroLaneCount15ev;
 		const auto *smsThroughput = smsUsesContinuation ? mlHeroContinuation15ev.tp : mlHeroLaneThroughput15ev;
@@ -8481,17 +9343,17 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 			SMS15rsValidCameraLanes(smsThroughput, smsReceiverLanes);
 		const bool smsReceiver = smsReceiverEligible &&
 			(MNEE15rbMeshFilmMatte(bsdf) || SMS15svMetal2Receiver(bsdf));
-		// 15se BEGIN extend only the HDRI proposal to Glossy2
-		const bool smsGlossyEnvironment = !smsSphereOnly && smsReceiverEligible && smsVertexBudget >= 2u &&
-			directionalLightTypes && SMS15seGlossy2Receiver(bsdf);
-		// 15se END extend only the HDRI proposal to Glossy2
+		const bool smsGlossy2Receiver = smsReceiverEligible && (directionalLightTypes || smsHasSphereLights) &&
+			SMS15seGlossy2Receiver(bsdf);
+		const bool smsGlossyEnvironment = smsGlossy2Receiver && !smsSphereOnly && directionalLightTypes;
+		const bool smsGlossySphere = smsGlossy2Receiver && smsHasSphereLights;
 		// 15rz BEGIN retain the receiver throughput before sampling Matte
 		const float smsReceiverHeroThroughput = (smsReceiver || smsGlossyEnvironment) ? smsThroughput[0].c[0] : 0.f;
 		// 15rz END retain the receiver throughput before sampling Matte
-        const bool smsSideReceiver = smsSideEnabled && smsReceiver &&
-            smsShortMesh && smsVertexBudget >= 3u && MNEE15rbMeshFilmMatte(bsdf) &&
+        const bool smsSideEligible = cleanSMSIntersection && smsSideEnabled && smsShortMesh && smsVertexBudget >= 3u &&
             !bsdf.IsHoldout() && !bsdf.HasBakeMap(COMBINED) && !bsdf.HasBakeMap(LIGHTMAP);
-		if (smsReceiver || smsGlossyEnvironment)
+        const bool smsSideReceiver = smsSideEligible && smsReceiver && MNEE15rbMeshFilmMatte(bsdf);
+		if (smsReceiver || smsGlossyEnvironment || smsGlossySphere)
 			AddSMS15rnFilmSample(device, scene, bsdf, pathInfo.volume, eyeRay.time,
 				sampler.GetSample(sampleOffset + 1u), sampler.GetSample(sampleOffset + 2u),
 				sampler.GetSample(sampleOffset + 3u), sampler.GetSample(sampleOffset + 4u),
@@ -8499,8 +9361,11 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				isolated, smsCombined, mlHeroMNEEDiagnostic15rb, receiverDepth, mlDispersionSnapshotTaken,
 				// Short sphere chains belong to legacy MNEE while its eye solver is enabled.
 				smsVertexBudget, smsFixedEight, !mlHeroMNEEEye15rb, smsVertexBudget, smsShortMesh, smsSphereOnly,
-				smsSphereOnly && smsSphereCameraReflected, mneeSun, mlHeroSMSGuiding15te,
-                smsSideReceiver ? &smsGlassSideBoxes15th : nullptr, mlHeroSMSStartAttempts15tj);
+				smsSphereOnly && (smsSphereCameraReflected || mixedSphereEye), mneeSun, mlHeroSMSGuiding15te,
+                (!mixedSphereEye && (smsSideReceiver || (smsSideEligible && smsGlossySphere))) ? &smsGlassSideBoxes15th : nullptr,
+                mlHeroSMSStartAttempts15tj,
+				(!mixedSphereEye && !smsParallelStack15to.slabs.empty()) ? &smsParallelStack15to : nullptr,
+				mixedSphereEye, smsSphereFaceFallback);
 		// 15rq END SMS contribution to the regular PATH film
 		// Note: pass-through check is done inside Scene::Intersect()
 
@@ -8899,6 +9764,25 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 			sampleResult.firstPathVertexEvent = bsdfEvent;
 
 		pathInfo.AddVertex(bsdf, bsdfEvent, bsdfPdfW, hybridBackForwardGlossinessThreshold);
+		if (sms15sg::current) {
+			const bool idealGlass = bsdf.GetMaterialType() == GLASS &&
+				(bsdfEvent == (SPECULAR | REFLECT) || bsdfEvent == (SPECULAR | TRANSMIT));
+			sms15sg::eyePathReflectedInGlass |= idealGlass && (bsdfEvent & REFLECT);
+			sms15sg::eyePathOtherScattering |= !idealGlass;
+			if (smsProfileReflectedReplay && sms15sg::eyePathEventCount + 1u < sms15sg::eyePathEvents.size()) {
+				char symbol = 'O';
+				if (idealGlass)
+					symbol = (bsdfEvent & REFLECT) ? 'R' : 'T';
+				else if (bsdf.GetMaterialType() == GLOSSY2)
+					symbol = 'G';
+				else if (bsdf.GetMaterialType() == METAL2)
+					symbol = 'M';
+				else if (bsdf.GetMaterialType() == MATTE)
+					symbol = 'D';
+				sms15sg::eyePathEvents[sms15sg::eyePathEventCount++] = symbol;
+				sms15sg::eyePathEvents[sms15sg::eyePathEventCount] = 0;
+			}
+		}
 		if(eyeHybridAudit15pv) {
 			++mlHeroEyeHybrid15pv.storedPdfChecks;
 			mlHeroEyeHybrid15pv.storedPdfMismatch+=
@@ -9249,6 +10133,16 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 			}
 		}
 		// 15rs END validate the camera-side transmission actually sampled by PATH
+		if (trackGlossyGlassEye && cleanSMSIntersection && mlHeroPathNativeSample15fg) {
+			if (meshDepth == 1u)
+				firstGlossyReflection = SMS15seGlossy2Receiver(bsdf) &&
+					(bsdfEvent == (GLOSSY | REFLECT) || bsdfEvent == (DIFFUSE | REFLECT));
+			else if (meshDepth == 2u)
+				exteriorGlassReflection = firstGlossyReflection && bsdf.hitPoint.intoObject &&
+					bsdf.GetMaterialType() == GLASS && bsdfEvent == (SPECULAR | REFLECT) &&
+					SMS15ruGlassRejection(static_cast<const GlassMaterial &>(bsdf.GetSceneObject().GetMaterial()),
+						bsdf.hitPoint, true) == sms15sg::GlassRejection::None;
+		}
 		// 15sn BEGIN keep sampled ideal-glass reflection and transmission for sphere lighting
 		smsSphereCameraPrefix = smsSphereCameraPrefix && meshDepth <= SMS15tjUsePathDepth &&
 			cleanSMSIntersection && mlHeroPathNativeSample15fg && bsdf.GetMaterialType() == GLASS &&
@@ -9386,7 +10280,15 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		} else
 			sampleResult.irradiancePathThroughput *= bsdfSample;
 
-		eyeRay.Update(bsdf.GetRayOrigin(sampledDir), sampledDir);
+		if (smsCombined && device && cleanSMSIntersection && (bsdfEvent & SPECULAR) &&
+				bsdf.GetMaterialType() == GLASS && bsdf.hitPoint.mesh->GetBevelRadius() == 0.f &&
+				SMS15ruSupportedGlass(static_cast<const GlassMaterial &>(bsdf.GetSceneObject().GetMaterial()),
+					bsdf.hitPoint)) {
+			continuationGlassMesh = eyeRayHit.meshIndex;
+			eyeRay.Update(bsdf.hitPoint.p, sampledDir);
+			eyeRay.mint = 0.f;
+		} else
+			eyeRay.Update(bsdf.GetRayOrigin(sampledDir), sampledDir);
 	}
 
 	// ML HERO split-radiance (packet reconstruction is disabled after dispersion):
@@ -10117,6 +11019,8 @@ void PathTracer::ParseOptions(
 	mlHeroMNEEHybridAudit15rb = cfg.Get(
 		defaultProps.Get("path.mlhero.mnee.hybridaudit.enable")).Get<bool>();
 	mlHeroMNEEEye15rb = cfg.Get(defaultProps.Get("path.mlhero.mnee.eye.enable")).Get<bool>();
+	smsGlossyGlassEye = cpuCaustics && cfg.Get(defaultProps.Get("path.mlhero.sms.glossyglasseye.enable")).Get<bool>();
+	smsSphereFaceFallback = cpuCaustics && cfg.Get(defaultProps.Get("path.mlhero.sms.spherefacefallback.enable")).Get<bool>();
 	mlHeroSMSStartAttempts15tj = Max(1, cfg.Get(defaultProps.Get("path.mlhero.sms.startattempts")).Get<int>());
 	mlHeroMNEEMaxChain15sf = Max(1, cfg.Get(defaultProps.Get("path.mlhero.mnee.maxchainlength")).Get<int>());
 	// 15ri BEGIN exact-length SMS probe configuration
@@ -10154,6 +11058,9 @@ void PathTracer::ParseOptions(
 	const bool guidingRequested = cfg.IsDefined(guidingDefault.GetName()) ?
 		cfg.Get(guidingDefault).Get<bool>() : guidingOverride && std::string_view(guidingOverride) == "1";
 	mlHeroSMSGuiding15te = mlHeroSMSCombined15rq && mlHeroRRCPUPath15fz && guidingRequested;
+	const char *parallelTT = std::getenv("MLHERO_SMS_PARALLEL_TT");
+	mlHeroSMSParallelTT15to = mlHeroSMSCombined15rq && mlHeroRRCPUPath15fz &&
+		parallelTT && std::string_view(parallelTT) == "1";
 	// 15te END opt-in first-stage guiding for the CPU PATH sphere proposal
 	// A single glossy reflector uses the total, diffuse and glossy depth budget.
 	mlHeroSMSReflection15td = smsRequested && cpuCaustics && mlHeroEnabled && reflectionSMSDepth;
@@ -10250,6 +11157,8 @@ PropertiesUPtr PathTracer::ToProperties(const Properties &cfg) {
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.film.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.mis.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.guiding.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.glossyglasseye.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.spherefacefallback.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.startattempts")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.mnee.maxchainlength")) <<
 // 15fg END
@@ -10297,6 +11206,8 @@ PropertiesUPtr PathTracer::GetDefaultProps() {
 			Property("path.mlhero.sms.film.enable")(false) <<
 			Property("path.mlhero.sms.mis.enable")(false) <<
 			Property("path.mlhero.sms.guiding.enable")(false) <<
+			Property("path.mlhero.sms.glossyglasseye.enable")(false) <<
+			Property("path.mlhero.sms.spherefacefallback.enable")(false) <<
 			Property("path.mlhero.sms.startattempts")(1) <<
 			Property("path.mlhero.mnee.maxchainlength")(6) <<
 // 15fg END

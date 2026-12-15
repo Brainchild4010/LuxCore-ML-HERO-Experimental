@@ -688,7 +688,7 @@ bool Scene::Intersect(IntersectionDevice *device,
 		const SceneRayType rayType, PathVolumeInfo *volInfo,
 		const float initialPassThrough, Ray *ray, RayHit *rayHit, BSDF *bsdf,
 		Spectrum *connectionThroughput, const Spectrum *pathThroughput,
-		SampleResult *sampleResult, const bool backTracing) const {
+		SampleResult *sampleResult, const bool backTracing, const bool firstHitPrecomputed) const {
 	const MLHeroVolumeRayScope15fp volumeRayScope15fp(static_cast<unsigned>(rayType), backTracing);
 	*connectionThroughput = Spectrum(1.f);
 
@@ -708,10 +708,13 @@ bool Scene::Intersect(IntersectionDevice *device,
 	// intersection (and not BSDF initialization)
 	bsdf->hitPoint.throughShadowTransparency = false;
 
+	// The caller can filter origin self-hits before applying the normal scene rules.
+	bool usePrecomputedHit = firstHitPrecomputed;
 	for (;;) {
-		bool hit = device ?
-			device->TraceRay(ray, rayHit) :
-			dataSet->GetAccelerator(ACCEL_EMBREE)->Intersect(ray, rayHit);
+		const bool hit = usePrecomputedHit ? !rayHit->Miss() :
+			(device ? device->TraceRay(ray, rayHit) :
+				dataSet->GetAccelerator(ACCEL_EMBREE)->Intersect(ray, rayHit));
+		usePrecomputedHit = false;
 
 		bool bevelContinueToTrace = !hit;
 		VolumeConstPtr rayVolume =
