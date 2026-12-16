@@ -3147,6 +3147,13 @@ struct SMSSpherePdfCheck {
 };
 static constexpr unsigned smsPdfEndpoints = 8, smsPdfStarts = 512, smsPdfWeightSamples = 96;
 static bool smsCheckCarportPdf = false, smsReferenceFaceSolver = false;
+static constexpr unsigned smsLongRetryInterfaces = 12u;
+static constexpr unsigned smsLongRetryScale = 12u;
+static constexpr unsigned smsLongRetrySurvivalMultiplier = 4u;
+static constexpr unsigned smsLongRetryWarmupTrials = sms15rm::batchSize * (smsLongRetryScale + 1u);
+static std::atomic<std::uint64_t> smsLongRetryPaths{0}, smsLongRetryBoosted{0}, smsLongRetryTrialCount{0};
+static std::atomic<std::uint64_t> smsLongRetryAbove8192{0};
+static std::atomic<unsigned> smsLongRetryMaxInterfaces{0};
 static std::array<std::atomic<unsigned>, 2> smsPdfSlots{};
 static std::array<std::array<SMSSpherePdfCheck, smsPdfEndpoints>, 2> smsPdfResults{};
 struct SMSRarePdfCheck {
@@ -4778,7 +4785,7 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 		const bool mneeSunOnly = false, const bool guiding = false,
 		const std::vector<sms15th::Box> *sideBoxes = nullptr, const unsigned startAttempts = 1u,
 		const sms15to::Stack *parallelStack = nullptr, const bool glossyGlassEye = false,
-		const bool sphereFaceFallback = false) {
+		const bool sphereFaceFallback = false, const bool longRetryWarmup = false) {
 	if (selectU >= SMS15rnSelectionProbability || !SMS15rsValidCameraLanes(cameraThroughput, lanes))
 		return;
 	const bool matteReceiver = MNEE15rbMeshFilmMatte(receiver);
@@ -5120,7 +5127,17 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 			if (recordCombined && race.winner == sms15rq::EXHAUSTED)
 				sms15rq::counters.smsExhausted.fetch_add(1u, std::memory_order_relaxed);
 		} else {
-			const auto retry = sms15rm::SampleRetryWeight(repeatPath, roulette);
+			const bool longGlassChain = vertices.size() >= smsLongRetryInterfaces;
+			const bool warmup = longRetryWarmup && longGlassChain;
+			const auto retry = sms15rm::SampleRetryWeight(repeatPath, roulette,
+				warmup ? smsLongRetryScale : 4., warmup ? smsLongRetrySurvivalMultiplier : 1u);
+			if (recordCombined && longGlassChain) {
+				smsLongRetryPaths.fetch_add(1, std::memory_order_relaxed);
+				smsLongRetryBoosted.fetch_add(warmup, std::memory_order_relaxed);
+				smsLongRetryTrialCount.fetch_add(retry.trials, std::memory_order_relaxed);
+				smsLongRetryAbove8192.fetch_add(retry.weight >= 8192., std::memory_order_relaxed);
+				AtomicMaxMNEE15rb(smsLongRetryMaxInterfaces, static_cast<unsigned>(vertices.size()));
+			}
 			inversePdfA = retry.weight / smsBasePdf;
 			if (sphere)
 				sphereRetry = retry;
@@ -6284,6 +6301,9 @@ void PathTracer::ResetMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene)
 	if (!mlHeroMNEEDiagnostic15rb)
 		return;
 	sms15si::Reset(mlHeroSMSCombined15rq ? scene.GetObjects().GetSize() : 0u);
+	for (auto *counter : {&smsLongRetryPaths, &smsLongRetryBoosted, &smsLongRetryTrialCount, &smsLongRetryAbove8192})
+		counter->store(0, std::memory_order_relaxed);
+	smsLongRetryMaxInterfaces.store(0, std::memory_order_relaxed);
 	mnee15rb::Reset();
 	ResetMNEE15rbEstimatorAudit();
 	sms15te::Reset();
@@ -6599,6 +6619,11 @@ void PathTracer::LogMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) c
 		fprintf(f, "SMS_CARPORT_OPTIONS glossyGlassEye=%u sphereFaceFallback=%u referenceFaceSolver=%u\n",
 			static_cast<unsigned>(smsGlossyGlassEye), static_cast<unsigned>(smsSphereFaceFallback),
 			static_cast<unsigned>(smsReferenceFaceSolver));
+		fprintf(f, "SMS_LONG_RETRY_WARMUP active=%u minInterfaces=%u warmupTrials=%u paths=%llu boosted=%llu "
+			"trials=%llu above8192=%llu maxInterfaces=%u\n", static_cast<unsigned>(smsLongRetryWarmup),
+			smsLongRetryInterfaces, smsLongRetryWarmupTrials, static_cast<unsigned long long>(smsLongRetryPaths.load()),
+			static_cast<unsigned long long>(smsLongRetryBoosted.load()), static_cast<unsigned long long>(smsLongRetryTrialCount.load()),
+			static_cast<unsigned long long>(smsLongRetryAbove8192.load()), smsLongRetryMaxInterfaces.load());
 		smsCarportStages.Log(f);
 		if (smsCheckRarePdf) {
 			fprintf(f, "SMS_RARE_PDF_SEARCH probes=%u exact=%u comparable=%u\n",
@@ -9365,7 +9390,7 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
                 (!mixedSphereEye && (smsSideReceiver || (smsSideEligible && smsGlossySphere))) ? &smsGlassSideBoxes15th : nullptr,
                 mlHeroSMSStartAttempts15tj,
 				(!mixedSphereEye && !smsParallelStack15to.slabs.empty()) ? &smsParallelStack15to : nullptr,
-				mixedSphereEye, smsSphereFaceFallback);
+				mixedSphereEye, smsSphereFaceFallback, smsLongRetryWarmup);
 		// 15rq END SMS contribution to the regular PATH film
 		// Note: pass-through check is done inside Scene::Intersect()
 
@@ -11052,6 +11077,8 @@ void PathTracer::ParseOptions(
 	// 15rq BEGIN supported combined rendering configuration
 	mlHeroSMSCombined15rq = smsRequested && cpuCaustics && mlHeroEnabled && rrDepth > 1u &&
 		maxPathDepth.diffuseDepth > 1u && sms15ri::InDepthBudget(2u, maxPathDepth.depth, maxPathDepth.specularDepth);
+	smsLongRetryWarmup = mlHeroSMSCombined15rq &&
+		cfg.Get(defaultProps.Get("path.mlhero.sms.longretrywarmup.enable")).Get<bool>();
 	// 15te BEGIN opt-in first-stage guiding for the CPU PATH sphere proposal
 	const char *guidingOverride = std::getenv("MLHERO_SMS_GUIDING");
 	const auto &guidingDefault = defaultProps.Get("path.mlhero.sms.guiding.enable");
@@ -11159,6 +11186,7 @@ PropertiesUPtr PathTracer::ToProperties(const Properties &cfg) {
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.guiding.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.glossyglasseye.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.spherefacefallback.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.longretrywarmup.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.startattempts")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.mnee.maxchainlength")) <<
 // 15fg END
@@ -11208,6 +11236,7 @@ PropertiesUPtr PathTracer::GetDefaultProps() {
 			Property("path.mlhero.sms.guiding.enable")(false) <<
 			Property("path.mlhero.sms.glossyglasseye.enable")(false) <<
 			Property("path.mlhero.sms.spherefacefallback.enable")(false) <<
+			Property("path.mlhero.sms.longretrywarmup.enable")(false) <<
 			Property("path.mlhero.sms.startattempts")(1) <<
 			Property("path.mlhero.mnee.maxchainlength")(6) <<
 // 15fg END

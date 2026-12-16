@@ -17,19 +17,26 @@ struct RetryWeight {
 };
 
 template <typename Repeat>
-RetryWeight SampleRetryWeight(Repeat &&matchesReference, std::mt19937 &rouletteRng) {
+RetryWeight SampleRetryWeight(Repeat &&matchesReference, std::mt19937 &rouletteRng,
+		const double initialScale = 4., const unsigned survivalMultiplier = 1u) {
 	RetryWeight result;
-	// Block j is reached with roulette probability S_j = (4 / (4 + j))^2.
+	// Block j is reached with roulette probability S_j = (initialScale / (initialScale + j))^2.
 	// Each trial contributes 1 / S_j, recovering E[T] = sum_k P(T > k).
-	for (double scale = 4.;; scale += 1.) {
+	const double inverseInitialSquared = 1. / (initialScale * initialScale);
+	for (double scale = initialScale;; scale += 1.) {
+		// Boost late survival, with probability 1 while the boosted survival would exceed 1.
+		const double invSurvival = std::max(1., scale * scale * inverseInitialSquared / survivalMultiplier);
 		for (unsigned trial = 0u; trial < batchSize; ++trial) {
 			++result.trials;
-			result.weight += scale * scale / 16.;
+			result.weight += invSurvival;
 			if (matchesReference())
 				return result;
 		}
 		const double ratio = scale / (scale + 1.);
-		if (std::generate_canonical<double, 53>(rouletteRng) >= ratio * ratio) {
+		const double nextScale = scale + 1.;
+		const double invNext = std::max(1., nextScale * nextScale * inverseInitialSquared / survivalMultiplier);
+		const double continuation = survivalMultiplier == 1u ? ratio * ratio : invSurvival / invNext;
+		if (std::generate_canonical<double, 53>(rouletteRng) >= continuation) {
 			result.terminated = true;
 			return result;
 		}

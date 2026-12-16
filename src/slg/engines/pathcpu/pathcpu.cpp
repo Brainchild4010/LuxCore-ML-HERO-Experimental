@@ -166,7 +166,9 @@ void PathCPURenderEngine::StartLockLess() {
 			pathTracer.smsSphereFaceFallback;
 		std::ostringstream settings;
 		settings << "SMS_EXPERIMENTAL_EFFECTIVE path.mlhero.sms.glossyglasseye.enable=" << glossyGlassEye
-			<< " path.mlhero.sms.spherefacefallback.enable=" << sphereFaceFallback;
+			<< " path.mlhero.sms.spherefacefallback.enable=" << sphereFaceFallback
+			<< " path.mlhero.sms.longretrywarmup.enable=" << (pathTracer.smsLongRetryWarmup &&
+				!pathTracer.hybridBackForwardEnable && !photonGICache);
 		SLG_LOG(settings.str());
 		if (!mlhero15gb::ActivePath().empty()) {
 			if (FILE *file = std::fopen(mlhero15gb::FilePath(), "a")) {

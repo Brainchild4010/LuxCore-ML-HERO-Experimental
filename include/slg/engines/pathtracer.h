@@ -219,7 +219,7 @@ public:
 	std::vector<sms15th::Box> smsGlassSideBoxes15th;
 	sms15to::Stack smsParallelStack15to;
 	bool mlHeroSMSParallelTT15to = false;
-	bool smsGlossyGlassEye = false, smsSphereFaceFallback = false;
+	bool smsGlossyGlassEye = false, smsSphereFaceFallback = false, smsLongRetryWarmup = false;
 	unsigned mlHeroSMSStartAttempts15tj = 1u, mlHeroMNEEMaxChain15sf = 6u;
 	// 15rn END isolated film mode
 	bool mlHeroMNEEEye15rb;
