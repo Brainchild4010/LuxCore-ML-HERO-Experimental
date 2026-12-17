@@ -2520,7 +2520,7 @@ inline bool NewtonSolve(luxrays::IntersectionDevice *device, SceneConstRef scene
 inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
 		const PathVolumeInfo &pathVolume, const BSDF &receiverBsdf,
 		const SphereLight &sphereLight,
-		const luxrays::Ray &seedRay, const luxrays::Vector &lightNormal,
+		const luxrays::Ray &seedRay, const luxrays::Point &lightPoint, const luxrays::Vector &lightNormal,
 		const float lightCos, const float directPdfA,
 		const bool lightSurfaceValid, const float waveLength,
 		const float selectionSample, const float directPdfW,
@@ -2565,7 +2565,6 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
 			1ull, std::memory_order_relaxed);
 	counters[CNT_SOLVER_RUN].fetch_add(1ull, std::memory_order_relaxed);
 
-	const luxrays::Point lightPoint = seedRay(seedRay.maxt);
 	NewtonSolve(device, scene, pathVolume, receiverBsdf, lightPoint, seedRay.time,
 		vertices.data(), &result, waveLength, noProgressAudit);
 	if (activeResult) {

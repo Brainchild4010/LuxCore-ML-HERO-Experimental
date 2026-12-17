@@ -155,6 +155,7 @@ void PathCPURenderEngine::StartLockLess() {
 		lightSampleSplatter = std::make_unique<FilmSampleSplatter>(GetPixelFilter());
 
 	pathTracer.SetPhotonGICache(photonGICache);
+	pathTracer.ResetCpuPathGuiding();
 	const auto &lights = renderConfig.GetScene().GetLightSources();
 	const bool sphereSMS = pathTracer.mlHeroSMSCombined15rq && !pathTracer.hybridBackForwardEnable &&
 		!photonGICache && (lights.GetLightTypeCount(TYPE_SPHERE) || lights.GetLightTypeCount(TYPE_MAPSPHERE));
@@ -187,6 +188,7 @@ void PathCPURenderEngine::StopLockLess() {
 	CPUNoTileRenderEngine::StopLockLess();
 	// 15rb: all workers are stopped; emit one process-wide snapshot.
 	pathTracer.LogMNEEDiagnostic15rb(GetFilm(), renderConfig.GetScene());
+	pathTracer.LogCpuPathGuiding();
 	// 15tn BEGIN merge the timing report after all workers have stopped.
 	if (smsTiming15tn.enabled) {
 		if (FILE *file = std::fopen(mlhero15gb::FilePath(), "a")) {
@@ -213,6 +215,7 @@ void PathCPURenderEngine::EndSceneEditLockLess(const EditActionList &editActions
 		lightSamplerSharedData->Reset();
 
 	pathTracer.PrepareSMSGlassSide15th(renderConfig.GetScene());
+	pathTracer.ResetCpuPathGuiding();
 	CPURenderEngine::EndSceneEditLockLess(editActions);
 }
 

@@ -48,6 +48,19 @@ thread_local GlassSellmeierPreset mlDispersionCurrentSellmeierPreset = GLASS_SEL
 thread_local float mlDispersionSampleWeight = 1.f;
 thread_local bool mlHeroEnabled = true;
 thread_local bool mlHeroRoughGlassFresnelImportance = false;
+thread_local bool mlHeroPathGlassFresnelTest = false;
+
+static float GlassTransmitProbability(const float reflection, const float transmission,
+		const float etaSquared, const bool fresnelTest) {
+	if (!fresnelTest)
+		return Clamp(transmission / (reflection + transmission), .25f, .75f);
+	// The proposal follows Fresnel energy. Eta squared belongs in the
+	// eye-side transport weight, not in this branch selection probability.
+	const double fresnelTransmission = static_cast<double>(transmission) / etaSquared;
+	const double probability = fresnelTransmission / (reflection + fresnelTransmission);
+	constexpr float randomResolution = 1.f / 16777216.f;
+	return Clamp(static_cast<float>(probability), randomResolution, 1.f - randomResolution);
+}
 
 // 15ii / Diagnose 50: exact internal Sample -> EvalSpecularTransmission TIR audit.
 // Stored per thread so a BIDIR caller can read the exact native sample result.
@@ -758,8 +771,8 @@ bool GlassMaterial::EvaluateMLHeroDebugAtWaveLength(const HitPoint &hitPoint,
 		if (!laneTrans.Black()) {
 			const float reflFilter15ba = laneRefl.Filter();
 			const float transFilter15ba = laneTrans.Filter();
-			threshold15ba = transFilter15ba / (reflFilter15ba + transFilter15ba);
-			threshold15ba = Clamp(threshold15ba, .25f, .75f);
+			threshold15ba = GlassTransmitProbability(reflFilter15ba, transFilter15ba, eta2,
+				mlHeroPathGlassFresnelTest && !hitPoint.fromLight);
 		} else
 			threshold15ba = 0.f;
 	} else {
@@ -853,6 +866,7 @@ Spectrum GlassMaterial::Sample(const HitPoint &hitPoint,
 	const float nt = ExtractInteriorIors(hitPoint, interiorIor);
 
 	const float cauchyBValue = cauchyB ? cauchyB->GetFloatValue(hitPoint) : 0.f;
+	const bool fresnelTest = mlHeroPathGlassFresnelTest && !hitPoint.fromLight;
 
 	// Make the current material dispersion strength available to the
 	// reflection Fresnel evaluation without changing the public material API.
@@ -932,8 +946,11 @@ Spectrum GlassMaterial::Sample(const HitPoint &hitPoint,
         mass15iz.transmitFilter[i15iz]=t15iz?trans15iz.Filter():0.f;
         float pTx15iz=0.f;
         if (!r15iz) pTx15iz=t15iz?1.f:0.f;
-        else if (t15iz) pTx15iz=Clamp(mass15iz.transmitFilter[i15iz]/
-                (mass15iz.reflectFilter[i15iz]+mass15iz.transmitFilter[i15iz]),.25f,.75f);
+        else if (t15iz) {
+            const float eta = entering15iw ? nc / ni15iz : ni15iz / nc;
+            pTx15iz = GlassTransmitProbability(mass15iz.reflectFilter[i15iz],
+                mass15iz.transmitFilter[i15iz], eta * eta, fresnelTest);
+        }
         mass15iz.transmitMass[i15iz]=pTx15iz;
         mass15iz.reflectMass[i15iz]=(!r15iz&&!t15iz)?0.f:1.f-pTx15iz;
         const bool validMass15iz=std::isfinite((double)fresnel15iz) &&
@@ -975,6 +992,8 @@ Spectrum GlassMaterial::Sample(const HitPoint &hitPoint,
 	// 15is: independently derive the discrete event mass from the lobe support.
 	// This observes the REAL native lobe evaluations (no second BSDF evaluation).
 	MLHeroNativeSpecial15is &special15is=mlHeroNativeSpecial15is;
+	const float sampleEta = mlHeroGlassTIR15ii.eta;
+	const float sampleEtaSquared = sampleEta * sampleEta;
 	special15is.valid=1u;
 	special15is.tir=(mlHeroGlassTIR15ii.reason == 1u) ? 1u : 0u;
 	special15is.reflectionPresent=refl.Black() ? 0u : 1u;
@@ -983,7 +1002,7 @@ Spectrum GlassMaterial::Sample(const HitPoint &hitPoint,
 	special15is.supportConsistent=(!special15is.tir || !special15is.transmissionPresent) ? 1u : 0u;
 	special15is.expectedThreshold= special15is.bothBlack ? -1.f :
 		(!special15is.reflectionPresent ? 1.f : (!special15is.transmissionPresent ? 0.f :
-			Clamp(trans.Filter() / (refl.Filter() + trans.Filter()), .25f, .75f)));
+			GlassTransmitProbability(refl.Filter(), trans.Filter(), sampleEtaSquared, fresnelTest)));
 	special15is.thresholdConsistent=special15is.bothBlack ? 1u : 0u;
 	special15is.selectedConsistent=special15is.bothBlack ? 1u : 0u;
 	special15is.pdfExpected=0u;
@@ -994,11 +1013,7 @@ Spectrum GlassMaterial::Sample(const HitPoint &hitPoint,
 			// Importance sampling
 			const float reflFilter = refl.Filter();
 			const float transFilter = trans.Filter();
-			threshold = transFilter / (reflFilter + transFilter);
-
-			// A place an upper and lower limit to not under sample
-			// reflection or transmission
-			threshold = Clamp(threshold, .25f, .75f);
+			threshold = GlassTransmitProbability(reflFilter, transFilter, sampleEtaSquared, fresnelTest);
 		} else
 			threshold = 0.f;
 	} else {
@@ -1321,7 +1336,11 @@ slg::mlhero15kt::Evidence GlassMaterial::EvaluateMLHeroReverseMass15kt(
         for(unsigned c=0;c<3;++c)if(!std::isfinite(r.c[c])||!std::isfinite(t.c[c])||r.c[c]<0.f||t.c[c]<0.f)return false;
         if(!r.Black()&&!t.Black()&&(!std::isfinite(r.Filter())||!std::isfinite(t.Filter())||
                 !std::isfinite(r.Filter()+t.Filter())||!(r.Filter()+t.Filter()>0.f)))return false;
-        if(!r.Black())out.threshold=!t.Black()?Clamp(t.Filter()/(r.Filter()+t.Filter()),.25f,.75f):0.f;
+        if(!r.Black()) {
+            const float eta = mlHeroGlassTIR15ii.eta;
+            out.threshold = !t.Black() ? GlassTransmitProbability(r.Filter(), t.Filter(), eta * eta,
+                mlHeroPathGlassFresnelTest && !hp.fromLight) : 0.f;
+        }
         else out.threshold=!t.Black()?1.f:0.f;
         out.mass=(r.Black()&&t.Black())?0.f:(transmit?out.threshold:1.f-out.threshold);
         if(transmit&&!t.Black())out.direction=transmitted;

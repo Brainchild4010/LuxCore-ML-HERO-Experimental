@@ -76,6 +76,20 @@ public:
 	virtual std::string GetTag() const { return GetObjectTag(); }
 	virtual void RequestSamples(const SampleType sampleType, const u_int size);
 
+	struct ReplayState {
+		float filmX, filmY;
+		luxrays::RandomGenerator::ReplayState rng;
+	};
+
+	ReplayState SaveReplay() const {
+		return {sample0, sample1, rndGen->SaveReplay()};
+	}
+	void RestoreReplay(const ReplayState &state) {
+		sample0 = state.filmX;
+		sample1 = state.filmY;
+		rndGen->RestoreReplay(state.rng);
+	}
+
 	virtual float GetSample(const u_int index);
 	virtual void NextSample(const std::vector<SampleResult> &sampleResults);
 

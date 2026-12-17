@@ -44,6 +44,8 @@ namespace ocl {
 // by render threads	
 //------------------------------------------------------------------------------
 
+namespace cpupathguiding { struct Snapshot; struct FloorAudit; struct StackLightTrace; struct StackReplayState; class Field; }
+
 class PathTracer;
 class VarianceClamping;
 struct MNEE15rbNativeMeshPrefix;
@@ -101,6 +103,8 @@ public:
 	void InitPixelFilterDistribution(const FilterUPtr& pixelFilter);
 	void DeletePixelFilterDistribution();
 
+	void ResetCpuPathGuiding();
+	void LogCpuPathGuiding() const;
 	void SetPhotonGICache(const PhotonGICache *cache) { photonGICache = cache; }
 	const PhotonGICache *GetPhotonGICache() const { return photonGICache; }
 
@@ -124,7 +128,8 @@ public:
 		const bool mneeAfterDispersionSnapshot = false,
 		const bool mneeMeshFilmReceiver = false,
 			const BSDF *smsMetalReceiver = nullptr,
-			const float smsMetalReceiverPdf = 0.f) const;
+			const float smsMetalReceiverPdf = 0.f,
+			const cpupathguiding::Snapshot *pathGuide = nullptr) const;
 
 	void RenderEyePath(
 		luxrays::IntersectionDevice *device,
@@ -132,7 +137,7 @@ public:
 		Sampler& sampler,
 		EyePathInfo &pathInfo,
 		luxrays::Ray &eyeRay, const luxrays::Spectrum &eyeTroughput,
-		std::vector<SampleResult> &sampleResults, SMSFilm15tf *isolated = nullptr) const;
+		std::vector<SampleResult> &sampleResults, 			SMSFilm15tf *isolated = nullptr, const cpupathguiding::StackReplayState *stackReplay = nullptr) const;
 	void RenderEyeSample(
 		luxrays::IntersectionDevice *device,
 		SceneConstRef scene, FilmConstRef film,
@@ -219,6 +224,12 @@ public:
 	std::vector<sms15th::Box> smsGlassSideBoxes15th;
 	sms15to::Stack smsParallelStack15to;
 	bool mlHeroSMSParallelTT15to = false;
+	std::unique_ptr<cpupathguiding::Field> cpuPathGuiding;
+	std::unique_ptr<cpupathguiding::FloorAudit> cpuPathGuidingFloorAudit;
+	bool CpuGlossy2GuideActive() const;
+	bool cpuPathGuidingConfigured = false, cpuPathGuidingRequested = false;
+	bool cpuPathGuidingGlossy2 = false;
+	float cpuPathGuidingGlossy2Probability = .5f;
 	bool smsGlossyGlassEye = false, smsSphereFaceFallback = false, smsLongRetryWarmup = false;
 	unsigned mlHeroSMSStartAttempts15tj = 1u, mlHeroMNEEMaxChain15sf = 6u;
 	// 15rn END isolated film mode
@@ -258,7 +269,8 @@ private:
 			const float distance, const BSDF &bsdf,
 			SampleResult *sampleResult, const luxrays::Spectrum *mlHeroLaneThroughput,
 			const u_int mlHeroLaneCount, const bool mlHeroPacketValid,
-			const MNEE15rbNativeMeshPrefix *nativeMeshPrefix) const;
+			const MNEE15rbNativeMeshPrefix *nativeMeshPrefix,
+			cpupathguiding::StackLightTrace *stackLightTrace = nullptr) const;
 	void DirectHitInfiniteLight(SceneConstRef scene, const EyePathInfo &pathInfo,
 			const luxrays::Spectrum &pathThrouput, const luxrays::Ray &ray,
 			const BSDF *bsdf, SampleResult *sampleResult, const luxrays::Spectrum *mlHeroLaneThroughput,

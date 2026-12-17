@@ -2591,7 +2591,11 @@ PYBIND11_MODULE(pyluxcore, m) {
     .def("Save", &luxcore::detail::RenderConfigImpl::Save)
     .def("Export", &luxcore::detail::RenderConfigImpl::Export)
     .def_static("LoadResumeFile", &RenderConfig_LoadResumeFile)
-    .def_static("GetDefaultProperties", &luxcore::detail::RenderConfigImpl::GetDefaultProperties)
+    .def_static("GetDefaultProperties", [] {
+        auto props = std::make_unique<luxrays::Properties>();
+        props->Set(*luxcore::detail::RenderConfigImpl::GetDefaultProperties());
+        return props;
+    })
   ;
 
   //--------------------------------------------------------------------------

@@ -76,6 +76,7 @@
 // 15sj BEGIN interpolated normals for analytic sphere connections
 #include "slg/engines/mnee/sms_smooth_glass15sj.h"
 #include "slg/engines/mnee/sms_metal_reflection15ta.h"
+#include "slg/engines/cpupathguiding.h"
 #include "slg/engines/mnee/sms_start_guiding15te.h"
 #include "slg/engines/mnee/sms_timing15tn.h"
 // 15sj END interpolated normals for analytic sphere connections
@@ -87,6 +88,15 @@
 // They are currently defined in the global namespace (same as the BIDIR patch).
 void SetMLHeroEnabled(const bool enabled);
 extern thread_local bool mlHeroRoughGlassFresnelImportance;
+extern thread_local bool mlHeroPathGlassFresnelTest;
+
+static bool PathGlassFresnelTestRequested() {
+	static const bool requested = [] {
+		const char *value = std::getenv("MLHERO_PATH_GLASS_FRESNEL_TEST");
+		return value && std::string_view(value) == "1";
+	}();
+	return requested;
+}
 // 15gf PATH diagnostic bridge; never changes BSDF transport.
 thread_local bool mlHeroPathRoughConsistencyEnabled15gf = false;
 static std::atomic<bool> mlHeroPathHeavyDiagnostics15gf(false);
@@ -1753,7 +1763,6 @@ static MNEE15rbSphereReference CheckMNEE15rbSphereEndpoint(const Ray &ray,
 struct MNEE15rbSphereEndpointCounters {
 	std::atomic<unsigned long long> corrected{0};
 	std::atomic<unsigned long long> rejected{0};
-	std::atomic<unsigned long long> pointApproximation{0};
 	std::atomic<unsigned long long> pdfRaised1000x{0};
 };
 
@@ -3531,29 +3540,22 @@ static bool SMSMetalLight15tc(const LightSourceType type) {
 }
 
 static bool SMSMetalSphereDensities15tc(const SphereLight &light, const Point &center,
-		const BSDF &metal, const Point &endpoint, const Ray &ray,
+		const BSDF &metal, const Point &endpoint,
 		double &geometry, double &nativeEndpointPdf) {
-	const Vector toCenter = center - metal.hitPoint.p;
-	const float centerDistanceSquared = toCenter.LengthSquared();
-	const float radiusSquared = light.radius * light.radius;
-	if (!(radiusSquared > 0.f) || centerDistanceSquared - radiusSquared < DEFAULT_EPSILON_STATIC)
-		return false;
-	const float cosThetaMax = sqrtf(Max(0.f, 1.f - radiusSquared / centerDistanceSquared));
-	// Native NEE uses point-light normalization in this small-cone case.
-	const float axialCosine = Dot(toCenter / sqrtf(centerDistanceSquared), ray.d);
-	if (cosThetaMax > 1.f - DEFAULT_EPSILON_STATIC ||
-			axialCosine < Max(DEFAULT_COS_EPSILON_STATIC,
-				cosThetaMax - 4.f * std::numeric_limits<float>::epsilon()))
-		return false;
+	const double pdfW = light.DirectPdfW(metal.hitPoint.p);
 	const Vector radial = endpoint - center;
 	const float length = radial.Length();
 	if (!(length > 0.f) || fabsf(length - light.radius) > 8.f * MachineEpsilon::E(endpoint))
 		return false;
-	const double cosine = Dot(radial / length, -ray.d);
-	if (!(cosine > 0.) || !(ray.maxt > 0.f))
+	const Vector toEndpoint = endpoint - metal.hitPoint.p;
+	const double distanceSquared = toEndpoint.LengthSquared();
+	if (!(distanceSquared > 0.))
 		return false;
-	geometry = cosine / (static_cast<double>(ray.maxt) * ray.maxt);
-	nativeEndpointPdf = UniformConePdf(cosThetaMax) * geometry;
+	const double cosine = Dot(radial / length, -toEndpoint) / std::sqrt(distanceSquared);
+	if (!(cosine > 0.))
+		return false;
+	geometry = cosine / distanceSquared;
+	nativeEndpointPdf = pdfW * geometry;
 	return nativeEndpointPdf > 0. && std::isfinite(nativeEndpointPdf);
 }
 // 15tc END express both proposals in receiver solid angle times emitter area
@@ -3595,7 +3597,7 @@ static double SMSMetalNativeWeight15ta(IntersectionDevice *device, SceneConstRef
 	if (sphere) {
 		const auto &sphereLight = static_cast<const SphereLight &>(light);
 		double geometry;
-		if (!SMSMetalSphereDensities15tc(sphereLight, center, metal, position, shadowRay,
+		if (!SMSMetalSphereDensities15tc(sphereLight, center, metal, position,
 				geometry, nativeEndpointPdf))
 			return 1.;
 		smsEndpointPdf = 1.f / (4.f * M_PI * (sphereLight.radius * sphereLight.radius));
@@ -3685,7 +3687,7 @@ static void AddSMSMetalReflection15ta(IntersectionDevice *device, SceneConstRef 
 		if (!(distance > 0.f))
 			return;
 		shadowRay = Ray(origin, toEndpoint / distance, 0.f, distance, time);
-		if (!SMSMetalSphereDensities15tc(*sphere, center, solved.bsdf, position, shadowRay,
+		if (!SMSMetalSphereDensities15tc(*sphere, center, solved.bsdf, position,
 				geometry, nativeEndpointPdf))
 			return;
 	} else {
@@ -4785,7 +4787,8 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 		const bool mneeSunOnly = false, const bool guiding = false,
 		const std::vector<sms15th::Box> *sideBoxes = nullptr, const unsigned startAttempts = 1u,
 		const sms15to::Stack *parallelStack = nullptr, const bool glossyGlassEye = false,
-		const bool sphereFaceFallback = false, const bool longRetryWarmup = false) {
+		const bool sphereFaceFallback = false, const bool longRetryWarmup = false,
+		const cpupathguiding::FloorAudit *capture = nullptr, const cpupathguiding::Key &captureKey = {}) {
 	if (selectU >= SMS15rnSelectionProbability || !SMS15rsValidCameraLanes(cameraThroughput, lanes))
 		return;
 	const bool matteReceiver = MNEE15rbMeshFilmMatte(receiver);
@@ -4801,6 +4804,10 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 	const auto source = scene.GetLightSources().GetIlluminateLightStrategy().SampleLights(
 		scene, lightU, origin, landingNormal, false, &lightPickPdf);
 	if (!source || !(lightPickPdf > 0.f))
+		return;
+
+	if (capture && (source->GetType() != slg::TYPE_TRIANGLE ||
+			static_cast<const TriangleLight &>(*source).sceneObject->GetName() != capture->lightName))
 		return;
 
 	// 15rv BEGIN sample the analytic emitter in its own measure
@@ -4988,6 +4995,8 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
         std::span<mnee15rb::Vertex> vertices(vertexStorage.data(), vertexCapacity);
         Spectrum transmission;
         double nativeEventProduct = 0.;
+		if (capture)
+			capture->ThreadCounters().smsStarts.fetch_add(1, std::memory_order_relaxed);
 		bool guidedStart = false;
 		const Ray seedRay = drawStart(seeds, &guidedStart);
 		if (history && recordCombined) {
@@ -5003,7 +5012,7 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 		const bool solved = [&]() {
 			const sms15tn::Scope timing(sms15tn::InitialSearch);
 			return FindSMS15rnPath(device, scene, receiver, volume, endpointMesh, endpoint, seedRay,
-				wavelength, vertices, transmission, triangle && combined ? &nativeEventProduct : nullptr,
+				wavelength, vertices, transmission, triangle && combined && !capture ? &nativeEventProduct : nullptr,
 				variableLength, sphereAudit, useSphereManifold, sphereAudit ? &firstOutcome : nullptr, nullptr,
 				useSphereManifold && sphereFaceFallback, sphereAudit ? &stages : nullptr, true);
 		}();
@@ -5033,6 +5042,19 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 				sphereAudit->RecordAlternateStart(straight, random);
 			}
 			return;
+		}
+		// Capture only complete paths after the production solver and segment checks.
+		if (capture) {
+			if (vertices.size() != 2u * capture->panes)
+				return;
+			std::array<unsigned, cpupathguiding::maxDiagnosticPanes> meshes;
+			for (unsigned i = 0; i < capture->panes; ++i) {
+				const auto end = meshes.begin() + i;
+				if (std::find(meshes.begin(), end, vertices[2 * i].meshIndex) != end)
+					return;
+				*end = vertices[2 * i].meshIndex;
+			}
+			capture->ThreadCounters().smsFullSolved.fetch_add(1, std::memory_order_relaxed);
 		}
 		// 15st END compare an unperturbed start with an independent disk sample after Newton failure
 		if (!MLHeroPathIsScalarSpectrum15ev(transmission, 0.f) || transmission.Black())
@@ -5078,6 +5100,11 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 		float geometry;
 		if (!evaluateReceiver(vertices, event, receiverPdfW, response, receiverFactors, geometry))
 			return;
+		if (capture) {
+			capture->RecordCapture(captureKey, Normalize(vertices.front().p - origin));
+			capture->ThreadCounters().smsAccepted.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		const bool dispersive = SMS15ruDispersive(vertices);
 		const unsigned activeLanes = dispersive ? 1u : lanes;
 
@@ -6297,6 +6324,119 @@ void PathTracer::PrepareSMSGlassSide15th(SceneConstRef scene) {
 }
 // 15th END
 
+bool PathTracer::CpuGlossy2GuideActive() const {
+	return cpuPathGuiding && cpuPathGuidingGlossy2 && cpuPathGuidingGlossy2Probability > 0.f &&
+		(!cpuPathGuidingFloorAudit || !cpuPathGuidingFloorAudit->floorOnly);
+}
+
+void PathTracer::ResetCpuPathGuiding() {
+	const bool independentPathSampling = !hybridBackForwardEnable && !photonGICache &&
+		!mlHeroMNEEEye15rb && !mlHeroSMSCombined15rq && !mlHeroSMSFilm15rn && !mlHeroSMSReflection15td;
+	cpuPathGuiding = cpuPathGuidingRequested && independentPathSampling ? std::make_unique<cpupathguiding::Field>(
+		cpuPathGuidingFloorAudit && cpuPathGuidingFloorAudit->floorOnly,
+		std::min(cpuPathGuidingGlossy2Probability, cpupathguiding::maxGlossyGuideFraction)) : nullptr;
+	if (cpuPathGuidingFloorAudit) {
+		auto &audit = *cpuPathGuidingFloorAudit;
+		audit.fresnelGlass = mlHeroEnabled && independentPathSampling &&
+			!audit.contributionsPath.empty() && audit.capturePath.empty() && PathGlassFresnelTestRequested();
+		if (!audit.capturePath.empty())
+			audit.OpenCapture();
+		audit.SetupReplay();
+		if (!audit.contributionsPath.empty()) {
+			audit.OpenContributions();
+			audit.transformedContributions.store(0, std::memory_order_relaxed);
+		}
+		if (!audit.frozenPath.empty()) {
+			if (!cpuPathGuiding)
+				throw std::runtime_error("Frozen SMS floor guide requires supported CPU path guiding");
+			audit.preloaded = cpuPathGuiding->LoadFrozen(audit);
+		}
+		for (auto &shard : audit.counters) {
+			shard.floor = shard.partial = shard.full = shard.valid = shard.trainable =
+				shard.fullGuided = shard.guideReady = shard.competingMIS = 0;
+			shard.pass1 = shard.pass8 = shard.pass16 = shard.pass24 = 0;
+			shard.smsStarts = shard.smsFullSolved = shard.smsAccepted = 0;
+		}
+	}
+	const auto *audit = cpuPathGuidingFloorAudit.get();
+	const bool floorOnly = audit && audit->floorOnly;
+	const bool glossyActive = CpuGlossy2GuideActive();
+	const float matteProbability = cpuPathGuiding ?
+		(floorOnly ? cpupathguiding::floorGuideFraction : cpupathguiding::defaultGuideFraction) : 0.f;
+	const float glossyProbability = glossyActive ?
+		std::min(cpuPathGuidingGlossy2Probability, cpupathguiding::maxGlossyGuideFraction) : 0.f;
+	SLG_LOG("CPU_PATH_GUIDING_CONFIG enabled=" << bool(cpuPathGuiding) <<
+		" requested=" << cpuPathGuidingConfigured <<
+		" status=" << (cpuPathGuiding ? "active" : !cpuPathGuidingConfigured ? "off" :
+			!cpuPathGuidingRequested ? "unsupported_sampler_or_engine" : "incompatible_integrator_options") <<
+		" floorOnly=" << (cpuPathGuiding && floorOnly) <<
+		" glossy2=" << glossyActive <<
+		" glossyRequestedGuide=" << cpuPathGuidingGlossy2Probability <<
+		" glossyBSDF=" << (1.f - glossyProbability) << " glossyGuide=" << glossyProbability <<
+		" matteBSDF=" << (1.f - matteProbability) << " matteGuide=" << matteProbability <<
+		" fallbackBSDF=1 fallbackGuide=0");
+	SLG_LOG("CPU_PATH_GUIDING_TRAINING mode=" <<
+		(audit && !audit->capturePath.empty() ? "sms_capture" : !cpuPathGuiding ? "off" :
+			audit && !audit->frozenPath.empty() ? "frozen" : "online_bsdf_and_guide") <<
+		" minObservationsPerCell=" << (!cpuPathGuiding ? 0u : floorOnly ?
+			cpupathguiding::floorMinimumHits : cpupathguiding::generalMinimumHits) <<
+		" observationsPerCell=" << cpupathguiding::directionsPerCell <<
+		" preloaded=" << (audit ? audit->preloaded : 0ull));
+	if (audit)
+		SLG_LOG("CPU_PATH_GUIDING_TARGET floor=" << audit->floorName << " emitter=" << audit->lightName <<
+			" bounds=" << audit->minX << "," << audit->maxX << "," << audit->minY << "," << audit->maxY <<
+			" panes=" << audit->panes << " floorCellsPerAxis=" << cpupathguiding::floorCellsPerAxis <<
+			" capture=" << !audit->capturePath.empty() << " frozen=" << !audit->frozenPath.empty() <<
+			" contributionLog=" << !audit->contributionsPath.empty() <<
+			" tracePixel=" << audit->traceX << "," << audit->traceY <<
+			" replayThreshold=" << audit->replayThreshold << " replay=" << bool(audit->replayInput));
+}
+
+void PathTracer::LogCpuPathGuiding() const {
+	if (cpuPathGuiding) {
+		using Counters = cpupathguiding::Field::Counters;
+		SLG_LOG("CPU_PATH_GUIDING eligible=" << cpuPathGuiding->Total(&Counters::eligible) <<
+			" guided=" << cpuPathGuiding->Total(&Counters::guided) << " trained=" <<
+			cpuPathGuiding->Total(&Counters::trained) << " cacheRefreshes=" <<
+			cpuPathGuiding->Total(&Counters::refreshes) <<
+			" nativeFallbacks=" << cpuPathGuiding->Total(&Counters::nativeFallbacks));
+		if (cpuPathGuidingGlossy2 && (!cpuPathGuidingFloorAudit || !cpuPathGuidingFloorAudit->floorOnly))
+			SLG_LOG("CPU_PATH_GUIDING_GLOSSY2 eligible=" << cpuPathGuiding->Total(&Counters::glossyEligible) <<
+				" guided=" << cpuPathGuiding->Total(&Counters::glossyGuided) <<
+				" guidedValid=" << cpuPathGuiding->Total(&Counters::glossyGuidedValid) <<
+				" nativeFallbacks=" << cpuPathGuiding->Total(&Counters::glossyNativeFallbacks) <<
+				" trained=" << cpuPathGuiding->Total(&Counters::glossyTrained) <<
+				" nativeChecks=" << cpuPathGuiding->Total(&Counters::glossyNativeChecks) <<
+				" nativeMismatches=" << cpuPathGuiding->Total(&Counters::glossyNativeMismatches));
+	} else if (cpuPathGuidingRequested) {
+		SLG_LOG("CPU_PATH_GUIDING inactive in the current integrator configuration");
+	}
+	if (cpuPathGuidingFloorAudit) {
+		const auto &audit = *cpuPathGuidingFloorAudit;
+		SLG_LOG("CPU_PATH_IDEAL_GLASS_FRESNEL_TEST enabled=" << audit.fresnelGlass);
+		using Counters = cpupathguiding::FloorAudit::Counters;
+		SLG_LOG("CPU_PATH_GUIDING_FLOOR floorOnly=" << audit.floorOnly << " panes=" << audit.panes <<
+			" floor=" << audit.Total(&Counters::floor) << " partial=" << audit.Total(&Counters::partial) <<
+			" full=" << audit.Total(&Counters::full) << " valid=" << audit.Total(&Counters::valid) <<
+			" trainable=" << audit.Total(&Counters::trainable) << " fullGuided=" <<
+			audit.Total(&Counters::fullGuided) << " guideReady=" << audit.Total(&Counters::guideReady) <<
+			" competingMIS=" << audit.Total(&Counters::competingMIS) <<
+			" pass1=" << audit.Total(&Counters::pass1) << " pass8=" << audit.Total(&Counters::pass8) <<
+			" pass16=" << audit.Total(&Counters::pass16) << " pass24=" << audit.Total(&Counters::pass24));
+		if (!audit.capturePath.empty())
+			audit.CloseCapture();
+		if (!audit.contributionsPath.empty()) {
+			audit.CloseContributions();
+			SLG_LOG("CPU_PATH_GUIDING_STACK_CONTRIBUTIONS transformed=" <<
+				audit.transformedContributions.load(std::memory_order_relaxed));
+		}
+		if (!audit.capturePath.empty() || !audit.frozenPath.empty())
+			SLG_LOG("CPU_PATH_GUIDING_SMS_PRETRAIN starts=" << audit.Total(&Counters::smsStarts) <<
+				" fullSolved=" << audit.Total(&Counters::smsFullSolved) << " accepted=" <<
+				audit.Total(&Counters::smsAccepted) << " preloaded=" << audit.preloaded);
+	}
+}
+
 void PathTracer::ResetMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) const {
 	if (!mlHeroMNEEDiagnostic15rb)
 		return;
@@ -6575,7 +6715,6 @@ void PathTracer::ResetMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene)
 	auto &sphereEndpoints = mnee15rbSphereEndpointCounters;
 	sphereEndpoints.corrected.store(0ull, std::memory_order_relaxed);
 	sphereEndpoints.rejected.store(0ull, std::memory_order_relaxed);
-	sphereEndpoints.pointApproximation.store(0ull, std::memory_order_relaxed);
 	sphereEndpoints.pdfRaised1000x.store(0ull, std::memory_order_relaxed);
 	// With the diagnostics master enabled, MNEE can provide the run log
 	// even when Current and Heavy diagnostics are both disabled.
@@ -7853,10 +7992,9 @@ void PathTracer::LogMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) c
 				i + 1u, j + 1u, stats.minimum, stats.sum / replay.pdfValid, stats.maximum);
 		}
 	}
-	fprintf(f, "phase15rb SPHERE_ENDPOINT_SUMMARY corrected=%llu rejected=%llu pointApproximationSkipped=%llu pdfRaised1000x=%llu\n",
+	fprintf(f, "phase15rb SPHERE_ENDPOINT_SUMMARY corrected=%llu rejected=%llu pointApproximationSkipped=0 pdfRaised1000x=%llu\n",
 		sphereEndpoints.corrected.load(std::memory_order_relaxed),
 		sphereEndpoints.rejected.load(std::memory_order_relaxed),
-		sphereEndpoints.pointApproximation.load(std::memory_order_relaxed),
 		sphereEndpoints.pdfRaised1000x.load(std::memory_order_relaxed));
 	fprintf(f, "phase15rb CONFIG revision=r14 engine=PATHCPU scope=SPHERE_LIGHT_NORMAL_GLASS_MNEE_ROBUST_SPHERE_ENDPOINT diagnosticOnly=0 activeMNEE=%u auditOnlyDeltaFromR13=0 radianceChangedFromR13=1 transportChangedFromR13=1 samplerChangedFromR13=0 sampleDimensionsAddedFromR13=0 productionPDFChangedFromR13=1 productionMISChangedFromR13=0 filmChangedFromR13=1 activeSelectionProbability=%.9g activeSelectionCompensation=%.9g selectionSource=ALL_ELIGIBLE_SPHERE_SAMPLES unbiasedThinning=0 referenceMode=1 renderBorderRecommended=1 geometryClamp=NONE hybridLightTracingSupported=0 photonGISupported=0 MISPolicy=PROVISIONAL_RECEIVER_ONLY_CORRELATION_NOT_APPLIED legacyAuditMaxVertices=%u maxIterations=%u solverThreshold=%.9g source=Cycles_Apache2_MNEE_adaptation\n",
 		static_cast<unsigned>(mneeEyeEnabled), mnee15rb::ACTIVE_SELECTION_PROBABILITY,
@@ -8238,7 +8376,7 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 		const u_int mlHeroLaneCount, const bool mlHeroPacketValid,
 		const Ray *mneePrimaryCameraRay, const bool mneeAfterDispersionSnapshot,
 		const bool mneeMeshFilmReceiver, const BSDF *smsMetalReceiver,
-		const float smsMetalReceiverPdf) const {
+		const float smsMetalReceiverPdf, const cpupathguiding::Snapshot *pathGuide) const {
 	if (!bsdf.IsDelta()) {
 		// Select the light strategy to use
 		auto& lightStrategy =
@@ -8273,9 +8411,11 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 				mneeLight->selected.fetch_add(1, std::memory_order_relaxed);
 			Ray shadowRay;
 			float directPdfW;
-			Spectrum lightRadiance = light->Illuminate(
-				scene, bsdf, time, u1, u2, u3, shadowRay, directPdfW
-			);
+			SphereLight::DirectSample sphereSample;
+			Spectrum lightRadiance = mneeLight ?
+				static_cast<const SphereLight &>(*light).IlluminateWithEndpoint(bsdf, time,
+					u1, u2, shadowRay, directPdfW, &sphereSample) :
+				light->Illuminate(scene, bsdf, time, u1, u2, u3, shadowRay, directPdfW);
 			verify (!lightRadiance.IsNaN() && !lightRadiance.IsInf());
 
 			if (!lightRadiance.Black()) {
@@ -8384,110 +8524,94 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 									mneeSeedRay15rb.maxt > mneeSeedRay15rb.mint)
 							{
 								const auto &sphereLight = *static_cast<const SphereLight *>(light.get());
-								float centerData[3];
-								sphereLight.GetPreprocessedData(nullptr, centerData, nullptr);
-								const Point center(centerData);
-								const float centerDistanceSquared = (center - bsdf.hitPoint.p).LengthSquared();
-								const float radiusSquared = sphereLight.radius * sphereLight.radius;
-								const float cosThetaMax = sqrtf(luxrays::Max(0.f,
-									1.f - radiusSquared / centerDistanceSquared));
 								auto &counters = mnee15rbSphereEndpointCounters;
-								// Match SphereLight::Illuminate's point approximation. Its
-								// distance-squared weight is not a solid-angle density.
-								if (cosThetaMax > 1.f - DEFAULT_EPSILON_STATIC) {
-									counters.pointApproximation.fetch_add(1ull, std::memory_order_relaxed);
-								} else {
-									auto &sphere = mneeSphereEndpoint15rb;
-									sphere = CheckMNEE15rbSphereEndpoint(mneeSeedRay15rb, center,
-										sphereLight.radius, directPdfW, lightPickPdf);
-									Ray correctedSeedRay(mneeSeedRay15rb);
-									correctedSeedRay.maxt = static_cast<float>(sphere.referenceT);
-									const float correctedPdfA = static_cast<float>(sphere.referenceDirectPdfA);
-									if (sphere.nearHit && std::isfinite(correctedSeedRay.maxt) &&
-											correctedSeedRay.maxt > correctedSeedRay.mint &&
-											std::isfinite(correctedPdfA) && correctedPdfA > 0.f) {
-										const float originalT = mneeSeedRay15rb.maxt;
-										const Vector originalOffset = mneeSeedRay15rb(originalT) - center;
-										const float originalLength = originalOffset.Length();
-										if (std::isfinite(originalLength) && originalLength > mnee15rb::MIN_DISTANCE) {
-											sphere.originalLightCos = fabsf(Dot(originalOffset / originalLength,
-												-mneeSeedRay15rb.d));
-											sphere.originalLightPdfA = (directPdfW * sphere.originalLightCos /
-												(originalT * originalT)) * lightPickPdf;
-											if (sphere.referenceLightPdfA >= 1000. * sphere.originalLightPdfA)
-												counters.pdfRaised1000x.fetch_add(1ull, std::memory_order_relaxed);
-										}
-										counters.corrected.fetch_add(1ull, std::memory_order_relaxed);
-										mneeActiveContribution15rb = mnee15rb::Run(
-											device, scene, pathInfo.volume, bsdf, sphereLight,
-											correctedSeedRay, sphere.normal,
-											static_cast<float>(sphere.referenceCos), correctedPdfA,
-											true, GetMLHeroWaveLengthAt(0u), u3, directPdfW,
-											lightPickPdf, lightRadiance,
-											(mlHeroMNEEDiagnostic15rb && pathInfo.depth.depth == 0 &&
-												!bsdf.IsShadowCatcher()) ?
-												maxPathDepth.depth : 0u,
-											&mneeActiveResult15rb, mnee15rbCurrentFilmRegion ?
-												&mnee15rbCurrentFilmRegion->noProgressAudit : nullptr,
-											mneePrimaryCameraRay, mneeVertexBudget, sms15sj::PrepareVertex);
-										// Replay MNEE paths in SMS without adding them to the film.
-										const auto *replayRegion = smsProfileSeedReplay ? &sms15sg::regions[std::size(sms15sg::regions) - 1] : &sms15sg::regions[0];
-										if (mlHeroMNEEDiagnostic15rb && mneeActiveContribution15rb &&
-												(smsProfileReflectedReplay ? sms15sg::eyePathReflectedInGlass :
-													mneeActiveResult15rb.vertexCount == (smsProfileSeedReplay ? 6u : 10u)) &&
-												sms15sg::current == replayRegion && u4 < 1.f / (smsProfileSeedReplay && !smsProfileReflectedReplay ? 512.f : 128.f)) {
-											const auto slot = smsSphereReplayCount.fetch_add(1, std::memory_order_relaxed);
-											if (slot < smsSphereReplaySamples.size()) {
-												struct SpectralScope {
-													SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
-													~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
-												} spectralScope;
-												auto &audit = smsSphereReplaySamples[slot];
-												audit = {};
-												audit.mixedEye = sms15sg::eyePathOtherScattering;
-												audit.mneeInterfaces = mneeActiveResult15rb.vertexCount;
-												audit.receiverMaterial = static_cast<unsigned>(bsdf.GetMaterialType());
-												if (smsProfileReflectedReplay)
-													audit.eyeEvents = sms15sg::eyePathEvents;
-												mnee15rb::ChainScratch<mnee15rb::Vertex> storage(mneeVertexBudget);
-												std::span chain(storage.data(), mneeVertexBudget);
-												Spectrum transmission;
-												const Point endpoint = correctedSeedRay(correctedSeedRay.maxt);
-												const bool solved = FindSMS15rnPath(device, scene, bsdf, pathInfo.volume,
-													std::numeric_limits<unsigned>::max(), endpoint, correctedSeedRay,
-													GetMLHeroWaveLengthAt(0u), chain, transmission, nullptr, true, nullptr, true, nullptr, &audit);
-												if (audit.faceReplay == SMSFaceReplay::Valid)
-													audit.retryDirectionDelta = (audit.retryDirection - mneeActiveResult15rb.receiverDirection).Length();
-												if (smsProfileSeedReplay && solved) {
-													const Point &origin = bsdf.hitPoint.p;
-													audit.receiverDirectionDelta = (Normalize(chain.front().p - origin) - mneeActiveResult15rb.receiverDirection).Length();
-													float dx, jacobian, geometry;
-													audit.transferValid = mnee15rb::ComputeTransferDiagnostics(chain.size(), chain.data(), origin, endpoint,
-														sphere.normal, true, &dx, &jacobian, &geometry, true) == mnee15rb::TRANSFER_OK;
-													if (audit.transferValid && mneeActiveResult15rb.geometryFactor > 0.f) {
-														audit.geometryRatio = geometry / mneeActiveResult15rb.geometryFactor;
-														if (mneeActiveResult15rb.dx1DxLight > 0.f && dx > 0.f) {
-															audit.transferDeterminantRatio = dx / mneeActiveResult15rb.dx1DxLight;
-															audit.firstCosineRatio = audit.geometryRatio / audit.transferDeterminantRatio;
-														}
-														AuditSMSProfileGeometry(device, scene, bsdf, pathInfo.volume, correctedSeedRay.time,
-															GetMLHeroWaveLengthAt(0u), center, sphereLight.radius, endpoint, chain, geometry, audit);
+								const float sampledPdfA = static_cast<float>(sphereSample.pdfA);
+								if (sampledPdfA > 0.f && std::isfinite(sampledPdfA)) {
+									Point center;
+									if (mlHeroMNEEDiagnostic15rb) {
+										float centerData[3];
+										sphereLight.GetPreprocessedData(nullptr, centerData, nullptr);
+										center = Point(centerData);
+										const Ray physicalSeed(bsdf.hitPoint.p, mneeSeedRay15rb.d,
+											0.f, sphereSample.distance, mneeSeedRay15rb.time);
+										auto &sphere = mneeSphereEndpoint15rb;
+										sphere = CheckMNEE15rbSphereEndpoint(physicalSeed, center,
+											sphereLight.radius, directPdfW, lightPickPdf);
+										sphere.originalLightCos = sphereSample.cosine;
+										sphere.originalLightPdfA = sampledPdfA * lightPickPdf;
+										if (sphere.referenceLightPdfA >= 1000. * sphere.originalLightPdfA)
+											counters.pdfRaised1000x.fetch_add(1ull, std::memory_order_relaxed);
+									}
+									counters.corrected.fetch_add(1ull, std::memory_order_relaxed);
+									mneeActiveContribution15rb = mnee15rb::Run(
+										device, scene, pathInfo.volume, bsdf, sphereLight,
+										mneeSeedRay15rb, sphereSample.point, sphereSample.normal,
+										sphereSample.cosine, sampledPdfA,
+										true, GetMLHeroWaveLengthAt(0u), u3, directPdfW,
+										lightPickPdf, lightRadiance,
+										(mlHeroMNEEDiagnostic15rb && pathInfo.depth.depth == 0 &&
+											!bsdf.IsShadowCatcher()) ?
+											maxPathDepth.depth : 0u,
+										&mneeActiveResult15rb, mnee15rbCurrentFilmRegion ?
+											&mnee15rbCurrentFilmRegion->noProgressAudit : nullptr,
+										mneePrimaryCameraRay, mneeVertexBudget, sms15sj::PrepareVertex);
+									// Replay MNEE paths in SMS without adding them to the film.
+									const auto *replayRegion = smsProfileSeedReplay ? &sms15sg::regions[std::size(sms15sg::regions) - 1] : &sms15sg::regions[0];
+									if (mlHeroMNEEDiagnostic15rb && mneeActiveContribution15rb &&
+											(smsProfileReflectedReplay ? sms15sg::eyePathReflectedInGlass :
+												mneeActiveResult15rb.vertexCount == (smsProfileSeedReplay ? 6u : 10u)) &&
+											sms15sg::current == replayRegion && u4 < 1.f / (smsProfileSeedReplay && !smsProfileReflectedReplay ? 512.f : 128.f)) {
+										const auto slot = smsSphereReplayCount.fetch_add(1, std::memory_order_relaxed);
+										if (slot < smsSphereReplaySamples.size()) {
+											struct SpectralScope {
+												SpectralScope() { slg::PushMLHeroTransportTLS15lx(); }
+												~SpectralScope() { slg::PopMLHeroTransportTLS15lx(); }
+											} spectralScope;
+											auto &audit = smsSphereReplaySamples[slot];
+											audit = {};
+											audit.mixedEye = sms15sg::eyePathOtherScattering;
+											audit.mneeInterfaces = mneeActiveResult15rb.vertexCount;
+											audit.receiverMaterial = static_cast<unsigned>(bsdf.GetMaterialType());
+											if (smsProfileReflectedReplay)
+												audit.eyeEvents = sms15sg::eyePathEvents;
+											mnee15rb::ChainScratch<mnee15rb::Vertex> storage(mneeVertexBudget);
+											std::span chain(storage.data(), mneeVertexBudget);
+											Spectrum transmission;
+											const Point endpoint = sphereSample.point;
+											const bool solved = FindSMS15rnPath(device, scene, bsdf, pathInfo.volume,
+												std::numeric_limits<unsigned>::max(), endpoint, mneeSeedRay15rb,
+												GetMLHeroWaveLengthAt(0u), chain, transmission, nullptr, true, nullptr, true, nullptr, &audit);
+											if (audit.faceReplay == SMSFaceReplay::Valid)
+												audit.retryDirectionDelta = (audit.retryDirection - mneeActiveResult15rb.receiverDirection).Length();
+											if (smsProfileSeedReplay && solved) {
+												const Point &origin = bsdf.hitPoint.p;
+												audit.receiverDirectionDelta = (Normalize(chain.front().p - origin) - mneeActiveResult15rb.receiverDirection).Length();
+												float dx, jacobian, geometry;
+												audit.transferValid = mnee15rb::ComputeTransferDiagnostics(chain.size(), chain.data(), origin, endpoint,
+													sphereSample.normal, true, &dx, &jacobian, &geometry, true) == mnee15rb::TRANSFER_OK;
+												if (audit.transferValid && mneeActiveResult15rb.geometryFactor > 0.f) {
+													audit.geometryRatio = geometry / mneeActiveResult15rb.geometryFactor;
+													if (mneeActiveResult15rb.dx1DxLight > 0.f && dx > 0.f) {
+														audit.transferDeterminantRatio = dx / mneeActiveResult15rb.dx1DxLight;
+														audit.firstCosineRatio = audit.geometryRatio / audit.transferDeterminantRatio;
 													}
-													if (mneeActiveResult15rb.glassTransmission.Y() > 0.f)
-														audit.transmissionRatio = transmission.Y() / mneeActiveResult15rb.glassTransmission.Y();
+													AuditSMSProfileGeometry(device, scene, bsdf, pathInfo.volume, mneeSeedRay15rb.time,
+														GetMLHeroWaveLengthAt(0u), center, sphereLight.radius, endpoint, chain, geometry, audit);
 												}
+												if (mneeActiveResult15rb.glassTransmission.Y() > 0.f)
+													audit.transmissionRatio = transmission.Y() / mneeActiveResult15rb.glassTransmission.Y();
 											}
 										}
-										if (auto *region = mnee15rbCurrentFilmRegion) {
-											region->solverAttempts.fetch_add(1, std::memory_order_relaxed);
-											if (mneeActiveResult15rb.solverConverged)
-												region->converged.fetch_add(1, std::memory_order_relaxed);
-											if (mneeActiveResult15rb.solverNoProgress)
-												region->noProgress.fetch_add(1, std::memory_order_relaxed);
-										}
-									} else {
-										counters.rejected.fetch_add(1ull, std::memory_order_relaxed);
 									}
+									if (auto *region = mnee15rbCurrentFilmRegion) {
+										region->solverAttempts.fetch_add(1, std::memory_order_relaxed);
+										if (mneeActiveResult15rb.solverConverged)
+											region->converged.fetch_add(1, std::memory_order_relaxed);
+										if (mneeActiveResult15rb.solverNoProgress)
+											region->noProgress.fetch_add(1, std::memory_order_relaxed);
+									}
+								} else {
+									counters.rejected.fetch_add(1ull, std::memory_order_relaxed);
 								}
 							}
 							else
@@ -8610,6 +8734,8 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
                                 mlHeroEyeHybrid15pv.dlsInvalid+=!std::isfinite(bsdfPdfW)||bsdfPdfW<0.f;
                             }
     if (mlHeroState15fh.enabled) MLHeroRRAudit15fk(7,directLightDepthInfo.GetRRDepth(),bsdf.GetMaterialType(),event,bsdfEval,bsdfPdfW,0.f,rrImportanceCap,RenderEngine::RussianRouletteProb(bsdfEval,rrImportanceCap),(!rawPathMIS15fm && directLightDepthInfo.GetRRDepth() >= rrDepth),(!rawPathMIS15fm && directLightDepthInfo.GetRRDepth() >= rrDepth),false);
+                            if (pathGuide)
+                                bsdfPdfW = pathGuide->Pdf(shadowRay.d, bsdfPdfW);
                             const float rawForwardPdf15fl=bsdfPdfW;
 							if (!rawPathMIS15fm && directLightDepthInfo.GetRRDepth() >= rrDepth) {
 								// Russian Roulette
@@ -8628,6 +8754,8 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 								CheckDirectHitVisibilityFlags(*light, directLightDepthInfo, event) &&
 								!shadowBsdf.hitPoint.throughShadowTransparency;
 
+							if (misEnabled && pathGuide && cpuPathGuidingFloorAudit)
+								cpuPathGuidingFloorAudit->ThreadCounters().competingMIS.fetch_add(1, std::memory_order_relaxed);
 							float weight = misEnabled ? PowerHeuristic(directLightSamplingPdfW, bsdfPdfW) : 1.f;
 							// Analytic-light NEE competes with the Metal2 offset proposal.
 							if (smsMetalReceiver && mlHeroPacketValid && event == (GLOSSY | REFLECT) &&
@@ -8665,9 +8793,12 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 							const Spectrum incomingRadiance = bsdfEval * (weight * factor) * connectionThroughput * lightRadiance;
                             const Spectrum classicContribution15ev = pathThroughput * incomingRadiance;
                             Spectrum continuationContribution15ev;
+                            // NEE uses f*cos here. Only the MIS competitor uses the continuation density.
+                            const float spectralComponentPdf = bsdf.GetMaterialType() == GLOSSY2 &&
+                                CpuGlossy2GuideActive() ? 1.f : bsdfPdfW;
                             const bool useContinuation15ev = MLHeroPathContinuationEndpoint15ev("DLS", pathInfo.depth.depth,
                                 &continuationContribution15ev, classicContribution15ev, lightRadiance, weight * factor,
-                                connectionThroughput, &bsdf, &shadowRay.d, event, bsdfPdfW, bsdfEval);
+                                connectionThroughput, &bsdf, &shadowRay.d, event, spectralComponentPdf, bsdfEval);
                             bool usePacketContribution15ev = false;
                             Spectrum packetContribution15ev;
                             float laneScalar15ev[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -8688,7 +8819,7 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
                                 float glossy2FitError15ev = 0.f;
                                 float glossy2Probe15ev = 0.f;
                                 const bool glossy2Fit15ev = glossy215ev && MLHeroPathGlossy2LaneMultiplier15ev(
-                                    bsdf, shadowRay.d, bsdfPdfW, event, bsdfEval, GetMLHeroWaveLengthAt(0),
+                                    bsdf, shadowRay.d, spectralComponentPdf, event, bsdfEval, GetMLHeroWaveLengthAt(0),
                                     &glossy2Probe15ev, &glossy2FitError15ev);
                                 const bool metal215ev = bsdf.GetMaterialType() == METAL2;
                                 bool metal2LaneOK15ev[8] = {};
@@ -8722,7 +8853,7 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
                                         else if (matteFit15ev)
                                             MLHeroPathMatteLaneMultiplier15ev(matteKd15ev, bsdfEval, lambda15ev, &bsdfLane15ev);
                                         else if (glossy2Fit15ev)
-                                            MLHeroPathGlossy2LaneMultiplier15ev(bsdf, shadowRay.d, bsdfPdfW, event,
+                                            MLHeroPathGlossy2LaneMultiplier15ev(bsdf, shadowRay.d, spectralComponentPdf, event,
                                                 bsdfEval, lambda15ev, &bsdfLane15ev);
                                         const float lightLane15ev = MLHeroPathRGBIllumSample15ev(lightRadiance, lambda15ev);
                                         laneScalar15ev[lane15ev] = mlHeroLaneThroughput[lane15ev].c[0] *
@@ -8814,7 +8945,8 @@ void PathTracer::DirectHitFiniteLight(IntersectionDevice *device, SceneConstRef 
 		const float distance, const BSDF &bsdf,
 		SampleResult *sampleResult, const Spectrum *mlHeroLaneThroughput,
 		const u_int mlHeroLaneCount, const bool mlHeroPacketValid,
-		const MNEE15rbNativeMeshPrefix *nativeMeshPrefix) const {
+		const MNEE15rbNativeMeshPrefix *nativeMeshPrefix,
+		cpupathguiding::StackLightTrace *stackLightTrace) const {
 
 	auto lightSource = bsdf.GetLightSource();
 
@@ -8940,6 +9072,9 @@ void PathTracer::DirectHitFiniteLight(IntersectionDevice *device, SceneConstRef 
             sampleResult->AddEmission(bsdf.GetLightID(), pathThroughput, weight * emittedRadiance);
         const Spectrum &contribution = useContinuation15ev ? continuationContribution15ev :
             (usePacketContribution15ev ? packetContribution15ev : classicContribution15ev);
+		if (stackLightTrace)
+			*stackLightTrace = {emittedRadiance, weight, AbsDot(bsdf.hitPoint.fixedDir, bsdf.hitPoint.shadeN),
+				useContinuation15ev ? 3u : (usePacketContribution15ev ? 2u : 1u)};
         if (fallback && weight == 1.f) {
             auto &fallbacks =
                 // 15re BEGIN dispersive fallback routing
@@ -9151,7 +9286,7 @@ void PathTracer::GenerateEyeRay(CameraConstRef camera, FilmConstRef film, Ray &e
 void PathTracer::RenderEyePath(IntersectionDevice *device,
 		SceneConstRef scene, Sampler& sampler, EyePathInfo &pathInfo,
 		Ray &eyeRay,  const luxrays::Spectrum &eyeTroughput,
-		vector<SampleResult> &sampleResults, SMSFilm15tf *isolated) const {
+		vector<SampleResult> &sampleResults, 		SMSFilm15tf *isolated, const cpupathguiding::StackReplayState *stackReplay) const {
 	mlHeroContinuation15ev = MLHeroPathContinuation15ev();
     mlHeroHybridPrevious15pw=MLHeroHybridPrevious15pw();
     // 15qk: the existing Camera / Eye Paths switch follows the selected engine.
@@ -9266,6 +9401,37 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 	double cameraTransmissionReference = 1., cameraTransmissionEventMass = 1.;
 	std::optional<unsigned> continuationGlassMesh;
 
+	cpupathguiding::Key guidingKey;
+	const auto *floorAudit = cpuPathGuidingFloorAudit.get();
+	cpupathguiding::FloorPath floorPath;
+	const bool measureStack = floorAudit && !floorAudit->contributionsPath.empty();
+	std::optional<cpupathguiding::StackPathTrace> stackTrace;
+	thread_local std::vector<std::pair<unsigned, BSDF>> traceGlass;
+	luxrays::Vector floorReplayDirection;
+	if (measureStack && static_cast<int>(sampleResult.pixelX) == floorAudit->traceX &&
+			static_cast<int>(sampleResult.pixelY) == floorAudit->traceY) {
+		stackTrace.emplace();
+		traceGlass.clear();
+		stackTrace->filmX = sampleResult.filmX;
+		stackTrace->filmY = sampleResult.filmY;
+	}
+	struct StackContribution {
+		Spectrum rgb;
+		bool guided;
+	};
+	std::vector<StackContribution> stackContributions;
+	bool floorStarted = false;
+	bool floorPathHasTrainingKey = false;
+	Vector guidingDirection;
+	float radianceBeforeGuiding = 0.f;
+	bool trainGuiding = false;
+	bool trainGuidingGlossy2 = false;
+	const auto sampleRadianceY = [&]() {
+		float sum = 0.f;
+		for (unsigned i = 0; i < sampleResult.radiance.Size(); ++i)
+			sum += sampleResult.radiance[i].Y();
+		return sum;
+	};
 	BSDF bsdf;
 	for (;;) {
 		sampleResult.firstPathVertex = (pathInfo.depth.depth == 0);
@@ -9273,7 +9439,16 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 
 		RayHit eyeRayHit;
 		Spectrum connectionThroughput;
-		const float passThrough = sampler.GetSample(sampleOffset);
+		const float passThroughSample = sampler.GetSample(sampleOffset);
+		// Isolate a transmission-only diagnostic without changing the native lobe PDF.
+		static const unsigned forceStackPanes = [] {
+			const char *value = std::getenv("MLHERO_STACK_TRACE_FORCE_TRANSMIT");
+			if (!value)
+				return 0u;
+			return static_cast<unsigned>(std::min(std::strtoul(value, nullptr, 10), 32ul));
+		}();
+		const float passThrough = stackTrace && floorPath.active && floorPath.count < forceStackPanes ?
+			0.f : passThroughSample;
 		bool firstHitPrecomputed = false;
 		if (continuationGlassMesh) {
 			firstHitPrecomputed = PretraceSMSGlassContinuation(*device, eyeRay, bsdf.hitPoint,
@@ -9288,9 +9463,10 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				&pathInfo.volume, passThrough,
 				&eyeRay, &eyeRayHit, &bsdf, &connectionThroughput,
 				&pathThroughput, &sampleResult, false, firstHitPrecomputed);
-		const bool cleanSMSIntersection = (trackNativeMesh || smsCombined || mneeSun || smsReflection) && hit &&
+		const bool cleanSurfaceIntersection = hit &&
 			eyeRay.mint == originalMinT && connectionThroughput == Spectrum(1.f) &&
 			!bsdf.IsVolume() && !pathInfo.volume.HasCurrentVolume() && pathInfo.volume.GetListSize() == 0u;
+		const bool cleanSMSIntersection = (trackNativeMesh || smsCombined || mneeSun || smsReflection) && cleanSurfaceIntersection;
 		const bool cleanNativeMeshSegment = trackNativeMesh && cleanSMSIntersection;
 		// 15rp BEGIN reject untracked segment events
 		const bool cleanEnvironmentMiss = !hit && eyeRay.mint == originalMinT &&
@@ -9548,12 +9724,70 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 						combine ? sampler.GetSample(sampleOffset + 4u) : 0.f, sampleResult);
 			}
 			// 15rp END replay a complete native path
+			const bool auditEmitter = floorAudit && floorPath.active && !floorPath.insideMesh &&
+				floorPath.count && bsdf.GetSceneObject().GetName() == floorAudit->lightName;
+			const float beforeEmitter = auditEmitter ? sampleRadianceY() : 0.f;
+			const bool measureEmitter = measureStack && auditEmitter && floorPath.count == floorAudit->panes;
+			const Spectrum beforeStack = measureEmitter ? sampleResult.radiance[bsdf.GetLightID()] : Spectrum();
 			if (keepNative)
 				DirectHitFiniteLight(device, scene, pathInfo, pathThroughput,
 					eyeRay, eyeRayHit.t, bsdf, &sampleResult, mlHeroLaneThroughput15ev,
 					mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev,
 					nativeMeshPrefix.valid && pathInfo.depth.depth == nativeMeshPrefix.receiverDepth + 3u ?
-						&nativeMeshPrefix : nullptr);
+						&nativeMeshPrefix : nullptr, measureEmitter && stackTrace ? &stackTrace->light : nullptr);
+			if (measureEmitter) {
+				const Spectrum rgb = sampleResult.radiance[bsdf.GetLightID()] - beforeStack;
+				if (!rgb.Black() && !rgb.IsNaN() && !rgb.IsInf()) {
+					stackContributions.push_back({rgb, floorPath.fromGuide});
+					if (stackTrace && !mlDispersionSnapshotTaken && !sampleResult.isHoldout) {
+						for (const auto &[index, glass] : traceGlass) {
+							auto &step = stackTrace->steps[index];
+							step.glassChecked = true;
+							for (unsigned lane = 0; lane < step.laneCount; ++lane) {
+								auto &record = step.glass[lane];
+								const Vector direction(step.direction[0], step.direction[1], step.direction[2]);
+								const auto event = static_cast<BSDFEvent>(step.event);
+								float nc, nt, ntLambda, eta2, transport, delta;
+								Spectrum multiplier;
+								record.valid = glass.EvaluateMLHeroGlassDebugAtWaveLength(direction, event,
+									step.eventPdf, step.wavelengths[lane], &nc, &nt, &ntLambda, &record.fresnel,
+									&record.eta, &eta2, &transport, &delta, &multiplier,
+									nullptr, nullptr, nullptr, &record.tir, &record.laneProbability);
+								if (record.valid) {
+									record.eta2Applied = (event & TRANSMIT) ? eta2 : 1.f;
+									record.weightedBSDF = multiplier.c[0];
+								}
+							}
+						}
+						floorAudit->RecordTrace(*stackTrace, floorPath.fromGuide, rgb);
+					}
+					if (stackReplay && !forceStackPanes && !mlDispersionSnapshotTaken && !sampleResult.isHoldout &&
+							rgb.Y() >= floorAudit->replayThreshold)
+						floorAudit->RecordReplay(*stackReplay, floorReplayDirection, rgb);
+				}
+			}
+			if (auditEmitter) {
+				auto &stats = floorAudit->ThreadCounters();
+				const bool full = floorPath.count >= floorAudit->panes;
+				(full ? stats.full : stats.partial).fetch_add(1, std::memory_order_relaxed);
+				const float contribution = sampleRadianceY() - beforeEmitter;
+				if (full && contribution > 0.f && std::isfinite(contribution)) {
+					stats.valid.fetch_add(1, std::memory_order_relaxed);
+					if (floorPath.fromGuide)
+						stats.fullGuided.fetch_add(1, std::memory_order_relaxed);
+					else {
+						const float score = contribution * floorPath.mixtureOverBsdf;
+						if (score > 0.f && std::isfinite(score)) {
+							stats.trainable.fetch_add(1, std::memory_order_relaxed);
+							// Undo the mixture density for the BSDF-arm training observation only.
+							// The rendered contribution already uses the mixture density.
+							if (floorPathHasTrainingKey && floorAudit->floorOnly && floorAudit->frozenPath.empty())
+								cpuPathGuiding->Train(guidingKey, guidingDirection, score);
+						}
+					}
+				}
+				floorPath.active = false;
+			}
 		}
 
 		//----------------------------------------------------------------------
@@ -9661,6 +9895,62 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		const BSDF *smsMetalPrevious = smsMetalReceiver && pathInfo.depth.depth == 1u &&
 			cleanSMSIntersection && bsdf.GetMaterialType() == METAL2 ? &*smsMetalReceiver : nullptr;
 		// 15ta END retain the primary Matte receiver
+		const bool floorOnly = floorAudit && floorAudit->floorOnly;
+		const bool guideSurface = ((cpuPathGuiding && !guidingKey.receiver) ||
+				(floorAudit && !floorStarted)) &&
+			!sampleResult.lastPathVertex && !bsdf.IsVolume() && !bsdf.IsHoldout() &&
+			!bsdf.IsDelta() && !pathInfo.volume.HasCurrentVolume() &&
+			bsdf.GetPassThroughShadowTransparency().Black();
+		const bool matteGuideCandidate = guideSurface && MNEE15rbMeshFilmMatte(bsdf);
+		const bool glossyGuideCandidate = guideSurface && !guidingKey.receiver &&
+			bsdf.GetMaterialType() == GLOSSY2 && CpuGlossy2GuideActive() &&
+			!bsdf.IsShadowCatcher() && !bsdf.hitPoint.throughShadowTransparency &&
+			!bsdf.hitPoint.interiorVolume && !bsdf.hitPoint.exteriorVolume &&
+			MNEE15rbMeshFilmOpaque(bsdf.GetSceneObject().GetMaterial(), bsdf.hitPoint);
+		const auto &floorPoint = bsdf.hitPoint.p;
+		const bool measureFloor = measureStack && !sampleResult.lastPathVertex && !bsdf.IsVolume() &&
+			!bsdf.IsHoldout() && !pathInfo.volume.HasCurrentVolume() &&
+			MNEE15rbMeshFilmMatte(bsdf) && bsdf.GetSceneObject().GetName() == floorAudit->floorName;
+		const bool auditFloor = matteGuideCandidate && floorAudit && !floorStarted &&
+			floorPoint.x >= floorAudit->minX && floorPoint.x < floorAudit->maxX &&
+			floorPoint.y >= floorAudit->minY && floorPoint.y < floorAudit->maxY &&
+			bsdf.GetSceneObject().GetName() == floorAudit->floorName;
+		const bool guideThisBounce = (matteGuideCandidate || glossyGuideCandidate) && cpuPathGuiding && !guidingKey.receiver &&
+			(!floorOnly || auditFloor);
+		const cpupathguiding::Snapshot *proposal = nullptr;
+		if (guideThisBounce) {
+			guidingKey = {&bsdf.GetSceneObject(),
+				Floor2UInt(Max(0.f, sampleResult.filmX)) / 8u,
+				Floor2UInt(Max(0.f, sampleResult.filmY)) / 8u, bsdf.hitPoint.intoObject};
+			if (floorOnly)
+				guidingKey = floorAudit->FloorKey(floorPoint, bsdf.hitPoint.intoObject);
+			proposal = cpuPathGuiding->Read(guidingKey, glossyGuideCandidate);
+			if (auditFloor && proposal)
+				floorAudit->ThreadCounters().guideReady.fetch_add(1, std::memory_order_relaxed);
+			auto &stats = cpuPathGuiding->ThreadCounters();
+			stats.eligible.fetch_add(1, std::memory_order_relaxed);
+			if (glossyGuideCandidate)
+				stats.glossyEligible.fetch_add(1, std::memory_order_relaxed);
+			if (!proposal) {
+				stats.nativeFallbacks.fetch_add(1, std::memory_order_relaxed);
+				if (glossyGuideCandidate)
+					stats.glossyNativeFallbacks.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		if (auditFloor && !floorAudit->capturePath.empty() && cleanSurfaceIntersection &&
+				smsVertexBudget >= 2u * floorAudit->panes &&
+				((sampleResult.firstPathVertex && mlHeroPacketTransportValid15ev) || smsValidCameraThroughput)) {
+			const auto *throughput = sampleResult.firstPathVertex ? mlHeroLaneThroughput15ev : mlHeroContinuation15ev.tp;
+			const unsigned lanes = sampleResult.firstPathVertex ? mlHeroLaneCount15ev : mlHeroContinuation15ev.count;
+			AddSMS15rnFilmSample(device, scene, bsdf, pathInfo.volume, eyeRay.time,
+				sampler.GetSample(sampleOffset + 1u), sampler.GetSample(sampleOffset + 2u),
+				sampler.GetSample(sampleOffset + 3u), sampler.GetSample(sampleOffset + 4u),
+				sampler.GetSample(sampleOffset + 5u), throughput, lanes, sampleResult, nullptr,
+				true, false, receiverDepth, mlDispersionSnapshotTaken, smsVertexBudget,
+				false, false, smsVertexBudget, true, false, false, false, false, nullptr,
+				mlHeroSMSStartAttempts15tj, nullptr, false, false, false, floorAudit,
+				floorAudit->FloorKey(floorPoint, bsdf.hitPoint.intoObject));
+		}
 		const DirectLightResult directLightResult = DirectLightSampling(
 				device, scene,
 				eyeRay.time,
@@ -9674,7 +9964,8 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				mlHeroLaneThroughput15ev, mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev,
 				(sampleResult.firstPathVertex && bsdf.GetMaterialType() == MATTE &&
 					!bsdf.hitPoint.throughShadowTransparency) ? &eyeRay : nullptr,
-				mlDispersionSnapshotTaken, meshFilmReceiver, smsMetalPrevious, smsMetalReceiverPdf);
+				mlDispersionSnapshotTaken, meshFilmReceiver, smsMetalPrevious, smsMetalReceiverPdf,
+				proposal);
 		if (smsReflectionPrimary)
 			addSMSReflections(lightU0, lightU1);
 
@@ -9689,6 +9980,8 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		float cosSampledDir;
 		Spectrum bsdfSample;
 		float bsdfPdfW;
+		float guidingDensityCorrection = 1.f;
+		bool sampledGuide = false;
 // 15fg BEGIN
     mlHeroPathNativeSample15fg=false;
 // 15fg END
@@ -9711,9 +10004,62 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 			} else {
 				float bsdfU0, bsdfU1;
 				sampler.GetSample2D(sampleOffset + 6u, &bsdfU0, &bsdfU1);
-				bsdfSample = bsdf.Sample(&sampledDir,
-						bsdfU0, bsdfU1,
-						&bsdfPdfW, &cosSampledDir, &bsdfEvent);
+				sampledGuide = proposal && bsdfU0 < proposal->fraction;
+				if (sampledGuide) {
+					sampledDir = proposal->Sample(bsdfU0 / proposal->fraction, bsdfU1);
+					bsdfEvent = DIFFUSE | REFLECT;
+					bsdfPdfW = 0.f;
+					bsdfSample = bsdf.Evaluate(sampledDir, &bsdfEvent, &bsdfPdfW);
+					cosSampledDir = AbsDot(sampledDir, bsdf.hitPoint.shadeN);
+					if (!bsdfSample.Black()) {
+						const float mixturePdf = proposal->Pdf(sampledDir, bsdfPdfW);
+						guidingDensityCorrection = bsdfPdfW / mixturePdf;
+						bsdfPdfW = mixturePdf;
+						bsdfSample /= bsdfPdfW;
+					}
+					auto &stats = cpuPathGuiding->ThreadCounters();
+					stats.guided.fetch_add(1, std::memory_order_relaxed);
+					if (glossyGuideCandidate) {
+						stats.glossyGuided.fetch_add(1, std::memory_order_relaxed);
+						if (!bsdfSample.Black())
+							stats.glossyGuidedValid.fetch_add(1, std::memory_order_relaxed);
+					}
+				} else {
+					const float u = proposal ?
+						(bsdfU0 - proposal->fraction) / (1.f - proposal->fraction) : bsdfU0;
+					bsdfSample = bsdf.Sample(&sampledDir, u, bsdfU1, &bsdfPdfW, &cosSampledDir, &bsdfEvent);
+					if (proposal && !bsdfSample.Black()) {
+						if (glossyGuideCandidate) {
+							auto &stats = cpuPathGuiding->ThreadCounters();
+							// Compare Sample and Evaluate before applying the outer mixture.
+							const auto sampleIndex = stats.glossyNativeSamples.fetch_add(1, std::memory_order_relaxed);
+							if ((sampleIndex & 1023u) == 0u) {
+								BSDFEvent evalEvent = NONE;
+								float evalPdf = 0.f;
+								const Spectrum evaluated = bsdf.Evaluate(sampledDir, &evalEvent, &evalPdf);
+								const Spectrum sampled = bsdfSample * bsdfPdfW;
+								const Spectrum error = (sampled - evaluated).Abs();
+								stats.glossyNativeChecks.fetch_add(1, std::memory_order_relaxed);
+								if (evalEvent != bsdfEvent ||
+										fabsf(evalPdf - bsdfPdfW) > 1e-4f * Max(evalPdf, bsdfPdfW) ||
+										error.Max() > 1e-4f * Max(sampled.Max(), evaluated.Max()))
+									stats.glossyNativeMismatches.fetch_add(1, std::memory_order_relaxed);
+							}
+						}
+						const float mixturePdf = proposal->Pdf(sampledDir, bsdfPdfW);
+						guidingDensityCorrection = bsdfPdfW / mixturePdf;
+						bsdfSample *= guidingDensityCorrection;
+						bsdfPdfW = mixturePdf;
+					}
+				}
+				if (guideThisBounce && !bsdfSample.Black()) {
+					guidingDirection = sampledDir;
+					if (!floorOnly) {
+						trainGuiding = true;
+						trainGuidingGlossy2 = glossyGuideCandidate;
+						radianceBeforeGuiding = sampleRadianceY();
+					}
+				}
 				pathInfo.isPassThroughPath = false;
 // 15fg BEGIN
                 mlHeroPathNativeSample15fg=true;
@@ -9754,6 +10100,40 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				mlHeroPacketTransportValid15ev, mlDispersionSnapshotTaken, 1.f,
 				mlHeroLaneCount15ev, glassTpBefore15ev, mlHeroLaneThroughput15ev);
 			break;
+		}
+
+		const bool startsFloorPath = (auditFloor || measureFloor) && bsdfEvent == (DIFFUSE | REFLECT);
+		if (startsFloorPath) {
+			if (stackReplay)
+				floorReplayDirection = sampledDir;
+			if (stackTrace)
+				stackTrace->floor = stackTrace->size;
+			floorStarted = floorStarted || auditFloor;
+			floorPathHasTrainingKey = auditFloor && guideThisBounce;
+			floorPath.count = 0;
+			floorPath.insideMesh.reset();
+			floorPath.active = true;
+			floorPath.fromGuide = sampledGuide;
+			floorPath.mixtureOverBsdf = guidingDensityCorrection > 0.f ?
+				1.f / guidingDensityCorrection : 0.f;
+			floorAudit->ThreadCounters().floor.fetch_add(1, std::memory_order_relaxed);
+		} else if (floorPath.active) {
+			const auto mesh = eyeRayHit.meshIndex;
+			if (bsdf.GetMaterialType() == GLASS && bsdfEvent == (SPECULAR | TRANSMIT)) {
+				const unsigned previousCount = floorPath.count;
+				floorPath.Transmission(mesh, bsdf.hitPoint.intoObject);
+				if (floorPath.count != previousCount) {
+					auto &stats = floorAudit->ThreadCounters();
+					switch (floorPath.count) {
+						case 1u: stats.pass1.fetch_add(1, std::memory_order_relaxed); break;
+						case 8u: stats.pass8.fetch_add(1, std::memory_order_relaxed); break;
+						case 16u: stats.pass16.fetch_add(1, std::memory_order_relaxed); break;
+						case 24u: stats.pass24.fetch_add(1, std::memory_order_relaxed); break;
+					}
+				}
+			} else if (bsdf.GetMaterialType() != GLASS || bsdfEvent != (SPECULAR | REFLECT) ||
+					(floorPath.insideMesh && floorPath.insideMesh != mesh))
+				floorPath.active = false;
 		}
 
 		if (mlHeroEnabled)
@@ -10116,6 +10496,47 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		pathThroughput *= bsdfSample;
 		verify (!pathThroughput.IsNaN() && !pathThroughput.IsInf());
 
+		if (stackTrace && (startsFloorPath || bsdf.GetMaterialType() == GLASS)) {
+			auto &trace = *stackTrace;
+			if (trace.size == trace.steps.size())
+				trace.truncated = true;
+			else {
+				if (bsdf.GetMaterialType() == GLASS)
+					traceGlass.emplace_back(trace.size, bsdf);
+				auto &step = trace.steps[trace.size++];
+				step = {};
+				step.depth = pathInfo.depth.depth;
+				step.mesh = eyeRayHit.meshIndex;
+				step.event = bsdfEvent;
+				step.entering = bsdf.hitPoint.intoObject;
+				step.eventPdf = bsdfPdfW;
+				step.rr = rrProb;
+				step.cosine = AbsDot(bsdf.hitPoint.fixedDir, bsdf.hitPoint.shadeN);
+				if (startsFloorPath) {
+					step.mixPdf = bsdfPdfW;
+					step.rawBsdf = bsdfPdfW * guidingDensityCorrection;
+					step.guidePdf = proposal ? proposal->Pdf(sampledDir, 0.f) / proposal->fraction : 0.f;
+				}
+				step.position[0] = bsdf.hitPoint.p.x;
+				step.position[1] = bsdf.hitPoint.p.y;
+				step.position[2] = bsdf.hitPoint.p.z;
+				step.direction[0] = sampledDir.x;
+				step.direction[1] = sampledDir.y;
+				step.direction[2] = sampledDir.z;
+				for (unsigned i = 0; i < 3; ++i)
+					step.classic[i] = pathThroughput.c[i];
+				const auto &continuation = mlHeroContinuation15ev;
+				const bool useContinuation = continuation.active && continuation.valid;
+				step.laneCount = useContinuation ? continuation.count :
+					(mlHeroPacketTransportValid15ev ? mlHeroLaneCount15ev : 0u);
+				const auto *lane = useContinuation ? continuation.tp : mlHeroLaneThroughput15ev;
+				for (unsigned i = 0; i < step.laneCount; ++i) {
+					step.lane[i] = lane[i].c[0];
+					step.wavelengths[i] = GetMLHeroWaveLengthAt(i);
+				}
+			}
+		}
+
 		if (smsMetalPrimary && mlHeroPacketTransportValid15ev && rrProb == 1.f &&
 				mlHeroPathNativeSample15fg && bsdfEvent == (DIFFUSE | REFLECT) && bsdfPdfW > 0.f) {
 			smsMetalReceiver.emplace(bsdf);
@@ -10299,7 +10720,8 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		// first path vertex. Set or update sampleResult.irradiancePathThroughput
 		if (sampleResult.firstPathVertex) {
 			if (!(bsdf.GetEventTypes() & SPECULAR))
-				sampleResult.irradiancePathThroughput = INV_PI * AbsDot(bsdf.hitPoint.shadeN, sampledDir) / rrProb;
+				sampleResult.irradiancePathThroughput = INV_PI * AbsDot(bsdf.hitPoint.shadeN, sampledDir) *
+					guidingDensityCorrection / rrProb;
 			else
 				sampleResult.irradiancePathThroughput = Spectrum();
 		} else
@@ -10336,6 +10758,11 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		}
 	}
 
+	// Commit training only after this path has used its immutable proposal.
+	if (trainGuiding && !sampleResult.isHoldout)
+		cpuPathGuiding->Train(guidingKey, guidingDirection,
+			sampleRadianceY() - radianceBeforeGuiding, true, trainGuidingGlossy2);
+
 	MLHeroPathContinuationLog15ev("END", pathInfo.depth.depth, "EYE_PATH_COMPLETE",
         (BSDFEvent)0, 1.f, 0.f, Spectrum(), Spectrum());
 	 mlHeroContinuation15ev.active = false;
@@ -10357,6 +10784,21 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		sampleResult.albedo = Spectrum();
 	}
 
+	if (measureStack && floorAudit->InPeakROI(sampleResult.pixelX, sampleResult.pixelY)) {
+		float stackY = 0.f;
+		for (const auto &hit : stackContributions)
+			stackY += hit.rgb.Y();
+		floorAudit->RecordEyePeak(sampleResult.pixelX, sampleResult.pixelY, sampleRadianceY(), stackY);
+	}
+
+	if (!sampleResult.isHoldout && !stackContributions.empty()) {
+		if (mlDispersionSnapshotTaken)
+			floorAudit->transformedContributions.fetch_add(stackContributions.size(), std::memory_order_relaxed);
+		else
+			for (const auto &hit : stackContributions)
+				floorAudit->RecordContribution(sampleResult.pixelX, sampleResult.pixelY, hit.guided, hit.rgb);
+	}
+
 	if (photonGICache && (photonGICache->GetDebugType() == PhotonGIDebugType::PGIC_DEBUG_SHOWINDIRECTPATHMIX) &&
 			!photonGIShowIndirectPathMixUsed)
 		sampleResult.radiance[0] = Spectrum(1.f, 0.f, 0.f);
@@ -10375,8 +10817,27 @@ void PathTracer::RenderEyeSample(
 	ResetEyeSampleResults(sampleResults);
 	::SetMLHeroEnabled(mlHeroEnabled);
 	mlHeroRoughGlassFresnelImportance = mlHeroRoughGlassFresnelImportanceConfig;
+	mlHeroPathGlassFresnelTest = cpuPathGuidingFloorAudit && cpuPathGuidingFloorAudit->fresnelGlass;
 	const unsigned long long mlHeroPathSampleOrdinal15ev =
 		mlHeroPathEyeSamples15ev.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+
+	static thread_local u_int mlQuarterStep15ev = 0u;
+	static thread_local float mlQuarterGroupPhase15ev = 0.f;
+	static thread_local bool mlQuarterGroupValid15ev = false;
+	std::optional<cpupathguiding::StackReplayState> stackReplay;
+	if (const auto *audit = cpuPathGuidingFloorAudit.get(); audit && (audit->CaptureReplay() || audit->replayInput)) {
+		auto &randomSampler = static_cast<RandomSampler &>(sampler);
+		if (audit->replayInput && !audit->replayClaimed.exchange(true, std::memory_order_relaxed)) {
+			const auto &input = *audit->replayInput;
+			randomSampler.RestoreReplay(input.sampler);
+			mlQuarterStep15ev = input.quarterStep;
+			mlQuarterGroupPhase15ev = input.quarterPhase;
+			mlQuarterGroupValid15ev = input.quarterValid;
+		}
+		if (audit->CaptureReplay())
+			stackReplay = cpupathguiding::StackReplayState{randomSampler.SaveReplay(), mlQuarterStep15ev, mlQuarterGroupPhase15ev,
+				mlQuarterGroupValid15ev, mlHeroPathSampleOrdinal15ev};
+	}
 
 	EyePathInfo pathInfo;
 	Ray eyeRay;
@@ -10408,9 +10869,6 @@ void PathTracer::RenderEyeSample(
 		// Quarter Phase Cycling, kept independent of packet lane count exactly as
 		// in BIDIR. A thread-local four-sample group is sufficient here because
 		// each PATH render thread owns its sampler sequence.
-		static thread_local u_int mlQuarterStep15ev = 0u;
-		static thread_local float mlQuarterGroupPhase15ev = 0.f;
-		static thread_local bool mlQuarterGroupValid15ev = false;
 
 		float mlPacketU0 = mlSpectralU;
 		const bool mlQuarterActive15ev = mlHeroQuarterCycling &&
@@ -10473,8 +10931,9 @@ void PathTracer::RenderEyeSample(
 	if (mlHeroSMSFilm15rn && !hybridBackForwardEnable && !photonGICache)
 		isolated.emplace(sample.radiance.Size());
 	RenderEyePath(device, scene, sampler, pathInfo, eyeRay, Spectrum(1.f), sampleResults,
-		isolated ? &*isolated : nullptr);
+		isolated ? &*isolated : nullptr, stackReplay ? &*stackReplay : nullptr);
 	MLHeroFinish15fh(sample);
+	mlHeroPathGlassFresnelTest = false;
 	if (isolated) {
 		isolated->Publish(sample);
 		if (sample.isHoldout)
@@ -11019,6 +11478,50 @@ void PathTracer::ParseOptions(
     mlHeroHybridMISRawExperiment15px=cfg.Get(defaultProps.Get("path.mlhero.hybridmis.rawexperiment")).Get<bool>();
 	const auto engineType = cfg.Get(Property("renderengine.type")("PATHCPU")).Get<string>();
 	mlHeroRRCPUPath15fz = engineType == "PATHCPU";
+	const auto samplerType = cfg.Get(Property("sampler.type")("SOBOL")).Get<string>();
+	cpuPathGuidingConfigured = cfg.Get(defaultProps.Get("path.guiding.enable")).Get<bool>();
+	cpuPathGuidingRequested = cpuPathGuidingConfigured && mlHeroRRCPUPath15fz && samplerType != "METROPOLIS";
+	cpuPathGuidingGlossy2 = mlHeroRRCPUPath15fz &&
+		cfg.Get(defaultProps.Get("path.guiding.glossy2.enable")).Get<bool>();
+	const float glossyProbability = cfg.Get(defaultProps.Get("path.guiding.glossy2.probability")).Get<float>();
+	if (!std::isfinite(glossyProbability))
+		throw std::runtime_error("Glossy2 guide probability must be finite");
+	cpuPathGuidingGlossy2Probability = std::clamp(glossyProbability, 0.f, 1.f);
+	cpuPathGuidingFloorAudit.reset();
+	const auto floorName = cfg.Get(defaultProps.Get("path.guiding.diagnostic.floor")).Get<string>();
+	if (mlHeroRRCPUPath15fz && !floorName.empty()) {
+		const auto lightName = cfg.Get(defaultProps.Get("path.guiding.diagnostic.emitter")).Get<string>();
+		const auto bounds = cfg.Get(defaultProps.Get("path.guiding.diagnostic.bounds"));
+		const auto panes = cfg.Get(defaultProps.Get("path.guiding.diagnostic.panes")).Get<unsigned>();
+		const bool floorOnly = cfg.Get(defaultProps.Get("path.guiding.diagnostic.flooronly")).Get<bool>();
+		const auto capturePath = cfg.Get(defaultProps.Get("path.guiding.diagnostic.smscapture")).Get<string>();
+		const auto frozenPath = cfg.Get(defaultProps.Get("path.guiding.diagnostic.smsfrozen")).Get<string>();
+		const auto contributionsPath = cfg.Get(defaultProps.Get("path.guiding.diagnostic.contributions")).Get<string>();
+		const auto tracePixel = cfg.Get(defaultProps.Get("path.guiding.diagnostic.tracepixel"));
+		const auto replayThreshold = cfg.Get(defaultProps.Get("path.guiding.diagnostic.replaythreshold")).Get<float>();
+		const auto replayText = cfg.Get(defaultProps.Get("path.guiding.diagnostic.replaysample")).Get<string>();
+		const auto peaks = cfg.Get(defaultProps.Get("path.guiding.diagnostic.peaksroi"));
+		if ((replayThreshold >= 0.f || !replayText.empty()) &&
+				(samplerType != "RANDOM" || frozenPath.empty() || contributionsPath.empty() ||
+					!floorOnly || !cpuPathGuidingRequested))
+			throw std::runtime_error("Stack replay requires RANDOM CPU PATH, a frozen guide and a contribution log");
+		if ((!capturePath.empty() && (!frozenPath.empty() || cpuPathGuidingRequested)) ||
+				(!frozenPath.empty() && (!floorOnly || !cpuPathGuidingRequested)) ||
+				((!capturePath.empty() || !frozenPath.empty()) &&
+					(!mlHeroEnabled || cfg.Get(defaultProps.Get("path.mlhero.sms.mis.enable")).Get<bool>() ||
+					cfg.Get(defaultProps.Get("path.mlhero.sms.film.enable")).Get<bool>() ||
+					cfg.Get(defaultProps.Get("path.mlhero.mnee.eye.enable")).Get<bool>())))
+			throw std::runtime_error("SMS floor pretraining requires separate capture and render sessions with SMS film and MNEE disabled");
+		const float minX = bounds.Get<float>(0), maxX = bounds.Get<float>(1);
+		const float minY = bounds.Get<float>(2), maxY = bounds.Get<float>(3);
+		if (lightName.empty() || !(minX < maxX && minY < maxY) || !panes ||
+				panes > cpupathguiding::maxDiagnosticPanes)
+			throw std::runtime_error("Invalid CPU path guiding floor diagnostic configuration");
+		cpuPathGuidingFloorAudit.reset(new cpupathguiding::FloorAudit{
+			floorName, lightName, minX, maxX, minY, maxY, panes, floorOnly, capturePath, frozenPath, contributionsPath, tracePixel.Get<int>(0), tracePixel.Get<int>(1),
+			replayThreshold, replayText, {peaks.Get<unsigned>(0), peaks.Get<unsigned>(1),
+				peaks.Get<unsigned>(2), peaks.Get<unsigned>(3)}});
+	}
 	// 15sw BEGIN support the CPU realtime eye integrator
 	const bool cpuCaustics = mlHeroRRCPUPath15fz || engineType == "RTPATHCPU";
 	// 15sw END support the CPU realtime eye integrator
@@ -11183,6 +11686,21 @@ PropertiesUPtr PathTracer::ToProperties(const Properties &cfg) {
 			// 15ri END serializable SMS probe setting
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.film.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.mis.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.glossy2.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.glossy2.probability")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.flooronly")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.smsfrozen")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.contributions")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.tracepixel")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.peaksroi")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.replaysample")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.replaythreshold")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.smscapture")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.panes")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.bounds")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.emitter")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.floor")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.guiding.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.glossyglasseye.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.spherefacefallback.enable")) <<
@@ -11233,6 +11751,21 @@ PropertiesUPtr PathTracer::GetDefaultProps() {
 			// 15ri END default SMS probe setting
 			Property("path.mlhero.sms.film.enable")(false) <<
 			Property("path.mlhero.sms.mis.enable")(false) <<
+			Property("path.guiding.enable")(false) <<
+			Property("path.guiding.glossy2.enable")(false) <<
+			Property("path.guiding.glossy2.probability")(cpupathguiding::defaultGuideFraction) <<
+			Property("path.guiding.diagnostic.flooronly")(false) <<
+			Property("path.guiding.diagnostic.smsfrozen")("") <<
+			Property("path.guiding.diagnostic.contributions")("") <<
+			Property("path.guiding.diagnostic.tracepixel")(-1)(-1) <<
+			Property("path.guiding.diagnostic.peaksroi")(0u)(0u)(0u)(0u) <<
+			Property("path.guiding.diagnostic.replaysample")("") <<
+			Property("path.guiding.diagnostic.replaythreshold")(-1.f) <<
+			Property("path.guiding.diagnostic.smscapture")("") <<
+			Property("path.guiding.diagnostic.panes")(24u) <<
+			Property("path.guiding.diagnostic.bounds")(0.f)(0.f)(0.f)(0.f) <<
+			Property("path.guiding.diagnostic.emitter")("") <<
+			Property("path.guiding.diagnostic.floor")("") <<
 			Property("path.mlhero.sms.guiding.enable")(false) <<
 			Property("path.mlhero.sms.glossyglasseye.enable")(false) <<
 			Property("path.mlhero.sms.spherefacefallback.enable")(false) <<

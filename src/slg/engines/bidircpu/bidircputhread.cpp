@@ -85,6 +85,7 @@ extern slg::mlhero15ki::Comparison MLHeroCompareRoughGlass15ki(const slg::HitPoi
 #include "slg/engines/mlhero_diagnostics15fh.h"
 #include "../mlherolog.h"
 #include "slg/lights/trianglelight.h"
+#include "slg/lights/spherelight.h"
 // 15fh END
 
 #include <mutex>
@@ -13171,8 +13172,24 @@ void BiDirCPURenderThread::DirectLightSampling(const float time,
 						const float weightLight = MIS(bsdfPdfW / directLightSamplingPdfW);
 						const float cameraHistory15ey =
                             misVmWeightFactor + eyeVertex.dVCM + eyeVertex.dVC * MIS(bsdfRevPdfW);
-                        const float weightCamera = MLHeroDLSCameraWeight15ey(
-                            emissionPdfW, cosThetaToLight, directPdfW, cosThetaAtLight, cameraHistory15ey);
+                        const bool sphereLight = light->GetType() == TYPE_SPHERE ||
+                            light->GetType() == TYPE_MAPSPHERE;
+                        double sphereCameraRatio = 0.;
+                        if (sphereLight) {
+                            // The emitter cosine cancels analytically, including at the limb.
+                            const auto &sphere = static_cast<const SphereLight &>(*light);
+                            const float emissionPickPdf = scene.GetLightSources().GetEmitLightStrategy().SampleLightPdf(
+                                *light, eyeVertex.bsdf.hitPoint.p, landingNormal, eyeVertex.bsdf.IsVolume());
+                            sphereCameraRatio = sphere.EmissionPdfWOverCosine() * cosThetaToLight *
+                                emissionPickPdf / (static_cast<double>(directPdfW) * lightPickPdf);
+                        }
+                        const auto CameraWeight = [&](const float history) {
+                            if (sphereLight)
+                                return history > 0.f ? static_cast<float>(sphereCameraRatio * sphereCameraRatio * history) : 0.f;
+                            return MLHeroDLSCameraWeight15ey(emissionPdfW, cosThetaToLight, directPdfW,
+                                cosThetaAtLight, history);
+                        };
+                        const float weightCamera = CameraWeight(cameraHistory15ey);
 						// Disable MIS if we have gone trough a shadow transparent object
 						const float misWeight = shadowBsdf.hitPoint.throughShadowTransparency ?
 							1.f : (1.f / (weightLight + 1.f + weightCamera));
@@ -13181,8 +13198,7 @@ void BiDirCPURenderThread::DirectLightSampling(const float time,
                         if(mlHeroState15fh.enabled) {
                             const double rawSupportedForward15fn=(light->IsEnvironmental() || light->IsIntersectable()) ? rawForwardPdf15fl : 0.;
                             const float rawCameraHistory15fn=misVmWeightFactor+eyeVertex.dVCM+eyeVertex.dVC*MIS(rawReversePdf15fl);
-                            const float rawCameraTerm15fn=MLHeroDLSCameraWeight15ey(emissionPdfW,cosThetaToLight,
-                                directPdfW,cosThetaAtLight,rawCameraHistory15fn);
+                            const float rawCameraTerm15fn=CameraWeight(rawCameraHistory15fn);
                             const double candidate15fn=1./(1.+MLHeroSquare15fn(rawSupportedForward15fn/directLightSamplingPdfW)+rawCameraTerm15fn);
                             MLHeroCandidate15fn(2u,eyeVertex.depth,0u,eyeVertex.bsdf.GetMaterialType(),misWeight,candidate15fn,
                                 rawSupportedForward15fn,rawReversePdf15fl,
@@ -14700,6 +14716,21 @@ bool BiDirCPURenderThread::TraceLightPath(const float time,
 				// ML HERO phase 15j: trace scalar purity after the connection factor.
 				MLHeroLogLightScalarTrace(lightVertex, "after-connection");
 		
+                if (lightVertex.depth == 1 &&
+                        (light->GetType() == TYPE_SPHERE || light->GetType() == TYPE_MAPSPHERE)) {
+                    // NEE draws a point conditionally on the first receiver, while
+                    // Emit draws from the full sphere area. Use the actual NEE area
+                    // density for the reciprocal MIS term on the light subpath.
+                    const auto &sphere = static_cast<const SphereLight &>(*light);
+                    const auto &receiver = lightVertex.bsdf;
+                    const Normal n = receiver.hitPoint.intoObject ? receiver.hitPoint.shadeN : -receiver.hitPoint.shadeN;
+                    const float directPickPdf = scene.GetLightSources().GetIlluminateLightStrategy().SampleLightPdf(
+                        *light, receiver.hitPoint.p, n, receiver.IsVolume());
+                    const double d = nextEventRayHit.t;
+                    const double areaPdf = sphere.DirectPdfW(receiver.hitPoint.p) * cosThetaAtLight / (d * d);
+                    const double ratio = areaPdf * directPickPdf / lightEmitPdfW;
+                    lightVertex.dVCM = static_cast<float>(ratio * ratio);
+                }
                 if(lightVertex.mlHeroPathFactors15kq.selected)MLHeroPathArrival15kq(lightVertex);
                 const bool auditGeometry15km=engine->GetType()==slg::BIDIRCPU && MLHeroCurrentDiagnosticsEnabled15cq();
                 const slg::mlhero15km::State beforeGeometry15km=auditGeometry15km?

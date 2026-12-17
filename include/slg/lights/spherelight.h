@@ -51,10 +51,23 @@ public:
 
 	virtual luxrays::PropertiesUPtr ToProperties(const ImageMapCache &imgMapCache, const bool useRealFileName) const;
 
+	struct DirectSample {
+		luxrays::Point point;
+		luxrays::Vector normal;
+		float distance, cosine;
+		double pdfA;
+	};
+
+	luxrays::Spectrum IlluminateWithEndpoint(const BSDF &bsdf,
+		float time, float u0, float u1, luxrays::Ray &shadowRay, float &directPdfW,
+		DirectSample *sample, float *emissionPdfW = nullptr, float *cosThetaAtLight = nullptr) const;
+
+	double DirectPdfW(const luxrays::Point &receiver) const;
+	double EmissionPdfWOverCosine() const;
+
 	float radius;
 
 protected:
-	bool SphereIntersect(const luxrays::Ray &ray, float &hitT) const;
 
 	float radiusSquared, invArea;
 };

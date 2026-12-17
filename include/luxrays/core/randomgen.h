@@ -57,14 +57,34 @@ public:
 		delete[] buf;
 	}
 
-	unsigned long uintValue() {
-		// Repopulate buffer if necessary
-		if (bufid == RAN_BUFFER_AMOUNT) {
-			for (int i = 0; i < RAN_BUFFER_AMOUNT; ++i)
-				buf[i] = nobuf_generateUInt();
-			bufid = 0;
-		}
+	struct ReplayState {
+		unsigned long z1, z2, z3, z4;
+		int cursor;
+	};
 
+	ReplayState SaveReplay() const {
+		if (bufid == RAN_BUFFER_AMOUNT)
+			return {z1, z2, z3, z4, 0};
+		auto state = bufferStart;
+		state.cursor = bufid;
+		return state;
+	}
+
+	void RestoreReplay(const ReplayState &state) {
+		z1 = state.z1;
+		z2 = state.z2;
+		z3 = state.z3;
+		z4 = state.z4;
+		bufid = RAN_BUFFER_AMOUNT;
+		if (state.cursor > 0) {
+			Refill();
+			bufid = state.cursor;
+		}
+	}
+
+	unsigned long uintValue() {
+		if (bufid == RAN_BUFFER_AMOUNT)
+			Refill();
 		return buf[bufid++];
 	}
 
@@ -79,6 +99,13 @@ public:
 	}
 
 private:
+	void Refill() {
+		bufferStart = {z1, z2, z3, z4, 0};
+		for (int i = 0; i < RAN_BUFFER_AMOUNT; ++i)
+			buf[i] = nobuf_generateUInt();
+		bufid = 0;
+	}
+
 	unsigned long LCG(const unsigned long n) {
 		return 69069UL * n; // The result is clamped to 32 bits (long)
 	}
@@ -122,6 +149,7 @@ private:
 	}
 
 	unsigned long z1, z2, z3, z4;
+	ReplayState bufferStart;
 	unsigned long *buf;
 	int bufid;
 };
