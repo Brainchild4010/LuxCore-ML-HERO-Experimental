@@ -15,6 +15,7 @@
 #include <optional>
 #include <thread>
 #include <string>
+#include <vector>
 
 #include "luxrays/core/color/color.h"
 #include "luxrays/core/geometry/frame.h"
@@ -135,6 +136,11 @@ struct StackPathTrace {
 	StackLightTrace light;
 };
 
+struct PaneId {
+	unsigned mesh, component;
+	bool operator==(const PaneId &) const = default;
+};
+
 struct FloorAudit {
 	const std::string floorName, lightName;
 	const float minX, maxX, minY, maxY;
@@ -145,6 +151,14 @@ struct FloorAudit {
 	const float replayThreshold;
 	const std::string replayText;
 	const std::array<unsigned, 4> peakROI;
+
+	// Indexed by scene object and triangle. Unmapped objects retain mesh identity.
+	std::vector<std::vector<unsigned>> paneComponents;
+	PaneId PaneAt(const unsigned mesh, const unsigned triangle) const {
+		if (mesh < paneComponents.size() && triangle < paneComponents[mesh].size())
+			return {mesh, paneComponents[mesh][triangle]};
+		return {mesh, 0u};
+	}
 
 	struct EyePeak {
 		unsigned x = 0, y = 0;
@@ -346,7 +360,6 @@ struct FloorAudit {
 	mutable std::ofstream capture;
 	mutable std::mutex captureMutex;
 	unsigned long long preloaded = 0;
-	bool fresnelGlass = false;
 
 	struct alignas(64) Counters {
 		std::atomic<unsigned long long> floor{0}, partial{0}, full{0}, valid{0}, trainable{0},
@@ -372,26 +385,26 @@ struct FloorAudit {
 };
 
 struct FloorPath {
-	std::array<unsigned, maxDiagnosticPanes> completedMeshes;
+	std::array<PaneId, maxDiagnosticPanes> completedPanes;
 	unsigned count = 0;
-	std::optional<unsigned> insideMesh;
+	std::optional<PaneId> insidePane;
 	bool active = false;
 	bool fromGuide = false;
 	float mixtureOverBsdf = 1.f;
 
-	void Transmission(const unsigned mesh, const bool entering) {
+	void Transmission(const PaneId pane, const bool entering) {
 		if (entering) {
-			if (insideMesh) {
+			if (insidePane) {
 				active = false;
 				return;
 			}
-			insideMesh = mesh;
-		} else if (insideMesh == mesh) {
-			insideMesh.reset();
-			const auto end = completedMeshes.begin() + count;
-			if (std::find(completedMeshes.begin(), end, mesh) == end) {
-				if (count < completedMeshes.size())
-					completedMeshes[count++] = mesh;
+			insidePane = pane;
+		} else if (insidePane == pane) {
+			insidePane.reset();
+			const auto end = completedPanes.begin() + count;
+			if (std::find(completedPanes.begin(), end, pane) == end) {
+				if (count < completedPanes.size())
+					completedPanes[count++] = pane;
 				else
 					active = false;
 			}
@@ -440,7 +453,7 @@ public:
 		const auto hash = Hash(key);
 		auto &entry = cache.cells[hash % cache.cells.size()];
 		if (!entry.uses || !(entry.key == key)) {
-			auto &cell = cells[hash % cells.size()];
+			auto &cell = cells[CellIndex(key)];
 			std::lock_guard lock(cell.mutex);
 			entry.key = key;
 			entry.snapshot.reset();
@@ -457,6 +470,7 @@ public:
 		std::ifstream input(audit.CaptureReplay() ? audit.ArchivedGuide() : audit.frozenPath);
 		if (!input)
 			throw std::runtime_error("Unable to open frozen SMS floor guide");
+		frozenFloor = true;
 		unsigned long long loaded = 0;
 		Key key{&audit};
 		luxrays::Vector direction;
@@ -477,7 +491,7 @@ public:
 			const bool countAsTraining = true, const bool glossy2 = false) {
 		if (!(estimate > 0.f) || !std::isfinite(estimate))
 			return;
-		auto &cell = cells[Hash(key) % cells.size()];
+		auto &cell = cells[CellIndex(key)];
 		std::lock_guard lock(cell.mutex);
 		if (!(cell.key == key)) {
 			cell.key = key;
@@ -510,10 +524,23 @@ private:
 		Key key;
 		Reservoir samples;
 	};
-	mutable std::array<Cell, 1024> cells;
+	static constexpr unsigned cellCapacity = 1024;
+	static_assert(cellCapacity >= 2u * floorCellsPerAxis * floorCellsPerAxis);
+	mutable std::array<Cell, cellCapacity> cells;
 	mutable std::array<Counters, 32> counters;
 	inline static std::atomic<unsigned> nextId{1}, nextThread{0};
 	const unsigned id = nextId.fetch_add(1, std::memory_order_relaxed);
+
+	bool frozenFloor = false;
+
+	std::size_t CellIndex(const Key &key) const {
+		// A frozen field contains one receiver on a fixed grid. Give each
+		// cell and each side its own slot so loading cannot evict a neighbor.
+		if (frozenFloor)
+			return (static_cast<unsigned>(key.front) * floorCellsPerAxis + key.tileY)
+				* floorCellsPerAxis + key.tileX;
+		return Hash(key) % cells.size();
+	}
 
 	static std::size_t Hash(const Key &key) {
 		return std::hash<const void *>{}(key.receiver) ^

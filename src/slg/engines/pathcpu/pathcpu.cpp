@@ -156,6 +156,7 @@ void PathCPURenderEngine::StartLockLess() {
 
 	pathTracer.SetPhotonGICache(photonGICache);
 	pathTracer.ResetCpuPathGuiding();
+    pathTracer.PrepareAnalyticSphereLights(renderConfig.GetScene());
 	const auto &lights = renderConfig.GetScene().GetLightSources();
 	const bool sphereSMS = pathTracer.mlHeroSMSCombined15rq && !pathTracer.hybridBackForwardEnable &&
 		!photonGICache && (lights.GetLightTypeCount(TYPE_SPHERE) || lights.GetLightTypeCount(TYPE_MAPSPHERE));
@@ -216,6 +217,7 @@ void PathCPURenderEngine::EndSceneEditLockLess(const EditActionList &editActions
 
 	pathTracer.PrepareSMSGlassSide15th(renderConfig.GetScene());
 	pathTracer.ResetCpuPathGuiding();
+    pathTracer.PrepareAnalyticSphereLights(renderConfig.GetScene());
 	CPURenderEngine::EndSceneEditLockLess(editActions);
 }
 

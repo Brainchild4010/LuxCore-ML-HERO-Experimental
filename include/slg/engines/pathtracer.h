@@ -47,6 +47,7 @@ namespace ocl {
 namespace cpupathguiding { struct Snapshot; struct FloorAudit; struct StackLightTrace; struct StackReplayState; class Field; }
 
 class PathTracer;
+class SphereLight;
 class VarianceClamping;
 struct MNEE15rbNativeMeshPrefix;
 struct SMS15scEnvironmentMis;
@@ -174,6 +175,7 @@ public:
 // 15fg END
 	// 15rb BEGIN passive MNEE foundation diagnostic
 	void PrepareSMSGlassSide15th(SceneConstRef scene);
+    void PrepareAnalyticSphereLights(SceneConstRef scene);
 	void ResetMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) const;
 	void LogMNEEDiagnostic15rb(FilmConstRef film, SceneConstRef scene) const;
 	// 15rb END
@@ -201,6 +203,8 @@ public:
 	// ML HERO global spectral mode
 	bool mlHeroEnabled;
 	bool mlHeroRoughGlassFresnelImportanceConfig;
+	bool mlHeroGlassFresnelImportanceRequested = false;
+	bool mlHeroGlassFresnelImportanceActive = false;
 	// 1 = uniform GOLDSTAND, 2 = Sampling 2.0 O1
 	int mlHeroSamplingMode;
 	// Number of HERO wavelengths evaluated per path
@@ -257,6 +261,13 @@ public:
 	bool forceBlackBackground, hybridBackForwardEnable;
 
 private:
+    std::vector<const SphereLight *> analyticSphereLights;
+
+    void AddAnalyticSphereHits(luxrays::IntersectionDevice *device, SceneConstRef scene,
+            const EyePathInfo &pathInfo, const luxrays::Ray &originalRay, const luxrays::Ray &tracedRay,
+            const luxrays::Point &receiver, float passThrough, const luxrays::Spectrum &pathThroughput,
+            const luxrays::Spectrum *laneThroughput, u_int laneCount, bool packetValid,
+            SampleResult &sample) const;
 	void GenerateEyeRay(CameraConstRef camera, FilmConstRef film,
 			luxrays::Ray &eyeRay, PathVolumeInfo &volInfo,
 			Sampler& sampler,

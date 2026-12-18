@@ -4061,7 +4061,8 @@ static std::atomic<unsigned long long> smsStartAttempts15tj;
 // 15tj END
 // 15ti END
 
-static void CollectSMSGlassSideBoxes15th(SceneConstRef scene, std::vector<sms15th::Box> &boxes) {
+static void CollectSMSGlassSideBoxes15th(SceneConstRef scene, std::vector<sms15th::Box> *boxes,
+        std::vector<std::vector<unsigned>> *paneComponents) {
     const auto &objects = scene.GetObjects();
     for (unsigned index = 0; index < objects.GetSize(); ++index) {
         const auto &object = objects.GetSceneObject(index);
@@ -4111,6 +4112,15 @@ static void CollectSMSGlassSideBoxes15th(SceneConstRef scene, std::vector<sms15t
             parent[root(v[2])] = first;
         }
 
+        if (paneComponents) {
+            auto &objectComponents = (*paneComponents)[index];
+            objectComponents.resize(triangleCount);
+            for (unsigned i = 0; i < triangleCount; ++i)
+                objectComponents[i] = root(triangles[i].v[0]);
+        }
+        if (!boxes)
+            continue;
+
         struct Component {
             sms15th::Box box;
             unsigned planes = 0u;
@@ -4142,7 +4152,7 @@ static void CollectSMSGlassSideBoxes15th(SceneConstRef scene, std::vector<sms15t
         }
         for (const auto &entry : components)
             if (entry.second.planes == entry.second.box.planes.size())
-                boxes.push_back(entry.second.box);
+                boxes->push_back(entry.second.box);
         // 15tk END
     }
 }
@@ -5047,13 +5057,13 @@ static void AddSMS15rnFilmSample(IntersectionDevice *device, SceneConstRef scene
 		if (capture) {
 			if (vertices.size() != 2u * capture->panes)
 				return;
-			std::array<unsigned, cpupathguiding::maxDiagnosticPanes> meshes;
-			for (unsigned i = 0; i < capture->panes; ++i) {
-				const auto end = meshes.begin() + i;
-				if (std::find(meshes.begin(), end, vertices[2 * i].meshIndex) != end)
-					return;
-				*end = vertices[2 * i].meshIndex;
-			}
+			cpupathguiding::FloorPath path;
+			path.active = true;
+			for (const auto &vertex : vertices)
+				path.Transmission(capture->PaneAt(vertex.meshIndex, vertex.triangleIndex),
+					vertex.materialHitPoint.intoObject);
+			if (!path.active || path.insidePane || path.count != capture->panes)
+				return;
 			capture->ThreadCounters().smsFullSolved.fetch_add(1, std::memory_order_relaxed);
 		}
 		// 15st END compare an unperturbed start with an independent disk sample after Newton failure
@@ -6314,15 +6324,98 @@ static void RecordMNEE15rbEstimatorAudit(const mnee15rb::ActiveResult &result,
 void PathTracer::PrepareSMSGlassSide15th(SceneConstRef scene) {
     smsGlassSideBoxes15th.clear();
     const auto &lights = scene.GetLightSources();
-    if (mlHeroSMSCombined15rq && !mlHeroMNEEEye15rb && !hybridBackForwardEnable && !scene.HasDefaultWorldVolume() &&
-            (lights.GetLightTypeCount(slg::TYPE_TRIANGLE) ||
-                lights.GetLightTypeCount(TYPE_SPHERE) || lights.GetLightTypeCount(TYPE_MAPSPHERE)))
-        CollectSMSGlassSideBoxes15th(scene, smsGlassSideBoxes15th);
+    const bool prepareBoxes = mlHeroSMSCombined15rq && !mlHeroMNEEEye15rb && !hybridBackForwardEnable &&
+        !scene.HasDefaultWorldVolume() &&
+        (lights.GetLightTypeCount(slg::TYPE_TRIANGLE) || lights.GetLightTypeCount(TYPE_SPHERE) ||
+            lights.GetLightTypeCount(TYPE_MAPSPHERE));
+    auto *paneComponents = cpuPathGuidingFloorAudit ? &cpuPathGuidingFloorAudit->paneComponents : nullptr;
+    if (paneComponents)
+        paneComponents->assign(scene.GetObjects().GetSize(), {});
+    if (prepareBoxes || paneComponents)
+        CollectSMSGlassSideBoxes15th(scene, prepareBoxes ? &smsGlassSideBoxes15th : nullptr, paneComponents);
     // 15to: only scenes with a certified stack use the specialized sphere proposal.
     smsParallelStack15to = mlHeroSMSParallelTT15to ?
         PrepareSMSParallelStack15to(scene, smsGlassSideBoxes15th) : sms15to::Stack{};
 }
 // 15th END
+
+static const SphereLight *PathMISSphere(LightSourceConstRef light) {
+    if (light.GetType() != TYPE_SPHERE && light.GetType() != TYPE_MAPSPHERE)
+        return nullptr;
+    const auto &sphere = static_cast<const SphereLight &>(light);
+    return sphere.HasPathMIS() ? &sphere : nullptr;
+}
+
+static bool SupportsSphereMIS(const BSDF &bsdf, const bool heroEnabled, const bool manifoldActive) {
+    // SMS has additional glossy proposals. Both manifold techniques also own
+    // indirect chains that end in glass. Keep their support disjoint for now.
+    if (manifoldActive)
+        return heroEnabled && bsdf.GetMaterialType() == MATTE;
+    // The legacy RGB Schlick sampler can report D(h) for a different generated
+    // half-vector density. Use the existing HERO corrections where validated.
+    switch (bsdf.GetMaterialType()) {
+        case MATTE:
+        case MATTETRANSLUCENT:
+            return true;
+        case GLOSSY2:
+        case METAL2:
+        case ROUGHGLASS:
+            return heroEnabled;
+        default:
+            return false;
+    }
+}
+
+void PathTracer::PrepareAnalyticSphereLights(SceneConstRef scene) {
+    analyticSphereLights.clear();
+    const auto &lights = scene.GetLightSources();
+    if (lights.GetLightTypeCount(TYPE_SPHERE) + lights.GetLightTypeCount(TYPE_MAPSPHERE) == 0u)
+        return;
+    for (size_t i = 0; i < lights.GetSize(); ++i) {
+        if (const auto *sphere = PathMISSphere(lights.GetLightSource(i)))
+            analyticSphereLights.push_back(sphere);
+    }
+    if (analyticSphereLights.empty())
+        return;
+
+    const char *inactiveReason = nullptr;
+    const bool manifoldActive = mlHeroMNEEEye15rb || mlHeroSMSCombined15rq || mlHeroSMSReflection15td;
+    if (hybridBackForwardEnable || photonGICache || cpuPathGuiding || mlHeroSMSFilm15rn ||
+            (manifoldActive && !mlHeroEnabled))
+        inactiveReason = "integrator options";
+    else if (lights.GetIlluminateLightStrategy().GetType() == TYPE_DLS_CACHE)
+        inactiveReason = "direct light cache";
+    else if (scene.HasDefaultWorldVolume())
+        inactiveReason = "world volume";
+    else {
+        for (u_int i = 0; i < scene.GetMaterials().GetSize(); ++i) {
+            const auto &material = scene.GetMaterials().GetMaterial(i);
+            const auto type = material.GetType();
+            if (type == CLEAR_VOL || type == HOMOGENEOUS_VOL || type == HETEROGENEOUS_VOL ||
+                    material.GetInteriorVolume() || material.GetExteriorVolume() ||
+                    !material.GetPassThroughShadowTransparency().Black() || material.IsShadowCatcher() || material.IsHoldout()) {
+                inactiveReason = "surface volumes, shadow transparency, shadow catcher or holdout";
+                break;
+            }
+            if (material.GetFrontTransparencyTexture() != material.GetBackTransparencyTexture()) {
+                inactiveReason = "asymmetric surface transparency";
+                break;
+            }
+        }
+    }
+
+    if (inactiveReason) {
+        SLG_LOG("CPU PATH sphere MIS disabled (" << inactiveReason << ")");
+        analyticSphereLights.clear();
+    } else {
+        SLG_LOG("CPU PATH sphere MIS active, lights=" << analyticSphereLights.size() <<
+            (manifoldActive ? " support=direct Matte and camera specular chains" :
+                (mlHeroEnabled ? " supported continuous BSDFs=Matte, MatteTranslucent, Glossy2, Metal2, RoughGlass" :
+                    " supported continuous BSDFs=Matte, MatteTranslucent")));
+        for (const auto *sphere : analyticSphereLights)
+            SLG_LOG("CPU PATH sphere MIS light=" << sphere->GetName());
+    }
+}
 
 bool PathTracer::CpuGlossy2GuideActive() const {
 	return cpuPathGuiding && cpuPathGuidingGlossy2 && cpuPathGuidingGlossy2Probability > 0.f &&
@@ -6335,10 +6428,19 @@ void PathTracer::ResetCpuPathGuiding() {
 	cpuPathGuiding = cpuPathGuidingRequested && independentPathSampling ? std::make_unique<cpupathguiding::Field>(
 		cpuPathGuidingFloorAudit && cpuPathGuidingFloorAudit->floorOnly,
 		std::min(cpuPathGuidingGlossy2Probability, cpupathguiding::maxGlossyGuideFraction)) : nullptr;
+	const bool capture = cpuPathGuidingFloorAudit && !cpuPathGuidingFloorAudit->capturePath.empty();
+	const bool diagnosticFresnel = cpuPathGuidingFloorAudit &&
+		!cpuPathGuidingFloorAudit->contributionsPath.empty() && PathGlassFresnelTestRequested();
+	mlHeroGlassFresnelImportanceActive = mlHeroEnabled && mlHeroRRCPUPath15fz &&
+		independentPathSampling && !capture && (mlHeroGlassFresnelImportanceRequested || diagnosticFresnel);
+	SLG_LOG("CPU_PATH_IDEAL_GLASS_FRESNEL requested=" << mlHeroGlassFresnelImportanceRequested <<
+		" diagnosticOverride=" << diagnosticFresnel << " active=" << mlHeroGlassFresnelImportanceActive <<
+		" status=" << (mlHeroGlassFresnelImportanceActive ? "active" :
+			!(mlHeroGlassFresnelImportanceRequested || diagnosticFresnel) ? "off" :
+			!mlHeroRRCPUPath15fz || !mlHeroEnabled ? "requires_hero_cpu_path" :
+			!independentPathSampling ? "incompatible_integrator_options" : "sms_pretraining"));
 	if (cpuPathGuidingFloorAudit) {
 		auto &audit = *cpuPathGuidingFloorAudit;
-		audit.fresnelGlass = mlHeroEnabled && independentPathSampling &&
-			!audit.contributionsPath.empty() && audit.capturePath.empty() && PathGlassFresnelTestRequested();
 		if (!audit.capturePath.empty())
 			audit.OpenCapture();
 		audit.SetupReplay();
@@ -6413,7 +6515,7 @@ void PathTracer::LogCpuPathGuiding() const {
 	}
 	if (cpuPathGuidingFloorAudit) {
 		const auto &audit = *cpuPathGuidingFloorAudit;
-		SLG_LOG("CPU_PATH_IDEAL_GLASS_FRESNEL_TEST enabled=" << audit.fresnelGlass);
+		SLG_LOG("CPU_PATH_IDEAL_GLASS_FRESNEL_TEST enabled=" << mlHeroGlassFresnelImportanceActive);
 		using Counters = cpupathguiding::FloorAudit::Counters;
 		SLG_LOG("CPU_PATH_GUIDING_FLOOR floorOnly=" << audit.floorOnly << " panes=" << audit.panes <<
 			" floor=" << audit.Total(&Counters::floor) << " partial=" << audit.Total(&Counters::partial) <<
@@ -8749,14 +8851,20 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
 							// MIS between direct light sampling and BSDF sampling
 							//
 							// Note: I have to avoid MIS on the last path vertex
+                            const bool sphereMIS = !analyticSphereLights.empty() && useBSDFEVal &&
+                                PathMISSphere(*light) && SupportsSphereMIS(bsdf, mlHeroEnabled,
+                                    mlHeroMNEEEye15rb || mlHeroSMSCombined15rq || mlHeroSMSReflection15td);
 							const bool misEnabled = !sampleResult->lastPathVertex &&
-								(light->IsEnvironmental() || light->IsIntersectable()) &&
-								CheckDirectHitVisibilityFlags(*light, directLightDepthInfo, event) &&
+                                (sphereMIS || ((light->IsEnvironmental() || light->IsIntersectable()) &&
+                                    CheckDirectHitVisibilityFlags(*light, directLightDepthInfo, event))) &&
 								!shadowBsdf.hitPoint.throughShadowTransparency;
 
 							if (misEnabled && pathGuide && cpuPathGuidingFloorAudit)
 								cpuPathGuidingFloorAudit->ThreadCounters().competingMIS.fetch_add(1, std::memory_order_relaxed);
-							float weight = misEnabled ? PowerHeuristic(directLightSamplingPdfW, bsdfPdfW) : 1.f;
+                            float weight = 1.f;
+                            if (misEnabled)
+                                weight = sphereMIS ? static_cast<float>(MLHeroMISWeight15pw(directLightSamplingPdfW, bsdfPdfW)) :
+                                    PowerHeuristic(directLightSamplingPdfW, bsdfPdfW);
 							// Analytic-light NEE competes with the Metal2 offset proposal.
 							if (smsMetalReceiver && mlHeroPacketValid && event == (GLOSSY | REFLECT) &&
 									SMSMetalLight15tc(light->GetType()) && connectionThroughput == Spectrum(1.f) &&
@@ -8937,6 +9045,74 @@ bool PathTracer::CheckDirectHitVisibilityFlags(LightSourceConstRef lightSource, 
 		return true;
 
 	return false;
+}
+
+void PathTracer::AddAnalyticSphereHits(IntersectionDevice *device, SceneConstRef scene,
+        const EyePathInfo &pathInfo, const Ray &originalRay, const Ray &tracedRay,
+        const Point &receiver, const float passThrough, const Spectrum &pathThroughput,
+        const Spectrum *laneThroughput, const u_int laneCount, const bool packetValid,
+        SampleResult &sample) const {
+    // Analytic lights are additive emitters. They neither occlude each other nor
+    // replace the mesh surface that determines path continuation and the AOVs.
+    Ray segment = originalRay;
+    segment.maxt = tracedRay.maxt;
+    const auto &strategy = scene.GetLightSources().GetIlluminateLightStrategy();
+    for (const auto *sphere : analyticSphereLights) {
+        double distance;
+        if (!sphere->IntersectEmission(segment, receiver, distance))
+            continue;
+
+        Spectrum connection(1.f);
+        if (tracedRay.mint != originalRay.mint) {
+            // Trace the same sequence of surface cutouts only up to the emitter.
+            // Transparent geometry beyond the light must not attenuate this hit.
+            Ray visibility = originalRay;
+            visibility.maxt = std::nextafter(static_cast<float>(distance), 0.f);
+            RayHit blocker;
+            BSDF blockerBSDF;
+            PathVolumeInfo volume = pathInfo.volume;
+            if (scene.Intersect(device, EYE_RAY | (sample.firstPathVertex ? CAMERA_RAY : INDIRECT_RAY),
+                    &volume, passThrough, &visibility, &blocker, &blockerBSDF,
+                    &connection, nullptr, nullptr))
+                continue;
+        }
+
+        const Spectrum emission = sphere->EvaluateEmission(-segment.d);
+        if (emission.Black() || connection.Black())
+            continue;
+
+        float weight = 1.f;
+        if (pathInfo.depth.depth > 0u && !(pathInfo.lastBSDFEvent & SPECULAR)) {
+            const double pdf = sphere->DirectPdfW(receiver);
+            if (pdf > 0. && pdf <= std::numeric_limits<float>::max()) {
+                const float choose = strategy.SampleLightPdf(*sphere, receiver, pathInfo.lastShadeN, pathInfo.lastFromVolume);
+                weight = static_cast<float>(MLHeroMISWeight15pw(pathInfo.lastBSDFPdfW,
+                    static_cast<float>(pdf) * choose));
+            }
+        }
+
+        const Spectrum classic = pathThroughput * connection * (weight * emission);
+        Spectrum result;
+        const bool usesContinuation = MLHeroPathContinuationEndpoint15ev("SPHERE", pathInfo.depth.depth,
+            &result, classic, emission, weight, connection);
+        const bool usesPacket = !usesContinuation && mlHeroEnabled && packetValid &&
+            MLHeroPathIsScalarSpectrum15ev(connection);
+        if (!usesContinuation) {
+            result = classic;
+            if (usesPacket) {
+                float lanes[8]{};
+                for (u_int i = 0; i < laneCount; ++i)
+                    lanes[i] = laneThroughput[i].c[0] * connection.c[0] * weight *
+                        MLHeroPathRGBIllumSample15ev(emission, GetMLHeroWaveLengthAt(i));
+                result = MLHeroPathReconstructEndpoint15ev(laneCount, lanes, true);
+            }
+        }
+        sample.AddEmission(sphere->GetID(), Spectrum(1.f), result);
+        if (usesContinuation)
+            MLHeroPathContinuationRecord15ev(sphere->GetID(), result);
+        MLHeroRecord15fh(MLHeroHitBucket15fh(pathInfo.depth.depth), result,
+            usesContinuation || usesPacket, pathInfo.depth.depth);
+    }
 }
 
 void PathTracer::DirectHitFiniteLight(IntersectionDevice *device, SceneConstRef scene,
@@ -9420,6 +9596,9 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		bool guided;
 	};
 	std::vector<StackContribution> stackContributions;
+    Point lastSphereReceiver = eyeRay.o;
+    bool sphereMISReceiver = true;
+    const bool sphereManifoldActive = mlHeroMNEEEye15rb || mlHeroSMSCombined15rq || mlHeroSMSReflection15td;
 	bool floorStarted = false;
 	bool floorPathHasTrainingKey = false;
 	Vector guidingDirection;
@@ -9457,6 +9636,9 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				eyeRay.Update(bsdf.GetRayOrigin(eyeRay.d), eyeRay.d);
 			continuationGlassMesh.reset();
 		}
+        Ray sphereRay;
+        if (!analyticSphereLights.empty())
+            sphereRay = eyeRay;
 		const float originalMinT = eyeRay.mint;
 		const bool hit = scene.Intersect(device,
 				EYE_RAY | (sampleResult.firstPathVertex ? CAMERA_RAY : INDIRECT_RAY),
@@ -9481,6 +9663,15 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 			nativeMeshPrefix.valid = false;
 			cameraGlassPrefix = false;
 		}
+        // With manifolds active, a specular chain from a scattering receiver
+        // belongs to the existing caustics estimator. Pure camera chains have
+        // no receiver for that estimator and can still see the sphere.
+        const bool specularSphereHit = (pathInfo.lastBSDFEvent & SPECULAR) &&
+            (!sphereManifoldActive || pathInfo.depth.depth == pathInfo.depth.specularDepth);
+        if (!analyticSphereLights.empty() && (pathInfo.depth.depth == 0u || specularSphereHit ||
+                (!(pathInfo.lastBSDFEvent & SPECULAR) && sphereMISReceiver)))
+            AddAnalyticSphereHits(device, scene, pathInfo, sphereRay, eyeRay, lastSphereReceiver, passThrough,
+                pathThroughput, mlHeroLaneThroughput15ev, mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev, sampleResult);
 		pathThroughput *= connectionThroughput;
 		MLHeroPathContinuationConnection15ev(connectionThroughput, pathInfo.depth.depth);
 		if (mlHeroPacketTransportValid15ev) {
@@ -9724,7 +9915,7 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 						combine ? sampler.GetSample(sampleOffset + 4u) : 0.f, sampleResult);
 			}
 			// 15rp END replay a complete native path
-			const bool auditEmitter = floorAudit && floorPath.active && !floorPath.insideMesh &&
+			const bool auditEmitter = floorAudit && floorPath.active && !floorPath.insidePane &&
 				floorPath.count && bsdf.GetSceneObject().GetName() == floorAudit->lightName;
 			const float beforeEmitter = auditEmitter ? sampleRadianceY() : 0.f;
 			const bool measureEmitter = measureStack && auditEmitter && floorPath.count == floorAudit->panes;
@@ -10111,17 +10302,17 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 			floorStarted = floorStarted || auditFloor;
 			floorPathHasTrainingKey = auditFloor && guideThisBounce;
 			floorPath.count = 0;
-			floorPath.insideMesh.reset();
+			floorPath.insidePane.reset();
 			floorPath.active = true;
 			floorPath.fromGuide = sampledGuide;
 			floorPath.mixtureOverBsdf = guidingDensityCorrection > 0.f ?
 				1.f / guidingDensityCorrection : 0.f;
 			floorAudit->ThreadCounters().floor.fetch_add(1, std::memory_order_relaxed);
 		} else if (floorPath.active) {
-			const auto mesh = eyeRayHit.meshIndex;
+			const auto pane = floorAudit->PaneAt(eyeRayHit.meshIndex, eyeRayHit.triangleIndex);
 			if (bsdf.GetMaterialType() == GLASS && bsdfEvent == (SPECULAR | TRANSMIT)) {
 				const unsigned previousCount = floorPath.count;
-				floorPath.Transmission(mesh, bsdf.hitPoint.intoObject);
+				floorPath.Transmission(pane, bsdf.hitPoint.intoObject);
 				if (floorPath.count != previousCount) {
 					auto &stats = floorAudit->ThreadCounters();
 					switch (floorPath.count) {
@@ -10132,7 +10323,7 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 					}
 				}
 			} else if (bsdf.GetMaterialType() != GLASS || bsdfEvent != (SPECULAR | REFLECT) ||
-					(floorPath.insideMesh && floorPath.insideMesh != mesh))
+					(floorPath.insidePane && floorPath.insidePane != pane))
 				floorPath.active = false;
 		}
 
@@ -10168,6 +10359,10 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		if (sampleResult.firstPathVertex)
 			sampleResult.firstPathVertexEvent = bsdfEvent;
 
+        if (!analyticSphereLights.empty()) {
+            lastSphereReceiver = bsdf.hitPoint.p;
+            sphereMISReceiver = SupportsSphereMIS(bsdf, mlHeroEnabled, sphereManifoldActive);
+        }
 		pathInfo.AddVertex(bsdf, bsdfEvent, bsdfPdfW, hybridBackForwardGlossinessThreshold);
 		if (sms15sg::current) {
 			const bool idealGlass = bsdf.GetMaterialType() == GLASS &&
@@ -10817,7 +11012,7 @@ void PathTracer::RenderEyeSample(
 	ResetEyeSampleResults(sampleResults);
 	::SetMLHeroEnabled(mlHeroEnabled);
 	mlHeroRoughGlassFresnelImportance = mlHeroRoughGlassFresnelImportanceConfig;
-	mlHeroPathGlassFresnelTest = cpuPathGuidingFloorAudit && cpuPathGuidingFloorAudit->fresnelGlass;
+	mlHeroPathGlassFresnelTest = mlHeroGlassFresnelImportanceActive;
 	const unsigned long long mlHeroPathSampleOrdinal15ev =
 		mlHeroPathEyeSamples15ev.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
 
@@ -11468,6 +11663,7 @@ void PathTracer::ParseOptions(
 	}
 
 	// ML HERO global spectral mode
+	mlHeroGlassFresnelImportanceRequested = cfg.Get(defaultProps.Get("path.mlhero.glass.fresnelimportance")).Get<bool>();
 	mlHeroRoughGlassFresnelImportanceConfig = cfg.Get(defaultProps.Get("path.mlhero.roughglass.fresnelimportance")).Get<bool>();
 	mlHeroEnabled = cfg.Get(defaultProps.Get("path.mlhero.enable")).Get<bool>();
 	mlHeroSamplingMode = Clamp(cfg.Get(defaultProps.Get("path.mlhero.samplingmode")).Get<int>(), 1, 3);
@@ -11662,6 +11858,7 @@ PropertiesUPtr PathTracer::ToProperties(const Properties &cfg) {
 
 	props <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("path.mlhero.glass.fresnelimportance")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.roughglass.fresnelimportance")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.samplingmode")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.wavelengthcount")) <<
@@ -11727,6 +11924,7 @@ PropertiesUPtr PathTracer::GetDefaultProps() {
 	auto props = std::make_unique<Properties>();
 	*props <<
 			Property("path.mlhero.enable")(false) <<
+		Property("path.mlhero.glass.fresnelimportance")(false) <<
 		Property("path.mlhero.roughglass.fresnelimportance")(false) <<
 			Property("path.mlhero.samplingmode")(1) <<
 			Property("path.mlhero.wavelengthcount")(1) <<

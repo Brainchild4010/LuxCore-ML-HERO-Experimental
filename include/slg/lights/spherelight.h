@@ -62,6 +62,11 @@ public:
 		float time, float u0, float u1, luxrays::Ray &shadowRay, float &directPdfW,
 		DirectSample *sample, float *emissionPdfW = nullptr, float *cosThetaAtLight = nullptr) const;
 
+    bool pathMISEnabled = false;
+    bool HasPathMIS() const { return pathMISEnabled && radius > 0.f; }
+
+    bool IntersectEmission(const luxrays::Ray &ray, const luxrays::Point &origin, double &t) const;
+    virtual luxrays::Spectrum EvaluateEmission(const luxrays::Vector &outgoing) const;
 	double DirectPdfW(const luxrays::Point &receiver) const;
 	double EmissionPdfWOverCosine() const;
 

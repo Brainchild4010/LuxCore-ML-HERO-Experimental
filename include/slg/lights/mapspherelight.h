@@ -40,6 +40,7 @@ public:
 
 	virtual LightSourceType GetType() const { return TYPE_MAPSPHERE; }
 	virtual float GetPower(SceneConstRef scene) const;
+    luxrays::Spectrum EvaluateEmission(const luxrays::Vector &outgoing) const override;
 
 	virtual luxrays::Spectrum Emit(SceneConstRef scene,
 		const float time, const float u0, const float u1,
@@ -62,6 +63,7 @@ public:
 	ImageMapConstPtr imageMap;
 
 private:
+    luxrays::Spectrum ApplyEmissionMap(const luxrays::Spectrum &radiance, const luxrays::Vector &outgoing) const;
 	SampleableSphericalFunction *func;
 };
 

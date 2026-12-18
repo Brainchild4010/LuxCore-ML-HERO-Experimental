@@ -340,6 +340,7 @@ LightSourceUPtr Scene::CreateLightSource(const string &name, const luxrays::Prop
 		sl->lightToWorld = light2World;
 		sl->localPos = props.Get(Property(propName + ".position")(Point())).Get<Point>();
 		sl->radius = Max(0.0, props.Get(Property(propName + ".radius")(1.0)).Get<double>());
+        sl->pathMISEnabled = props.Get(Property(propName + ".mis.enable")(false)).Get<bool>();
 		sl->color = GetColor(props.Get(Property(propName + ".color")(Spectrum(1.f))));
 		sl->power = Max(0.0, props.Get(Property(propName + ".power")(0.0)).Get<double>());
 		sl->emittedPowerNormalize = props.Get(Property(propName + ".normalizebycolor")(true)).Get<bool>();
@@ -358,6 +359,7 @@ LightSourceUPtr Scene::CreateLightSource(const string &name, const luxrays::Prop
 		msl->lightToWorld = light2World;
 		msl->localPos = props.Get(Property(propName + ".position")(Point())).Get<Point>();
 		msl->radius = Max(0.0, props.Get(Property(propName + ".radius")(1.0)).Get<double>());
+        msl->pathMISEnabled = props.Get(Property(propName + ".mis.enable")(false)).Get<bool>();
 		msl->imageMap = map;
 		msl->color = GetColor(props.Get(Property(propName + ".color")(Spectrum(1.0))));
 		msl->power = Max(0.0, props.Get(Property(propName + ".power")(0.0)).Get<double>());

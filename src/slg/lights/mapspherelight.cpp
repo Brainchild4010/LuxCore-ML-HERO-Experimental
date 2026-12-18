@@ -83,12 +83,18 @@ Spectrum MapSphereLight::Illuminate(SceneConstRef scene, const BSDF &bsdf,
 	if (result.Black())
 		return result;
 
-	const Vector localFromLight = Normalize(Inverse(lightToWorld) * (-shadowRay.d));
-	const float funcPdf = func->Pdf(localFromLight);
-	if (funcPdf == 0.f)
-		return Spectrum();
+    return ApplyEmissionMap(result, -shadowRay.d);
+}
 
-	return result * ((SphericalFunction *)func)->Evaluate(localFromLight) / func->Average();
+Spectrum MapSphereLight::ApplyEmissionMap(const Spectrum &radiance, const Vector &outgoing) const {
+    const Vector local = Normalize(Inverse(lightToWorld) * outgoing);
+    if (func->Pdf(local) == 0.f)
+        return Spectrum();
+    return radiance * static_cast<const SphericalFunction &>(*func).Evaluate(local) / func->Average();
+}
+
+Spectrum MapSphereLight::EvaluateEmission(const Vector &outgoing) const {
+    return ApplyEmissionMap(SphereLight::EvaluateEmission(outgoing), outgoing);
 }
 
 PropertiesUPtr MapSphereLight::ToProperties(const ImageMapCache &imgMapCache, const bool useRealFileName) const {

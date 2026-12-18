@@ -69,6 +69,38 @@ double ConePdf(const SphereCone &cone) {
 
 }
 
+Spectrum SphereLight::EvaluateEmission(const Vector &) const {
+    return emittedFactor * invArea * INV_PI;
+}
+
+bool SphereLight::IntersectEmission(const Ray &ray, const Point &origin, double &t) const {
+    // Use the physical shading point, as in Illuminate. Ray offsets only affect visibility.
+    const double x = static_cast<double>(absolutePos.x) - origin.x;
+    const double y = static_cast<double>(absolutePos.y) - origin.y;
+    const double z = static_cast<double>(absolutePos.z) - origin.z;
+    const double dx = ray.d.x, dy = ray.d.y, dz = ray.d.z;
+    const double a = dx * dx + dy * dy + dz * dz;
+    const double projection = x * dx + y * dy + z * dz;
+    const double r2 = static_cast<double>(radius) * radius;
+    const double c = x * x + y * y + z * z - r2;
+    // The existing sphere emits outward and the direct sampler rejects interior origins.
+    if (!(c > 0. && projection > 0.))
+        return false;
+
+    const double crossX = y * dz - z * dy;
+    const double crossY = z * dx - x * dz;
+    const double crossZ = x * dy - y * dx;
+    // Avoid subtracting two squared distances to recover a tiny perpendicular distance.
+    const double discriminant = r2 * a - (crossX * crossX + crossY * crossY + crossZ * crossZ);
+    if (!(discriminant >= 0.))
+        return false;
+    const double shift = ((static_cast<double>(ray.o.x) - origin.x) * dx +
+        (static_cast<double>(ray.o.y) - origin.y) * dy +
+        (static_cast<double>(ray.o.z) - origin.z) * dz) / a;
+    t = c / (projection + std::sqrt(discriminant)) - shift;
+    return t >= ray.mint && t < ray.maxt;
+}
+
 double SphereLight::DirectPdfW(const Point &receiver) const {
 	return ConePdf(GetSphereCone(radius, absolutePos, receiver));
 }
@@ -202,6 +234,8 @@ PropertiesUPtr SphereLight::ToProperties(const ImageMapCache &imgMapCache, const
 
 	props->Set(Property(prefix + ".type")("sphere"));
 	props->Set(Property(prefix + ".radius")(radius));
+    if (pathMISEnabled)
+        props->Set(Property(prefix + ".mis.enable")(true));
 
 	return props;
 }
