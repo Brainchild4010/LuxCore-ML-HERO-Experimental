@@ -151,7 +151,91 @@ public:
         const auto index=[](float x) {return static_cast<unsigned>(std::clamp(x,0.f,65535.f));};
         return {receiver,index(d.x),index(d.y),front,index(d.z)};
     }
-    const Snapshot *Read(const Key &key, const Point &p) {
+    struct LocalPlan {
+        float attempt = 0.f, trainingFraction = 0.f;
+        Vector center;
+        float cosine = 1.f, mass = 0.f;
+    };
+
+    void EnableLocalMNEE() {
+        if (mode == OpenPGL && !localMnee)
+            localMnee = std::make_unique<LocalTraining>();
+    }
+
+    bool HasLocalMNEE() const {
+        return bool(localMnee);
+    }
+
+    LocalPlan Plan(const Key &key) {
+        auto &slot = localMnee->regions[RegionIndex(key)];
+        std::lock_guard lock(slot.mutex);
+        if (!(slot.key == key)) {
+            slot.key = key;
+            slot.data = {};
+        }
+        const auto &d = slot.data;
+        const double effective = d.nativeSquare > 0. ? d.nativeSum * d.nativeSum / d.nativeSquare : 0.;
+        const float shadow = (d.shadowed + 2.f) / (d.directTests + 4.f);
+        const float trust = std::min(1.f, 12.f * (d.solved + 1.f) / (d.attempts + 12.f));
+        const float need = static_cast<float>(8. / (8. + effective));
+        LocalPlan plan;
+        plan.attempt = .125f * shadow * trust * need / (1.f + d.solved / 32.f);
+        plan.trainingFraction = std::min(.25f, 4.f * plan.attempt);
+        if (d.solved >= 4u) {
+            const Vector mean = d.directionSum / static_cast<float>(d.solved);
+            const float length = mean.Length();
+            const float width = std::max({2e-6f, 2.f * static_cast<float>(d.apparentSum / d.solved),
+                5.f * (1.f - length)});
+            if (length > 0.f && width < .12f) {
+                plan.center = mean / length;
+                plan.cosine = 1.f - width;
+                plan.mass = .8f * d.solved / (d.solved + 8.f);
+                ++mneeConePlans;
+            }
+        }
+        return plan;
+    }
+
+    void ObserveDirect(const Key &key, const bool shadowed) {
+        auto &slot = localMnee->regions[RegionIndex(key)];
+        std::lock_guard lock(slot.mutex);
+        if (slot.key == key) {
+            ++slot.data.directTests;
+            slot.data.shadowed += shadowed;
+        }
+    }
+
+    void ObserveMNEE(const Key &key, const Vector *direction, const double apparent = 0.) {
+        ++mneeAttempts;
+        if (direction)
+            ++mneeAccepted;
+        auto &slot = localMnee->regions[RegionIndex(key)];
+        std::lock_guard lock(slot.mutex);
+        if (slot.key == key) {
+            ++slot.data.attempts;
+            if (direction) {
+                ++slot.data.solved;
+                slot.data.directionSum += *direction;
+                slot.data.apparentSum += apparent;
+            }
+        }
+    }
+
+    void ObserveTransmission(const Key &key, const float score) {
+        auto &slot = localMnee->regions[RegionIndex(key)];
+        std::lock_guard lock(slot.mutex);
+        if (slot.key == key) {
+            auto &d = slot.data;
+            d.nativeSum += score;
+            d.nativeSquare += static_cast<double>(score) * score;
+            if (++d.nativeHits % 64u == 0u) {
+                d.nativeSum *= .5;
+                d.nativeSquare *= .25;
+            }
+        }
+    }
+
+    const Snapshot *Read(const Key &key, const Point &p, const LocalPlan *plan = nullptr) {
         static thread_local std::optional<Snapshot> local;
         local.reset();
         if (mode == Spatial) {
@@ -161,22 +245,27 @@ public:
                 local.emplace(*cell.active, cell.alpha, cell.widths);
         }
 #ifdef HERO_TEST_OPENPGL
-        else if (ready.load(std::memory_order_relaxed)) {
+        else if (ready.load(std::memory_order_relaxed) || (plan && plan->mass > 0.f)) {
             static thread_local openpgl::cpp::SurfaceSamplingDistribution distribution(field.get());
-            // The pinned VMM copies its lobes during Init. Sample and PDF
-            // only access that local copy, even while the next field update runs.
-            float regionSample = .5f;
-            std::shared_lock lock(fieldMutex);
-            if (distribution.Init(field.get(), {p.x,p.y,p.z},regionSample)) {
-                local.emplace(guideFraction, &distribution,
-                    [](const void *ptr,const Vector &d) {
-                        return static_cast<const openpgl::cpp::SurfaceSamplingDistribution *>(ptr)->PDF({d.x,d.y,d.z});
-                    },
-                    [](const void *ptr,float u,float v) {
-                        const auto d=static_cast<const openpgl::cpp::SurfaceSamplingDistribution *>(ptr)->Sample({u,v});
-                        return Vector(d.x,d.y,d.z);
-                    });
+            static thread_local OpenPGLProposal snapshot;
+            snapshot = {};
+            // The pinned VMM copies its lobes. This snapshot then serves
+            // direct-light MIS and the sampled eye continuation together.
+            if (ready.load(std::memory_order_relaxed)) {
+                float regionSample = .5f;
+                std::shared_lock lock(fieldMutex);
+                if (distribution.Init(field.get(), {p.x,p.y,p.z},regionSample))
+                    snapshot.field = &distribution;
             }
+            if (plan && plan->mass > 0.f) {
+                snapshot.axis = plan->center;
+                snapshot.radius = 1. - static_cast<double>(plan->cosine);
+                snapshot.coneMass = snapshot.field ? plan->mass : 1.f;
+            }
+            if (snapshot.field || snapshot.coneMass > 0.f)
+                local.emplace(guideFraction, &snapshot,
+                    [](const void *ptr,const Vector &d) { return static_cast<const OpenPGLProposal *>(ptr)->Pdf(d); },
+                    [](const void *ptr,float u,float v) { return static_cast<const OpenPGLProposal *>(ptr)->Sample(u,v); });
         }
 #endif
         return local ? &*local : nullptr;
@@ -265,8 +354,88 @@ public:
     const Mode mode;
     const float guideFraction;
     std::atomic<unsigned long long> hits{},misses{},updates{},fitNs{};
+    std::atomic<unsigned long long> mneeAttempts{}, mneeAccepted{}, mneeConePlans{};
 
 private:
+    struct RegionData {
+        unsigned directTests = 0, shadowed = 0, attempts = 0, solved = 0, nativeHits = 0;
+        double nativeSum = 0., nativeSquare = 0., apparentSum = 0.;
+        Vector directionSum{0.f,0.f,0.f};
+    };
+    struct Region {
+        std::mutex mutex;
+        Key key;
+        RegionData data;
+    };
+    struct LocalTraining {
+        std::array<Region,4096> regions;
+    };
+    std::unique_ptr<LocalTraining> localMnee;
+
+    static size_t RegionIndex(const Key &key) {
+        return (std::hash<const void *>{}(key.receiver) ^ (key.tileX * 73856093u) ^
+            (key.tileY * 19349663u) ^ (key.tileZ * 83492791u) ^
+            (key.front ? 2654435761u : 0u)) % std::tuple_size_v<decltype(LocalTraining::regions)>;
+    }
+
+#ifdef HERO_TEST_OPENPGL
+    struct OpenPGLProposal {
+        const openpgl::cpp::SurfaceSamplingDistribution *field = nullptr;
+        Vector axis;
+        double radius = 0.;
+        float coneMass = 0.f;
+
+        static std::array<double,3> Unit(const Vector &d) {
+            const double x = d.x, y = d.y, z = d.z;
+            const double k = 1. / std::sqrt(x*x+y*y+z*z);
+            return {x*k,y*k,z*k};
+        }
+
+        double Shoulder() const { return std::max(1e-8,.002*radius); }
+        double Integral(const double shoulder) const {
+            return radius - shoulder*std::expm1(-(2.-radius)/shoulder);
+        }
+
+        float Pdf(const Vector &dir) const {
+            const float pgl = field ? field->PDF({dir.x,dir.y,dir.z}) : 0.f;
+            if (coneMass == 0.f)
+                return pgl;
+            const auto v = Unit(dir);
+            const auto a = Unit(axis);
+            const double x = v[0]-a[0], y = v[1]-a[1], z = v[2]-a[2];
+            const double angular = .5*(x*x+y*y+z*z);
+            const double shoulder = Shoulder();
+            const double density = angular <= radius ? 1. : std::exp(-(angular-radius)/shoulder);
+            const double auxiliary = density/(2.*M_PI*Integral(shoulder));
+            return static_cast<float>((1.f-coneMass)*pgl+coneMass*auxiliary);
+        }
+
+        Vector Sample(const float u,const float v) const {
+            if (u >= coneMass && field) {
+                const auto dir = field->Sample({(u-coneMass)/(1.f-coneMass),v});
+                return Vector(dir.x,dir.y,dir.z);
+            }
+            // Solid angle is 2 pi d(1-cos(theta)). Invert the CDF of
+            // the flat core and exponential shoulder used by Pdf().
+            const auto a = Unit(axis);
+            const double shoulder = Shoulder();
+            const double sample = Integral(shoulder)*Min(u/coneMass,std::nextafter(1.f,0.f));
+            const double alpha = sample <= radius ? sample :
+                radius - shoulder*std::log1p(-(sample-radius)/shoulder);
+            const double transverse = std::sqrt(alpha*(2.-alpha));
+            const double phi = 2.*M_PI*v;
+            const std::array<double,3> auxiliary = std::abs(a[0]) > std::abs(a[2]) ?
+                std::array<double,3>{-a[1],a[0],0.} : std::array<double,3>{0.,-a[2],a[1]};
+            const double k = 1./std::sqrt(auxiliary[0]*auxiliary[0]+auxiliary[1]*auxiliary[1]+auxiliary[2]*auxiliary[2]);
+            const double x = auxiliary[0]*k, y = auxiliary[1]*k, z = auxiliary[2]*k;
+            const double p = transverse*std::cos(phi), q = transverse*std::sin(phi);
+            const double axial = 1.-alpha;
+            return Vector(static_cast<float>(axial*a[0]+p*x+q*(a[1]*z-a[2]*y)),
+                          static_cast<float>(axial*a[1]+p*y+q*(a[2]*x-a[0]*z)),
+                          static_cast<float>(axial*a[2]+p*z+q*(a[0]*y-a[1]*x)));
+        }
+    };
+#endif
     static constexpr std::array<float,3> alphas{.125f,.25f,.5f};
     Point origin;
     float pitch=1.f;
@@ -6640,6 +6809,22 @@ void PathTracer::PrepareAnalyticSphereLights(SceneConstRef scene) {
                     " supported continuous BSDFs=Matte, MatteTranslucent")));
         for (const auto *sphere : analyticSphereLights)
             SLG_LOG("CPU PATH sphere MIS light=" << sphere->GetName());
+        if (cpuDirectionBackend && cpuDirectionBackend->mode == cpupathguiding::OnlineDirectionBackend::OpenPGL &&
+                mlHeroGlassFresnelImportanceActive && !manifoldActive &&
+                analyticSphereLights.size() == 1u && lights.GetSize() == 1u &&
+                analyticSphereLights.front()->GetType() == TYPE_SPHERE) {
+            const auto &objects = scene.GetObjects();
+            for (u_int i = 0; i < objects.GetSize(); ++i) {
+                if (objects.GetSceneObject(i).GetMaterial().GetType() == GLASS) {
+                    cpuDirectionBackend->EnableLocalMNEE();
+                    break;
+                }
+            }
+        }
+        if (cpuDirectionBackend && cpuDirectionBackend->mode == cpupathguiding::OnlineDirectionBackend::OpenPGL)
+            SLG_LOG("CPU_PATH_GUIDING_LOCAL_MNEE enabled=" << cpuDirectionBackend->HasLocalMNEE() <<
+                (cpuDirectionBackend->HasLocalMNEE() ?
+                    " training=mixed_bsdf_guide_and_mnee receiver=primary_matte bsdfFraction=.75 guideFraction=.25" : ""));
     }
 }
 
@@ -6748,7 +6933,8 @@ void PathTracer::LogCpuPathGuiding() const {
         if (backend)
             SLG_LOG("CPU_PATH_GUIDING_ONLINE material=" << material << " hits=" << backend->hits.load() <<
                 " misses=" << backend->misses.load() << " updates=" << backend->updates.load() <<
-                " fitNs=" << backend->fitNs.load());
+                " fitNs=" << backend->fitNs.load() << " mneeAttempts=" << backend->mneeAttempts.load() <<
+                " mneeAccepted=" << backend->mneeAccepted.load() << " localConePlans=" << backend->mneeConePlans.load());
     };
     logBackend("Matte", cpuDirectionBackend);
     logBackend("Glossy2", cpuGlossyDirectionBackend);
@@ -9861,7 +10047,12 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 	Vector guidingDirection;
 	float radianceBeforeGuiding = 0.f;
     float guidingTrainingCorrection = 1.f;
-    float guidingNativePdf = 0.f;
+    float guidingTrainingPdf = 0.f;
+    float manifoldTrainingScale = 1.f;
+    bool trackManifoldTransmission = false, mixedTrainingNeedsPrefixTransform = false;
+    unsigned trackedTransmissions = 0;
+    float sphereTrainingLuminance = 0.f;
+    Spectrum mixedTrainingPrefix;
     Point guidingPosition;
     cpupathguiding::OnlineDirectionBackend *guidingBackend = nullptr;
 	bool trainGuiding = false;
@@ -9930,9 +10121,14 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
         const bool specularSphereHit = (pathInfo.lastBSDFEvent & SPECULAR) &&
             (!sphereManifoldActive || pathInfo.depth.depth == pathInfo.depth.specularDepth);
         if (!analyticSphereLights.empty() && (pathInfo.depth.depth == 0u || specularSphereHit ||
-                (!(pathInfo.lastBSDFEvent & SPECULAR) && sphereMISReceiver)))
+                (!(pathInfo.lastBSDFEvent & SPECULAR) && sphereMISReceiver))) {
+            const bool measure = trackManifoldTransmission && trackedTransmissions >= 2u;
+            const float beforeHit = measure ? sampleRadianceY() : 0.f;
             AddAnalyticSphereHits(device, scene, pathInfo, sphereRay, eyeRay, lastSphereReceiver, passThrough,
                 pathThroughput, mlHeroLaneThroughput15ev, mlHeroLaneCount15ev, mlHeroPacketTransportValid15ev, sampleResult);
+            if (measure)
+                sphereTrainingLuminance += sampleRadianceY() - beforeHit;
+        }
 		pathThroughput *= connectionThroughput;
 		MLHeroPathContinuationConnection15ev(connectionThroughput, pathInfo.depth.depth);
 		if (mlHeroPacketTransportValid15ev) {
@@ -10370,6 +10566,7 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 		const bool guideThisBounce = (matteGuideCandidate || glossyGuideCandidate) && cpuPathGuiding && !guidingKey.receiver &&
 			(!floorOnly || auditFloor);
 		const cpupathguiding::Snapshot *proposal = nullptr;
+        std::optional<cpupathguiding::OnlineDirectionBackend::LocalPlan> localPlan;
 		if (guideThisBounce) {
 			guidingKey = {&bsdf.GetSceneObject(),
 				Floor2UInt(Max(0.f, sampleResult.filmX)) / 8u,
@@ -10381,7 +10578,10 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
             if (guidingBackend) {
                 guidingPosition = bsdf.hitPoint.p;
                 guidingKey = guidingBackend->At(&bsdf.GetSceneObject(), guidingPosition, bsdf.hitPoint.intoObject);
-                proposal = guidingBackend->Read(guidingKey, guidingPosition);
+                if (guidingBackend->HasLocalMNEE() && matteGuideCandidate && sampleResult.firstPathVertex &&
+                        cleanSurfaceIntersection && !bsdf.IsShadowCatcher())
+                    localPlan = guidingBackend->Plan(guidingKey);
+                proposal = guidingBackend->Read(guidingKey, guidingPosition, localPlan ? &*localPlan : nullptr);
             } else
                 proposal = cpuPathGuiding->Read(guidingKey, glossyGuideCandidate);
 			if (auditFloor && proposal)
@@ -10425,6 +10625,63 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 					!bsdf.hitPoint.throughShadowTransparency) ? &eyeRay : nullptr,
 				mlDispersionSnapshotTaken, meshFilmReceiver, smsMetalPrevious, smsMetalReceiverPdf,
 				proposal);
+
+        if (localPlan && directLightResult != NOT_VISIBLE)
+            guidingBackend->ObserveDirect(guidingKey,directLightResult == SHADOWED);
+
+        if (localPlan && localPlan->attempt > 0.f) {
+            const float gate = localPlan->attempt;
+            const float trainingFraction = localPlan->trainingFraction;
+            manifoldTrainingScale = 1.f - trainingFraction;
+            const auto trainMNEEDirection = [&]() {
+                if (lightU0 >= gate)
+                    return;
+                const auto &sphere = *analyticSphereLights.front();
+                const unsigned vertexBudget = SMS15sfAvailableInterfaces(SMS15tjUsePathDepth,
+                    maxPathDepth.depth,maxPathDepth.specularDepth);
+                if (vertexBudget < 2u)
+                    return;
+                Ray seed;
+                float directPdfW = 0.f;
+                SphereLight::DirectSample endpoint;
+                // Condition on the gate and remap to a uniform endpoint sample.
+                const Spectrum emission = sphere.IlluminateWithEndpoint(bsdf,eyeRay.time,
+                    lightU0 / gate,lightU1,seed,directPdfW,&endpoint);
+                if (emission.Black() || !(endpoint.pdfA > 0. && endpoint.pdfA <= std::numeric_limits<float>::max()))
+                    return;
+                mnee15rb::ActiveResult result;
+                // This scene has exactly one light. Only its deterministic
+                // transmission root is proposed by this training strategy.
+                const bool solved = mnee15rb::Run(device,scene,pathInfo.volume,bsdf,sphere,
+                    seed,endpoint.point,endpoint.normal,endpoint.cosine,static_cast<float>(endpoint.pdfA),
+                    true,GetMLHeroWaveLengthAt(0u),0.f,directPdfW,1.f,emission,0u,
+                    &result,nullptr,nullptr,vertexBudget,sms15sj::PrepareVertex);
+                if (solved && result.geometricTransfer && result.solvedEmissionCos > 0.f &&
+                        result.geometryFactor > 0.f) {
+                    const double pdf = gate * mnee15rb::ACTIVE_SELECTION_PROBABILITY *
+                        static_cast<double>(result.lightPdfA) / result.geometryFactor;
+                    Spectrum estimate;
+                    unsigned tintedInterfaces = 0;
+                    if (pdf > 0. && pdf <= std::numeric_limits<float>::max() && static_cast<float>(pdf) > 0.f &&
+                            EvaluateMNEE15rbSpectralFilm(result,bsdf,pathInfo,true,mlDispersionSnapshotTaken,
+                                pathThroughput,emission,estimate,tintedInterfaces,false) == MNEE_SPECTRAL_APPLIED) {
+                        const float weight = estimate.Y() * (trainingFraction / gate);
+                        if (weight > 0.f && std::isfinite(weight)) {
+                            const double pdfW = sphere.DirectPdfW(guidingPosition);
+                            const double apparent = pdfW > 0. ? 1. / (2. * M_PI * pdfW) : 0.;
+                            guidingBackend->ObserveMNEE(guidingKey,&result.receiverDirection,apparent);
+                            guidingBackend->Train(guidingKey,guidingPosition,result.receiverDirection,
+                                weight,static_cast<float>(pdf));
+                            return;
+                        }
+                    }
+                }
+                guidingBackend->ObserveMNEE(guidingKey,nullptr);
+            };
+            // OpenPGL's active direction distribution is a thread-local copy.
+            trainMNEEDirection();
+        }
+
 		if (smsReflectionPrimary)
 			addSMSReflections(lightU0, lightU1);
 
@@ -10522,13 +10779,25 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				if (guideThisBounce && !bsdfSample.Black()) {
 					guidingDirection = sampledDir;
 					if (!floorOnly) {
-                        // Remapping the branch random number recovers the native
-                        // BSDF proposal. Undo just the outer density correction
-                        // when passing that path score to the online trainer.
-                        guidingNativePdf = bsdfPdfW * guidingDensityCorrection;
-                        trainGuiding = !guidingBackend || (!sampledGuide && guidingDensityCorrection > 0.f);
-                        if (trainGuiding && guidingBackend)
-                            guidingTrainingCorrection = 1.f / guidingDensityCorrection;
+                        if (localPlan) {
+                            // The mixed continuation already carries its own PDF.
+                            guidingTrainingPdf = bsdfPdfW;
+                            trainGuiding = guidingTrainingPdf > 0.f && std::isfinite(guidingTrainingPdf);
+                            trackManifoldTransmission = trainGuiding;
+                            if (mlDispersionSnapshotTaken) {
+                                mixedTrainingNeedsPrefixTransform = true;
+                                for (u_int i = 0; i < sampleResult.radiance.Size(); ++i) {
+                                    const Spectrum cie = i < mlHeroContinuation15ev.cieRadiance.size() ?
+                                        mlHeroContinuation15ev.cieRadiance[i] : Spectrum();
+                                    mixedTrainingPrefix += sampleResult.radiance[i] - mlRadianceBeforeDispersion[i] - cie;
+                                }
+                            }
+                        } else {
+                            guidingTrainingPdf = bsdfPdfW * guidingDensityCorrection;
+                            trainGuiding = !guidingBackend || (!sampledGuide && guidingDensityCorrection > 0.f);
+                            if (trainGuiding && guidingBackend)
+                                guidingTrainingCorrection = 1.f / guidingDensityCorrection;
+                        }
 						trainGuidingGlossy2 = glossyGuideCandidate;
 						radianceBeforeGuiding = sampleRadianceY();
 					}
@@ -10541,6 +10810,11 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 			}
 		}
 
+        if (trackManifoldTransmission && !sampleResult.firstPathVertex) {
+            trackManifoldTransmission = bsdf.GetMaterialType() == GLASS && (bsdfEvent & SPECULAR);
+            if (trackManifoldTransmission && (bsdfEvent & TRANSMIT))
+                ++trackedTransmissions;
+        }
 		verify (!bsdfSample.IsNaN() && !bsdfSample.IsInf() && !bsdfSample.IsNeg());
 		if (mlHeroEnabled)
 			MLHeroPathContinuationStart15ev(bsdf, bsdfEvent, bsdfSample,
@@ -11237,11 +11511,17 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 
 	// Commit training only after this path has used its immutable proposal.
     if (trainGuiding && !sampleResult.isHoldout) {
-        const float contribution = sampleRadianceY() - radianceBeforeGuiding;
-        if (guidingBackend)
-            guidingBackend->Train(guidingKey, guidingPosition, guidingDirection,
-                contribution * guidingTrainingCorrection, guidingNativePdf);
-        else
+        float contribution = sampleRadianceY() - radianceBeforeGuiding;
+        if (mixedTrainingNeedsPrefixTransform) {
+            const Spectrum correction = mixedTrainingPrefix * (GetMLDispersionSampleColor() - Spectrum(1.f));
+            contribution -= correction.Y();
+        }
+        if (guidingBackend) {
+            if (sphereTrainingLuminance > 0.f && std::isfinite(sphereTrainingLuminance))
+                guidingBackend->ObserveTransmission(guidingKey,sphereTrainingLuminance);
+            guidingBackend->Train(guidingKey,guidingPosition,guidingDirection,
+                contribution * guidingTrainingCorrection * manifoldTrainingScale,guidingTrainingPdf);
+        } else
             cpuPathGuiding->Train(guidingKey, guidingDirection, contribution, true, trainGuidingGlossy2);
     }
 

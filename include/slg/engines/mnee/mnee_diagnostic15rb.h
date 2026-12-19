@@ -402,6 +402,7 @@ struct ActiveResult {
 	bool solverNoProgress = false;
 	BSDFEvent receiverEvent = NONE;
 	float geometryFactor = 0.f;
+	bool geometricTransfer = false;
 	float estimatorFactor = 0.f;
 	float dx1DxLight = 0.f;
 	float dhDx = 0.f;
@@ -2668,6 +2669,7 @@ inline bool Run(luxrays::IntersectionDevice *device, SceneConstRef scene,
 							activeResult->glassTransmission = glassTransmission;
 							activeResult->receiverEvent = receiverEvent;
 							activeResult->geometryFactor = rawGeometry;
+							activeResult->geometricTransfer = geometricChart;
 							activeResult->estimatorFactor = estimatorFactor;
 							activeResult->dx1DxLight = dx1DxLight;
 							activeResult->dhDx = dhDx;
