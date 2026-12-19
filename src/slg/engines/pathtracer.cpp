@@ -115,6 +115,228 @@ luxrays::Spectrum GetMLHeroSampleColorAt(const u_int lane);
 bool GetMLDispersionUsed();
 bool GetMLHeroPacketFallbackUsed();
 
+#include <shared_mutex>
+#ifdef HERO_TEST_OPENPGL
+#include <openpgl/cpp/OpenPGL.h>
+#endif
+using namespace luxrays;
+namespace slg::cpupathguiding {
+
+class OnlineDirectionBackend {
+public:
+    enum Mode { Spatial, OpenPGL };
+    explicit OnlineDirectionBackend(Mode mode, float guideFraction = .25f) :
+            mode(mode), guideFraction(guideFraction) {
+#ifdef HERO_TEST_OPENPGL
+        if (mode == OpenPGL) {
+            device = std::make_unique<openpgl::cpp::Device>(PGL_DEVICE_TYPE_CPU_4, 2);
+            openpgl::cpp::FieldConfig cfg;
+            cfg.Init(PGL_SPATIAL_STRUCTURE_KDTREE, PGL_DIRECTIONAL_DISTRIBUTION_VMM, true);
+            field = std::make_unique<openpgl::cpp::Field>(device.get(), cfg);
+        }
+#endif
+    }
+    void SetBounds(const BBox &bounds) {
+        origin=bounds.pMin;
+        const float extent=(bounds.pMax-bounds.pMin).Length();
+#ifdef HERO_TEST_OPENPGL
+        if (field && std::isfinite(extent) && extent > 0.f)
+            field->SetSceneBounds({{bounds.pMin.x,bounds.pMin.y,bounds.pMin.z},
+                                  {bounds.pMax.x,bounds.pMax.y,bounds.pMax.z}});
+#endif
+        pitch=std::isfinite(extent) && extent>0.f?extent/128.f:1.f;
+    }
+    Key At(const void *receiver,const Point &p,const bool front) const {
+        const auto d=(p-origin)/pitch;
+        const auto index=[](float x) {return static_cast<unsigned>(std::clamp(x,0.f,65535.f));};
+        return {receiver,index(d.x),index(d.y),front,index(d.z)};
+    }
+    const Snapshot *Read(const Key &key, const Point &p) {
+        static thread_local std::optional<Snapshot> local;
+        local.reset();
+        if (mode == Spatial) {
+            auto &cell = cells[Index(key)];
+            std::lock_guard lock(cell.mutex);
+            if (cell.key == key && cell.active && cell.alpha > 0.f)
+                local.emplace(*cell.active, cell.alpha, cell.widths);
+        }
+#ifdef HERO_TEST_OPENPGL
+        else if (ready.load(std::memory_order_relaxed)) {
+            static thread_local openpgl::cpp::SurfaceSamplingDistribution distribution(field.get());
+            // The pinned VMM copies its lobes during Init. Sample and PDF
+            // only access that local copy, even while the next field update runs.
+            float regionSample = .5f;
+            std::shared_lock lock(fieldMutex);
+            if (distribution.Init(field.get(), {p.x,p.y,p.z},regionSample)) {
+                local.emplace(guideFraction, &distribution,
+                    [](const void *ptr,const Vector &d) {
+                        return static_cast<const openpgl::cpp::SurfaceSamplingDistribution *>(ptr)->PDF({d.x,d.y,d.z});
+                    },
+                    [](const void *ptr,float u,float v) {
+                        const auto d=static_cast<const openpgl::cpp::SurfaceSamplingDistribution *>(ptr)->Sample({u,v});
+                        return Vector(d.x,d.y,d.z);
+                    });
+            }
+        }
+#endif
+        return local ? &*local : nullptr;
+    }
+    void Train(const Key &key, const Point &p, const Vector &dir, float value, float pdf) {
+        if (!(pdf>0.f && std::isfinite(pdf) && std::isfinite(value)))
+            return;
+        const double contribution = std::max(0.f,value);
+        if (contribution>0.)
+            ++hits;
+        else
+            ++misses;
+        if (mode == Spatial) {
+            auto &cell = cells[Index(key)];
+            std::lock_guard lock(cell.mutex);
+            if (!(cell.key == key)) {
+                cell.key=key;
+                cell.positives=Reservoir{};
+                cell.active.reset();
+                cell.validation=Validation{};
+                cell.alpha=0.f;
+            }
+            if (cell.active) {
+                auto &v=cell.validation;
+                ++v.attempts;
+                if (contribution>0.) {
+                    const double guide=Snapshot(*cell.active,1.f,cell.widths).Pdf(dir,pdf);
+                    const double energy=contribution*contribution;
+                    v.base+=energy;
+                    v.square+=energy*energy;
+                    for (unsigned i=0;i<alphas.size();++i)
+                        v.candidate[i]+=energy / (1.-alphas[i]+alphas[i]*guide/pdf);
+                }
+                if (v.attempts==256) {
+                    const double effective=v.square>0. ? v.base*v.base/v.square : 0.;
+                    cell.alpha=0.f;
+                    if (effective>=4.) {
+                        double minimum=.95*v.base;
+                        for (unsigned i=0;i<alphas.size();++i)
+                            if (v.candidate[i]<minimum) {
+                                minimum=v.candidate[i];
+                                cell.alpha=alphas[i];
+                            }
+                    }
+                    // A fresh epoch is required after replacing the proposal.
+                    // Keep a useful model until its validation fails.
+                    if (!cell.alpha && cell.positives.count>=8)
+                        Fit(cell);
+                    cell.validation=Validation{};
+                    ++updates;
+                }
+            }
+            if (contribution>0.) {
+                cell.positives.Record({dir,static_cast<float>(std::sqrt(contribution))});
+                if (!cell.active && cell.positives.count>=8)
+                    Fit(cell);
+            }
+            return;
+        }
+#ifdef HERO_TEST_OPENPGL
+        if (contribution>0.) {
+            openpgl::cpp::SampleData sample{};
+            sample.position={p.x,p.y,p.z};
+            sample.direction={dir.x,dir.y,dir.z};
+            sample.weight=static_cast<float>(contribution);
+            sample.pdf=pdf;
+            sample.distance=1.f; // Non-parallax VMM. No virtual-source distance is assumed.
+            std::lock_guard lock(samplesMutex);
+            samples.AddSample(sample);
+            if (++pending>=4096) {
+                const auto started=std::chrono::steady_clock::now();
+                {
+                    std::unique_lock lock(fieldMutex);
+                    field->UpdateSurface(samples);
+                }
+                samples.ClearSurface();
+                pending=0;
+                ready=true;
+                fitNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count();
+                ++updates;
+            }
+        }
+#endif
+    }
+
+    const Mode mode;
+    const float guideFraction;
+    std::atomic<unsigned long long> hits{},misses{},updates{},fitNs{};
+
+private:
+    static constexpr std::array<float,3> alphas{.125f,.25f,.5f};
+    Point origin;
+    float pitch=1.f;
+    struct Validation {
+        unsigned attempts=0;
+        double base=0.,square=0.;
+        std::array<double,3> candidate{};
+    };
+    struct Cell {
+        std::mutex mutex;
+        Key key;
+        Reservoir positives;
+        std::optional<Reservoir> active;
+        std::array<float,directionsPerCell> widths{};
+        Validation validation;
+        float alpha=0.f;
+    };
+    std::array<Cell,2048> cells;
+    size_t Index(const Key &key) const {
+        return (std::hash<const void *>{}(key.receiver) ^ (key.tileX*73856093u) ^
+            (key.tileY*19349663u) ^ (key.tileZ*83492791u) ^ (key.front?2654435761u:0u)) % cells.size();
+    }
+    static void Fit(Cell &cell) {
+        const auto &r=cell.positives;
+        Reservoir lobes;
+        std::array<Vector,2> centers{r.observations[0].direction,r.observations[0].direction};
+        for (unsigned i=1;i<r.count;++i)
+            if (Dot(centers[0],r.observations[i].direction)<Dot(centers[0],centers[1]))
+                centers[1]=r.observations[i].direction;
+        const unsigned k=Dot(centers[0],centers[1])<.99995f?2u:1u;
+        std::array<unsigned,directionsPerCell> labels{};
+        for (unsigned iteration=0;iteration<3;++iteration) {
+            std::array<Vector,2> sum{Vector(0,0,0),Vector(0,0,0)};
+            for (unsigned i=0;i<r.count;++i) {
+                const auto &v=r.observations[i];
+                const unsigned c=k==2 && Dot(centers[1],v.direction)>Dot(centers[0],v.direction);
+                labels[i]=c;
+                sum[c]+=v.weight*v.direction;
+            }
+            for (unsigned c=0;c<k;++c)
+                if (sum[c].LengthSquared()>0.)
+                    centers[c]=Normalize(sum[c]);
+        }
+        for (unsigned c=0;c<k;++c) {
+            float mass=0.f,minCos=1.f;
+            for (unsigned i=0;i<r.count;++i) if(labels[i]==c) {
+                const auto &v=r.observations[i];
+                mass+=v.weight;
+                minCos=std::min(minCos,Dot(centers[c],v.direction));
+            }
+            if (mass>0.f) {
+                cell.widths[lobes.count]=std::clamp(1.f-1.6f*(1.f-minCos), .97f,.99998f);
+                lobes.Record({centers[c],mass});
+            }
+        }
+        cell.active=lobes;
+    }
+#ifdef HERO_TEST_OPENPGL
+    std::unique_ptr<openpgl::cpp::Device> device;
+    std::unique_ptr<openpgl::cpp::Field> field;
+    openpgl::cpp::SampleStorage samples;
+    std::shared_mutex fieldMutex;
+    std::mutex samplesMutex;
+    std::atomic<bool> ready{false};
+    unsigned pending=0;
+#endif
+};
+
+}
+
 using namespace std;
 using namespace luxrays;
 using namespace slg;
@@ -6367,6 +6589,10 @@ static bool SupportsSphereMIS(const BSDF &bsdf, const bool heroEnabled, const bo
 }
 
 void PathTracer::PrepareAnalyticSphereLights(SceneConstRef scene) {
+    if (cpuDirectionBackend)
+        cpuDirectionBackend->SetBounds(scene.GetDataSet().GetBBox());
+    if (cpuGlossyDirectionBackend)
+        cpuGlossyDirectionBackend->SetBounds(scene.GetDataSet().GetBBox());
     analyticSphereLights.clear();
     const auto &lights = scene.GetLightSources();
     if (lights.GetLightTypeCount(TYPE_SPHERE) + lights.GetLightTypeCount(TYPE_MAPSPHERE) == 0u)
@@ -6380,7 +6606,7 @@ void PathTracer::PrepareAnalyticSphereLights(SceneConstRef scene) {
 
     const char *inactiveReason = nullptr;
     const bool manifoldActive = mlHeroMNEEEye15rb || mlHeroSMSCombined15rq || mlHeroSMSReflection15td;
-    if (hybridBackForwardEnable || photonGICache || cpuPathGuiding || mlHeroSMSFilm15rn ||
+    if (hybridBackForwardEnable || photonGICache || (cpuPathGuiding && !cpuDirectionBackend) || mlHeroSMSFilm15rn ||
             (manifoldActive && !mlHeroEnabled))
         inactiveReason = "integrator options";
     else if (lights.GetIlluminateLightStrategy().GetType() == TYPE_DLS_CACHE)
@@ -6428,6 +6654,22 @@ void PathTracer::ResetCpuPathGuiding() {
 	cpuPathGuiding = cpuPathGuidingRequested && independentPathSampling ? std::make_unique<cpupathguiding::Field>(
 		cpuPathGuidingFloorAudit && cpuPathGuidingFloorAudit->floorOnly,
 		std::min(cpuPathGuidingGlossy2Probability, cpupathguiding::maxGlossyGuideFraction)) : nullptr;
+    cpuDirectionBackend.reset();
+    cpuGlossyDirectionBackend.reset();
+    const bool diagnosticFloor = cpuPathGuidingFloorAudit && cpuPathGuidingFloorAudit->floorOnly;
+    using Online = cpupathguiding::OnlineDirectionBackend;
+    if (cpuPathGuiding && !diagnosticFloor && mlHeroEnabled) {
+        if (cpuPathGuidingMethod == "HERO_SPATIAL")
+            cpuDirectionBackend = std::make_unique<Online>(Online::Spatial);
+#ifdef HERO_TEST_OPENPGL
+        if (cpuPathGuidingMethod == "OPENPGL") {
+            cpuDirectionBackend = std::make_unique<Online>(Online::OpenPGL);
+            if (CpuGlossy2GuideActive())
+                cpuGlossyDirectionBackend = std::make_unique<Online>(Online::OpenPGL,
+                    std::min(cpuPathGuidingGlossy2Probability, cpupathguiding::maxGlossyGuideFraction));
+        }
+#endif
+    }
 	const bool capture = cpuPathGuidingFloorAudit && !cpuPathGuidingFloorAudit->capturePath.empty();
 	const bool diagnosticFresnel = cpuPathGuidingFloorAudit &&
 		!cpuPathGuidingFloorAudit->contributionsPath.empty() && PathGlassFresnelTestRequested();
@@ -6463,7 +6705,8 @@ void PathTracer::ResetCpuPathGuiding() {
 	const auto *audit = cpuPathGuidingFloorAudit.get();
 	const bool floorOnly = audit && audit->floorOnly;
 	const bool glossyActive = CpuGlossy2GuideActive();
-	const float matteProbability = cpuPathGuiding ?
+	const float matteProbability = cpuDirectionBackend ?
+        (cpuDirectionBackend->mode == Online::OpenPGL ? cpuDirectionBackend->guideFraction : 0.f) : cpuPathGuiding ?
 		(floorOnly ? cpupathguiding::floorGuideFraction : cpupathguiding::defaultGuideFraction) : 0.f;
 	const float glossyProbability = glossyActive ?
 		std::min(cpuPathGuidingGlossy2Probability, cpupathguiding::maxGlossyGuideFraction) : 0.f;
@@ -6477,9 +6720,15 @@ void PathTracer::ResetCpuPathGuiding() {
 		" glossyBSDF=" << (1.f - glossyProbability) << " glossyGuide=" << glossyProbability <<
 		" matteBSDF=" << (1.f - matteProbability) << " matteGuide=" << matteProbability <<
 		" fallbackBSDF=1 fallbackGuide=0");
+    SLG_LOG("CPU_PATH_GUIDING_BACKEND requested=" << cpuPathGuidingMethod <<
+        " backend=" << (!cpuPathGuiding ? "off" : !cpuDirectionBackend ? "fixed" :
+            cpuDirectionBackend->mode == Online::OpenPGL ? "openpgl" : "spatial") <<
+        " glossy2_backend=" << (!glossyActive ? "off" : cpuGlossyDirectionBackend ? "openpgl" : "fixed") <<
+        " openpglSamplesPerUpdate=" <<
+        (cpuDirectionBackend && cpuDirectionBackend->mode == Online::OpenPGL ? 4096u : 0u));
 	SLG_LOG("CPU_PATH_GUIDING_TRAINING mode=" <<
 		(audit && !audit->capturePath.empty() ? "sms_capture" : !cpuPathGuiding ? "off" :
-			audit && !audit->frozenPath.empty() ? "frozen" : "online_bsdf_and_guide") <<
+			audit && !audit->frozenPath.empty() ? "frozen" : cpuDirectionBackend ? "online_native_bsdf" : "online_bsdf_and_guide") <<
 		" minObservationsPerCell=" << (!cpuPathGuiding ? 0u : floorOnly ?
 			cpupathguiding::floorMinimumHits : cpupathguiding::generalMinimumHits) <<
 		" observationsPerCell=" << cpupathguiding::directionsPerCell <<
@@ -6495,6 +6744,14 @@ void PathTracer::ResetCpuPathGuiding() {
 }
 
 void PathTracer::LogCpuPathGuiding() const {
+    const auto logBackend = [](const char *material, const auto &backend) {
+        if (backend)
+            SLG_LOG("CPU_PATH_GUIDING_ONLINE material=" << material << " hits=" << backend->hits.load() <<
+                " misses=" << backend->misses.load() << " updates=" << backend->updates.load() <<
+                " fitNs=" << backend->fitNs.load());
+    };
+    logBackend("Matte", cpuDirectionBackend);
+    logBackend("Glossy2", cpuGlossyDirectionBackend);
 	if (cpuPathGuiding) {
 		using Counters = cpupathguiding::Field::Counters;
 		SLG_LOG("CPU_PATH_GUIDING eligible=" << cpuPathGuiding->Total(&Counters::eligible) <<
@@ -8902,8 +9159,8 @@ PathTracer::DirectLightResult PathTracer::DirectLightSampling(
                             const Spectrum classicContribution15ev = pathThroughput * incomingRadiance;
                             Spectrum continuationContribution15ev;
                             // NEE uses f*cos here. Only the MIS competitor uses the continuation density.
-                            const float spectralComponentPdf = bsdf.GetMaterialType() == GLOSSY2 &&
-                                CpuGlossy2GuideActive() ? 1.f : bsdfPdfW;
+                            const float spectralComponentPdf = mlHeroRRCPUPath15fz && useBSDFEVal &&
+                                bsdf.GetMaterialType() == GLOSSY2 ? 1.f : bsdfPdfW;
                             const bool useContinuation15ev = MLHeroPathContinuationEndpoint15ev("DLS", pathInfo.depth.depth,
                                 &continuationContribution15ev, classicContribution15ev, lightRadiance, weight * factor,
                                 connectionThroughput, &bsdf, &shadowRay.d, event, spectralComponentPdf, bsdfEval);
@@ -9603,6 +9860,10 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 	bool floorPathHasTrainingKey = false;
 	Vector guidingDirection;
 	float radianceBeforeGuiding = 0.f;
+    float guidingTrainingCorrection = 1.f;
+    float guidingNativePdf = 0.f;
+    Point guidingPosition;
+    cpupathguiding::OnlineDirectionBackend *guidingBackend = nullptr;
 	bool trainGuiding = false;
 	bool trainGuidingGlossy2 = false;
 	const auto sampleRadianceY = [&]() {
@@ -10115,7 +10376,14 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				Floor2UInt(Max(0.f, sampleResult.filmY)) / 8u, bsdf.hitPoint.intoObject};
 			if (floorOnly)
 				guidingKey = floorAudit->FloorKey(floorPoint, bsdf.hitPoint.intoObject);
-			proposal = cpuPathGuiding->Read(guidingKey, glossyGuideCandidate);
+            if (!floorOnly)
+                guidingBackend = glossyGuideCandidate ? cpuGlossyDirectionBackend.get() : cpuDirectionBackend.get();
+            if (guidingBackend) {
+                guidingPosition = bsdf.hitPoint.p;
+                guidingKey = guidingBackend->At(&bsdf.GetSceneObject(), guidingPosition, bsdf.hitPoint.intoObject);
+                proposal = guidingBackend->Read(guidingKey, guidingPosition);
+            } else
+                proposal = cpuPathGuiding->Read(guidingKey, glossyGuideCandidate);
 			if (auditFloor && proposal)
 				floorAudit->ThreadCounters().guideReady.fetch_add(1, std::memory_order_relaxed);
 			auto &stats = cpuPathGuiding->ThreadCounters();
@@ -10224,7 +10492,7 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 							auto &stats = cpuPathGuiding->ThreadCounters();
 							// Compare Sample and Evaluate before applying the outer mixture.
 							const auto sampleIndex = stats.glossyNativeSamples.fetch_add(1, std::memory_order_relaxed);
-							if ((sampleIndex & 1023u) == 0u) {
+							if ((sampleIndex & 255u) == 0u) {
 								BSDFEvent evalEvent = NONE;
 								float evalPdf = 0.f;
 								const Spectrum evaluated = bsdf.Evaluate(sampledDir, &evalEvent, &evalPdf);
@@ -10234,7 +10502,15 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 								if (evalEvent != bsdfEvent ||
 										fabsf(evalPdf - bsdfPdfW) > 1e-4f * Max(evalPdf, bsdfPdfW) ||
 										error.Max() > 1e-4f * Max(sampled.Max(), evaluated.Max()))
-									stats.glossyNativeMismatches.fetch_add(1, std::memory_order_relaxed);
+									{
+                                    const auto index = stats.glossyNativeMismatches.fetch_add(1, std::memory_order_relaxed);
+                                    if (index < 8u)
+                                        SLG_LOG("CPU_PATH_GUIDING_GLOSSY2_AUDIT sampleEvent=" << static_cast<unsigned>(bsdfEvent) <<
+                                            " evalEvent=" << static_cast<unsigned>(evalEvent) << " samplePDF=" << bsdfPdfW <<
+                                            " evalPDF=" << evalPdf << " sampleF=" << sampled << " evalF=" << evaluated <<
+                                            " cosSample=" << cosSampledDir <<
+                                            " cosEval=" << AbsDot(sampledDir, bsdf.hitPoint.shadeN));
+                                }
 							}
 						}
 						const float mixturePdf = proposal->Pdf(sampledDir, bsdfPdfW);
@@ -10246,7 +10522,13 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 				if (guideThisBounce && !bsdfSample.Black()) {
 					guidingDirection = sampledDir;
 					if (!floorOnly) {
-						trainGuiding = true;
+                        // Remapping the branch random number recovers the native
+                        // BSDF proposal. Undo just the outer density correction
+                        // when passing that path score to the online trainer.
+                        guidingNativePdf = bsdfPdfW * guidingDensityCorrection;
+                        trainGuiding = !guidingBackend || (!sampledGuide && guidingDensityCorrection > 0.f);
+                        if (trainGuiding && guidingBackend)
+                            guidingTrainingCorrection = 1.f / guidingDensityCorrection;
 						trainGuidingGlossy2 = glossyGuideCandidate;
 						radianceBeforeGuiding = sampleRadianceY();
 					}
@@ -10954,9 +11236,14 @@ void PathTracer::RenderEyePath(IntersectionDevice *device,
 	}
 
 	// Commit training only after this path has used its immutable proposal.
-	if (trainGuiding && !sampleResult.isHoldout)
-		cpuPathGuiding->Train(guidingKey, guidingDirection,
-			sampleRadianceY() - radianceBeforeGuiding, true, trainGuidingGlossy2);
+    if (trainGuiding && !sampleResult.isHoldout) {
+        const float contribution = sampleRadianceY() - radianceBeforeGuiding;
+        if (guidingBackend)
+            guidingBackend->Train(guidingKey, guidingPosition, guidingDirection,
+                contribution * guidingTrainingCorrection, guidingNativePdf);
+        else
+            cpuPathGuiding->Train(guidingKey, guidingDirection, contribution, true, trainGuidingGlossy2);
+    }
 
 	MLHeroPathContinuationLog15ev("END", pathInfo.depth.depth, "EYE_PATH_COMPLETE",
         (BSDFEvent)0, 1.f, 0.f, Spectrum(), Spectrum());
@@ -11683,6 +11970,10 @@ void PathTracer::ParseOptions(
 	if (!std::isfinite(glossyProbability))
 		throw std::runtime_error("Glossy2 guide probability must be finite");
 	cpuPathGuidingGlossy2Probability = std::clamp(glossyProbability, 0.f, 1.f);
+	cpuPathGuidingMethod = cfg.Get(defaultProps.Get("path.guiding.method")).Get<string>();
+    if (cpuPathGuidingMethod != "HERO_FIXED" && cpuPathGuidingMethod != "HERO_SPATIAL" &&
+            cpuPathGuidingMethod != "OPENPGL")
+        throw std::runtime_error("Unknown CPU path guiding method: " + cpuPathGuidingMethod);
 	cpuPathGuidingFloorAudit.reset();
 	const auto floorName = cfg.Get(defaultProps.Get("path.guiding.diagnostic.floor")).Get<string>();
 	if (mlHeroRRCPUPath15fz && !floorName.empty()) {
@@ -11886,6 +12177,8 @@ PropertiesUPtr PathTracer::ToProperties(const Properties &cfg) {
 			cfg.Get(GetDefaultProps()->Get("path.guiding.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.guiding.glossy2.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.guiding.glossy2.probability")) <<
+			cfg.Get(GetDefaultProps()->Get("path.guiding.method")) <<
+			GetDefaultProps()->Get("path.guiding.openpgl.available") <<
 			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.flooronly")) <<
 			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.smsfrozen")) <<
 			cfg.Get(GetDefaultProps()->Get("path.guiding.diagnostic.contributions")) <<
@@ -11952,6 +12245,12 @@ PropertiesUPtr PathTracer::GetDefaultProps() {
 			Property("path.guiding.enable")(false) <<
 			Property("path.guiding.glossy2.enable")(false) <<
 			Property("path.guiding.glossy2.probability")(cpupathguiding::defaultGuideFraction) <<
+			Property("path.guiding.method")("HERO_FIXED") <<
+#ifdef HERO_TEST_OPENPGL
+            Property("path.guiding.openpgl.available")(true) <<
+#else
+            Property("path.guiding.openpgl.available")(false) <<
+#endif
 			Property("path.guiding.diagnostic.flooronly")(false) <<
 			Property("path.guiding.diagnostic.smsfrozen")("") <<
 			Property("path.guiding.diagnostic.contributions")("") <<

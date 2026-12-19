@@ -28,6 +28,7 @@ struct Key {
 	const void *receiver = nullptr;
 	unsigned tileX = 0, tileY = 0;
 	bool front = false;
+	unsigned tileZ = 0;
 	bool operator==(const Key &) const = default;
 };
 
@@ -58,7 +59,10 @@ struct Reservoir {
 };
 
 struct Snapshot {
-	Snapshot(const Reservoir &reservoir, const float guideFraction) : fraction(guideFraction) {
+	Snapshot(const Reservoir &reservoir, const float guideFraction,
+        const std::optional<std::array<float, directionsPerCell>> &cosines = {}) : fraction(guideFraction) {
+        widths.fill(coneCosine);
+        if(cosines) widths=*cosines;
 		count = reservoir.count;
 		double sum = 0.;
 		for (unsigned i = 0; i < count; ++i) {
@@ -70,6 +74,14 @@ struct Snapshot {
 		}
 	}
 
+    using ExternalPdf = float (*)(const void *, const luxrays::Vector &);
+    using ExternalSample = luxrays::Vector (*)(const void *, float, float);
+    Snapshot(float fraction, const void *distribution, ExternalPdf pdf, ExternalSample sample) :
+        count(0), fraction(fraction), external(distribution), externalPdf(pdf), externalSample(sample) {}
+    const void *external = nullptr;
+    ExternalPdf externalPdf = nullptr;
+    ExternalSample externalSample = nullptr;
+    std::array<float, directionsPerCell> widths{};
 	std::array<luxrays::Vector, directionsPerCell> directions;
 	std::array<float, directionsPerCell> weights;
 	std::array<double, directionsPerCell> cumulative;
@@ -77,24 +89,27 @@ struct Snapshot {
 	const float fraction;
 
 	float Pdf(const luxrays::Vector &direction, const float bsdfPdf) const {
-		if (!count)
-			return bsdfPdf;
-		double mass = 0.;
-		for (unsigned i = 0; i < count; ++i)
-			if (luxrays::Dot(direction, directions[i]) >= coneCosine)
-				mass += weights[i];
-		const float guidePdf = static_cast<float>(mass / cumulative[count - 1]) * luxrays::UniformConePdf(coneCosine);
+        if (external)
+            return (1.f-fraction)*bsdfPdf+fraction*externalPdf(external,direction);
+        if (!count)
+            return bsdfPdf;
+        double mass = 0.;
+        for (unsigned i = 0; i < count; ++i)
+            if (luxrays::Dot(direction, directions[i]) >= widths[i])
+                mass += weights[i]*luxrays::UniformConePdf(widths[i]);
+        const float guidePdf = static_cast<float>(mass / cumulative[count - 1]);
 		return (1.f - fraction) * bsdfPdf + fraction * guidePdf;
 	}
 
 	luxrays::Vector Sample(float u, const float v) const {
+		if (external) return externalSample(external,u,v);
 		const double total = cumulative[count - 1];
 		const double draw = std::min(u * total, std::nextafter(total, 0.));
 		const auto end = cumulative.begin() + count;
 		const auto index = std::upper_bound(cumulative.begin(), end, draw) - cumulative.begin();
 		const double low = index ? cumulative[index - 1] : 0.;
 		u = static_cast<float>((draw - low) / weights[index]);
-		return luxrays::Frame(directions[index]).ToWorld(luxrays::UniformSampleCone(u, v, coneCosine));
+		return luxrays::Frame(directions[index]).ToWorld(luxrays::UniformSampleCone(u, v, widths[index]));
 	}
 };
 

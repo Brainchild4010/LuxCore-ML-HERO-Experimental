@@ -44,7 +44,7 @@ namespace ocl {
 // by render threads	
 //------------------------------------------------------------------------------
 
-namespace cpupathguiding { struct Snapshot; struct FloorAudit; struct StackLightTrace; struct StackReplayState; class Field; }
+namespace cpupathguiding { struct Snapshot; struct FloorAudit; struct StackLightTrace; struct StackReplayState; class Field; class OnlineDirectionBackend; }
 
 class PathTracer;
 class SphereLight;
@@ -229,6 +229,8 @@ public:
 	sms15to::Stack smsParallelStack15to;
 	bool mlHeroSMSParallelTT15to = false;
 	std::unique_ptr<cpupathguiding::Field> cpuPathGuiding;
+    std::unique_ptr<cpupathguiding::OnlineDirectionBackend> cpuDirectionBackend, cpuGlossyDirectionBackend;
+    std::string cpuPathGuidingMethod = "HERO_FIXED";
 	std::unique_ptr<cpupathguiding::FloorAudit> cpuPathGuidingFloorAudit;
 	bool CpuGlossy2GuideActive() const;
 	bool cpuPathGuidingConfigured = false, cpuPathGuidingRequested = false;

@@ -751,3 +751,12 @@ target_link_libraries(slg-film PRIVATE
 ###########################################################################
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "../lib")
+
+# Optional CPU-only directional proposal for HERO CPU Path.
+if(HERO_TEST_OPENPGL_ROOT)
+  find_package(openpgl 0.7.1 EXACT CONFIG REQUIRED PATHS "${HERO_TEST_OPENPGL_ROOT}" NO_DEFAULT_PATH)
+  set_property(SOURCE engines/pathtracer.cpp APPEND PROPERTY COMPILE_DEFINITIONS HERO_TEST_OPENPGL)
+  get_target_property(HERO_OPENPGL_INCLUDES openpgl::openpgl INTERFACE_INCLUDE_DIRECTORIES)
+  set_property(SOURCE engines/pathtracer.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${HERO_OPENPGL_INCLUDES}")
+  target_link_libraries(slg-core PRIVATE $<LINK_ONLY:openpgl::openpgl>)
+endif()
