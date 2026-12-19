@@ -11926,6 +11926,15 @@ void PathTracer::RenderSample(PathTracerThreadState &state) const {
 // ParseOptions
 //------------------------------------------------------------------------------
 
+static bool MNEEEyeRequested(const Properties &cfg, const Properties &defaults) {
+    constexpr auto eye = "path.mlhero.mnee.eye.enable";
+    constexpr auto diagnostic = "path.mlhero.mnee.diagnostic15rb.enable";
+    // An explicit Eye setting takes precedence. Old configs that only
+    // disabled the combined property retain the same disabled film sampler.
+    return cfg.Get(defaults.Get(eye)).Get<bool>() &&
+        (cfg.IsDefined(eye) || cfg.Get(defaults.Get(diagnostic)).Get<bool>());
+}
+
 void PathTracer::ParseOptions(
 	luxrays::PropertiesConstRef cfg,
 	const luxrays::Properties &defaultProps
@@ -11997,7 +12006,7 @@ void PathTracer::ParseOptions(
 				((!capturePath.empty() || !frozenPath.empty()) &&
 					(!mlHeroEnabled || cfg.Get(defaultProps.Get("path.mlhero.sms.mis.enable")).Get<bool>() ||
 					cfg.Get(defaultProps.Get("path.mlhero.sms.film.enable")).Get<bool>() ||
-					cfg.Get(defaultProps.Get("path.mlhero.mnee.eye.enable")).Get<bool>())))
+					MNEEEyeRequested(cfg, defaultProps))))
 			throw std::runtime_error("SMS floor pretraining requires separate capture and render sessions with SMS film and MNEE disabled");
 		const float minX = bounds.Get<float>(0), maxX = bounds.Get<float>(1);
 		const float minY = bounds.Get<float>(2), maxY = bounds.Get<float>(3);
@@ -12027,13 +12036,15 @@ void PathTracer::ParseOptions(
         cfg.Get(defaultProps.Get("path.mlhero.currentdiagnostics")).Get<bool>();
     mlHeroPathHeavyDiagnostics15gf.store(diagnosticsEnabled &&
         cfg.Get(defaultProps.Get("path.mlhero.heavydiagnostics")).Get<bool>(), std::memory_order_relaxed);
-	// The prototype availability property also predates the separate Eye switch.
-	mlHeroMNEEAvailable15rb = mlHeroEnabled && cpuCaustics &&
-		cfg.Get(defaultProps.Get("path.mlhero.mnee.diagnostic15rb.enable")).Get<bool>();
-	mlHeroMNEEDiagnostic15rb = diagnosticsEnabled && mlHeroRRCPUPath15fz && mlHeroMNEEAvailable15rb;
+	mlHeroMNEEAvailable15rb = mlHeroEnabled && cpuCaustics;
+	mlHeroMNEEDiagnostic15rb = diagnosticsEnabled && mlHeroRRCPUPath15fz &&
+		mlHeroMNEEAvailable15rb && cfg.Get(defaultProps.Get("path.mlhero.mnee.diagnostic15rb.enable")).Get<bool>();
 	mlHeroMNEEHybridAudit15rb = cfg.Get(
 		defaultProps.Get("path.mlhero.mnee.hybridaudit.enable")).Get<bool>();
-	mlHeroMNEEEye15rb = cfg.Get(defaultProps.Get("path.mlhero.mnee.eye.enable")).Get<bool>();
+	mlHeroMNEEEye15rb = MNEEEyeRequested(cfg, defaultProps);
+	if (mlHeroRRCPUPath15fz && mlHeroEnabled)
+		SLG_LOG("CPU_PATH_MNEE_OPTIONS eye=" << mlHeroMNEEEye15rb <<
+			" available=" << mlHeroMNEEAvailable15rb << " diagnostics=" << mlHeroMNEEDiagnostic15rb);
 	smsGlossyGlassEye = cpuCaustics && cfg.Get(defaultProps.Get("path.mlhero.sms.glossyglasseye.enable")).Get<bool>();
 	smsSphereFaceFallback = cpuCaustics && cfg.Get(defaultProps.Get("path.mlhero.sms.spherefacefallback.enable")).Get<bool>();
 	mlHeroSMSStartAttempts15tj = Max(1, cfg.Get(defaultProps.Get("path.mlhero.sms.startattempts")).Get<int>());
@@ -12167,7 +12178,7 @@ PropertiesUPtr PathTracer::ToProperties(const Properties &cfg) {
             cfg.Get(GetDefaultProps()->Get("path.mlhero.heavydiagnostics")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.mnee.diagnostic15rb.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.mnee.hybridaudit.enable")) <<
-			cfg.Get(GetDefaultProps()->Get("path.mlhero.mnee.eye.enable")) <<
+			Property("path.mlhero.mnee.eye.enable")(MNEEEyeRequested(cfg, *GetDefaultProps())) <<
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.mnee.meshmis.enable")) <<
 			// 15ri BEGIN serializable SMS probe setting
 			cfg.Get(GetDefaultProps()->Get("path.mlhero.sms.diagnostic.chainlength")) <<
